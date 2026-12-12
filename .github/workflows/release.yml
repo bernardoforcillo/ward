@@ -44,7 +44,7 @@ jobs:
           New-Item -ItemType Directory -Force dist | Out-Null
           Copy-Item target/release/ward.exe, readme.md, license.md, changelog.md -Destination package
           Compress-Archive -Path package/ward.exe, package/readme.md, package/license.md, package/changelog.md -DestinationPath "dist/$archive"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release-${{ matrix.os }}
           path: dist/*
