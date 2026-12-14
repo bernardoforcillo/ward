@@ -44,7 +44,7 @@ fn parse_cvss_score(raw: &Value) -> Option<f64> {
         return Some(num);
     }
     if text.starts_with("CVSS:3.") {
-        if let Ok(v3) = cvss::v3::Base::from_str(text) {
+        if let Ok(v3) = cvss::v3::Vector::from_str(text) {
             return Some(v3.score().value());
         }
     }
