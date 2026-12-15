@@ -1,7 +1,7 @@
 # pinned runtime deps
 requests==2.31.0 \
     --hash=sha256:942c5a758f98d790eaed1a29cb6eefc7ffb0d1cf7af05c3d2791656dbd6ad1e1
-urllib3==2.0.7
+urllib3==2.8.0
 Django==4.2.7; python_version >= "3.8"
 flask>=2.0
 numpy[extra]==1.26.2
