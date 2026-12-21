@@ -1,0 +1,36 @@
+name: Ward continuous scanning
+
+on:
+  schedule:
+    - cron: '17 4 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      # Check the shipped Rust dependencies without the intentionally
+      # vulnerable test fixtures. Dependabot still handles update PRs.
+      - name: Scan Cargo.lock with Ward
+        run: |
+          cargo run --locked -p ward -- scan Cargo.lock --fail-on kev \
+            --output markdown=ward.md --output cyclonedx=ward.cdx.json
+      - name: Show findings even on policy failure
+        if: always() && hashFiles('ward.md') != ''
+        run: cat ward.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        if: always() && hashFiles('ward.cdx.json') != ''
+        with:
+          name: ward-dependencies
+          path: |
+            ward.md
+            ward.cdx.json
+          retention-days: 14
+          if-no-files-found: error
