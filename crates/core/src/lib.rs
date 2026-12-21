@@ -17,6 +17,7 @@ pub mod paths;
 pub mod pipeline;
 pub mod providers;
 pub mod report;
+pub mod review;
 pub mod sbom;
 pub mod scope;
 pub mod vexfile;

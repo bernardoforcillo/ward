@@ -4,3 +4,7 @@ target
 *.db
 *.db-shm
 *.db-wal
+
+**/.ward
+benchmarks/reports
+benchmarks/target

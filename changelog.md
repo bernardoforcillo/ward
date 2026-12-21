@@ -4,6 +4,15 @@ All notable changes to this project will be documented here.
 
 ## Unreleased
 
+### Added
+- Opt-in check history and baseline storage with local, mounted directory and S3 backends.
+- Check trends via `ward history` and MCP, with searchable findings and baseline license changes.
+- Compare historical check IDs and select named baselines.
+- Offline `ward review` for current and baseline JSON, with project-aware findings,
+  license changes, coverage gaps and fixed releases from matching OSV SemVer ranges.
+- GitHub job summaries, numeric Action outputs, optional Markdown and CycloneDX files,
+  example pull request and GitLab pipelines, a Rust benchmark runner and a read-only MCP server.
+
 ## 0.3.3 - 2026-12-16
 
 ### Fixed

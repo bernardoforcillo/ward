@@ -1,0 +1,58 @@
+# Copy to .github/workflows/ward.yml after the new Action image is released.
+# Pin both Ward steps to the same reviewed release commit.
+name: Ward
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ward-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: current
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        if: github.event_name == 'pull_request'
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: base
+          persist-credentials: false
+      - name: Scan base
+        if: github.event_name == 'pull_request'
+        uses: bernardoforcillo/ward@v0
+        with:
+          target: base
+          format: json
+          output: base.json
+          summary: 'false'
+          fail-on: none
+      - name: Review proposed merge
+        uses: bernardoforcillo/ward@v0
+        id: ward
+        with:
+          target: current
+          baseline: ${{ github.event_name == 'pull_request' && 'base.json' || '' }}
+          sbom-output: release.cdx.json
+          review-output: review.md
+          fail-on: kev
+      - name: Preserve evidence on policy failures
+        if: always() && steps.ward.outputs.scan-exit-code != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: ward-${{ github.sha }}
+          path: |
+            release.cdx.json
+            review.md
+          retention-days: 7
+          if-no-files-found: error

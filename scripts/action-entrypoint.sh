@@ -1,5 +1,5 @@
 #!/bin/sh
-set -eu
+set -efu
 
 # GitHub Actions Docker entrypoint for Ward.
 # Builds argv safely without shell evaluation or word-splitting of user inputs.
@@ -76,4 +76,36 @@ if [ "${INPUT_VERBOSE:-false}" = "true" ]; then
   set -- "$@" --verbose
 fi
 
-exec ward "$@"
+if [ -n "${INPUT_SBOM_OUTPUT:-}" ]; then
+  set -- "$@" --output "cyclonedx=$INPUT_SBOM_OUTPUT"
+fi
+
+# Keep the intermediate inventory outside the checkout, including on policy failure.
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+status=0
+ward "$@" --output "json=$tmp/current.json" || status=$?
+if [ -n "${GITHUB_OUTPUT:-}" ]; then
+  printf 'scan-exit-code=%s\n' "$status" >> "$GITHUB_OUTPUT"
+fi
+if [ ! -s "$tmp/current.json" ]; then
+  [ "$status" -ne 0 ] || status=2
+  exit "$status"
+fi
+
+set -- review "$tmp/current.json"
+if [ -n "${INPUT_BASELINE:-}" ]; then
+  set -- "$@" --baseline "$INPUT_BASELINE"
+fi
+if [ -n "${GITHUB_OUTPUT:-}" ]; then
+  set -- "$@" --github-output "$GITHUB_OUTPUT"
+fi
+ward "$@" > "$tmp/review.md" || exit 2
+printf '\nScan exit code **%s** (0 passed, 1 policy failed, 2 error or incomplete).\n' "$status" >> "$tmp/review.md"
+if [ "${INPUT_SUMMARY:-true}" = true ] && [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+  cat "$tmp/review.md" >> "$GITHUB_STEP_SUMMARY"
+fi
+if [ -n "${INPUT_REVIEW_OUTPUT:-}" ]; then
+  cp "$tmp/review.md" -- "$INPUT_REVIEW_OUTPUT"
+fi
+exit "$status"

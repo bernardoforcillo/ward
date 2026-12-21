@@ -1,26 +1,76 @@
-# Ward — SBOM Generator & Vulnerability Scanner GitHub Action and CLI for EU CRA
+# Ward · Know what you ship
 
-**Ward** is an open-source, single-binary Rust **Software Bill of Materials
-(SBOM)** generator and **Software Composition Analysis (SCA)** vulnerability
-scanner built for **EU Cyber Resilience Act (CRA)** Article 14 readiness,
-**BSI TR-03183-2** SBOM compliance, and CI/CD supply-chain security gating.
-It generates **CycloneDX** and **SPDX** SBOMs, **VEX** documents and **SARIF**
-reports from your dependencies, container images and binaries.
+[![CI](https://github.com/bernardoforcillo/ward/actions/workflows/ci.yml/badge.svg)](https://github.com/bernardoforcillo/ward/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/bernardoforcillo/ward)](https://github.com/bernardoforcillo/ward/releases)
+[![License](https://img.shields.io/badge/license-AGPL--3.0--or--later-17695f)](license.md)
+
+**Find known exploited vulnerabilities and generate a software bill of materials (SBOM) in one scan.**
+Run Ward as a GitHub Action or a single Rust executable. No Ward account required.
+
+[Quick start](#quick-start) · [Install](#install) · [Review changes](#review-changes) ·
+[Integrations](examples/README.md)
+
+## SBOM and vulnerability checks in 29 ms with a warm cache
+
+Ward completed the combined CycloneDX SBOM and vulnerability check in **29 ms**
+at the median across 25 open-source projects and two container images.
+It ran faster than Trivy on all 27 samples with warm caches.
+
+| Pipeline | Warm scan | First scan | Peak RSS |
+|---|---:|---:|---:|
+| **Ward (unreleased build)** | **29 ms** | 665 ms | **28 MiB** |
+| Trivy 0.77.0 | 103 ms | **103 ms** | 114 MiB |
+| Syft 1.58.0 + Grype 0.124.0 | 4,664 ms | 4,664 ms | 190 MiB |
+
+Values are medians across the samples on Linux x86_64. Ward started the first
+scan with an empty advisory cache and queried OSV. Trivy and Grype started with
+local vulnerability databases already installed. Runner setup and image pulls
+are outside the timings.
+
+[Benchmark methodology](benchmarks/README.md#27-sample-benchmark) ·
+[GitHub Actions cache example for public advisory data](examples/ward-cache.yml)
 
 ## Use it as a GitHub Action
 
+Save this workflow as `.github/workflows/ward.yml` to scan pull requests and retain a CycloneDX inventory.
+
 ```yaml
-steps:
-  - uses: actions/checkout@v7
-  - uses: bernardoforcillo/ward@v0
-    with:
-      format: cyclonedx   # or spdx, spdx3, sarif, openvex, csaf-vex, ...
-      output: sbom.json
-      fail-on: kev        # fail on known exploited vulnerabilities
+name: Ward
+on: [pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  security:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: source
+          persist-credentials: false
+      - uses: bernardoforcillo/ward@v0
+        with:
+          target: source
+          format: cyclonedx
+          output: sbom.cdx.json
+          fail-on: none
+      - uses: actions/upload-artifact@v7
+        if: always() && hashFiles('sbom.cdx.json') != ''
+        with:
+          name: ward-sbom
+          path: sbom.cdx.json
+          retention-days: 7
 ```
 
-The Action runs on Linux runners. See [CI/CD integration](#cicd-integration) for
-all inputs and SARIF upload to GitHub code scanning.
+This example starts in advisory mode. Change `fail-on` to `kev` (the Action default)
+to block known exploited findings. Incomplete verification still fails unless you
+explicitly allow partial results. The Action runs on Linux x86_64.
+For production, pin actions to reviewed commit SHAs and review the referenced image tag.
+
+**Data flow.** Ward queries OSV using package identifiers and versions, retrieves
+advisory details and downloads the KEV catalog. Optional enrichments contact their
+respective providers. Inventories and reports may reveal private component names.
+Check repository visibility and artifact access before sharing them. Keep signing keys
+out of untrusted pull request jobs.
 
 **Guides:** [how to generate an SBOM for the Cyber Resilience Act](https://bernardoforcillo.com/blog/security/generate-cra-sbom) ·
 [SBOM in GitHub Actions](https://bernardoforcillo.com/blog/security/sbom-github-actions) ·
@@ -167,6 +217,117 @@ ward report --format vex --sign-key key.pem > vex.json
 ward sbom verify sbom.cdx.json --public-key pub.pem
 ```
 
+## Review changes
+
+**Unreleased.** Build this checkout with `cargo build --release --locked -p ward`.
+Use `target/release/ward` below. The published v0.3.3 Action image does not include
+the new entrypoint or review command. See the [PR workflow template](examples/ward-pr.yml)
+for use after publication of a matching image.
+
+```sh
+ward scan ./base --fail-on none --output json=base.json
+ward scan ./current --fail-on none --output json=current.json --output cyclonedx=current.cdx.json
+ward review current.json --baseline base.json
+ward review current.json --baseline base.json --json > changes.json
+```
+
+Review reads Ward JSON offline. Omit the baseline for a single report.
+Compare equivalent targets, scope and enrichment settings. Identity is project path,
+versioned package URL and OSV ID (CVE fallback). A version change can therefore appear
+as a removal and an addition. A missing finding is not proof of remediation.
+The scan policy always covers the entire current scan. Review itself reports differences
+and returns 2 on input or output errors. It does not apply a second gate.
+
+The summary lists up to 25 findings, exploited first, and up to 10 new license
+associations. JSON retains all changes. For an exact OSV package URL and a simple
+stable SemVer interval, Ward shows the advisory's fixed release when available.
+Check other advisories, compatibility and tests before upgrading. Existing cached
+reports can lack range data until the OSV cache refreshes.
+
+### Stored checks
+
+Run these commands from the repository root. Add `--save-check` to store the
+verified scan even when a vulnerability gate returns exit code 1.
+
+```sh
+ward scan . --save-check
+ward set-baseline .ward/checks/history/<chosen-report>.json
+ward review
+ward mcp
+```
+
+By default, history is saved in `.ward/checks/history/` and the selected
+baseline in `.ward/checks/base/baseline.json`. Git ignores `.ward/`.
+Without a report argument, review and MCP load the latest check and use
+the stored baseline when present. Explicit report arguments work as before.
+Choose one store per project and keep the scan scope consistent with the baseline.
+
+Set `WARD_CHECKS_DIR` to use another directory, including a mounted drive with
+file replacement support. For an S3 backend, install AWS CLI v2 and configure
+its normal credentials and region.
+
+```sh
+export WARD_CHECKS_S3=s3://security-reports/my-project/ward-checks
+export AWS_PROFILE=security
+ward scan . --save-check
+ward review
+```
+
+Set `AWS_ENDPOINT_URL_S3` for a compatible custom endpoint. The bucket must
+already exist. The profile needs permission to list the configured prefix,
+read reports and write checks or update the baseline as appropriate. Ward
+writes only when you request `--save-check` or `set-baseline`. The latter
+replaces the selected baseline. Enable bucket versioning to retain prior
+baseline versions. Use private storage for reports that include internal
+dependency names.
+
+Use `WARD_CHECK_BASELINE=release-1_4` to select a named baseline for a branch
+or release. Use the same value with `set-baseline` and when loading the
+stored baseline. New checks record the requested scan scope and the Git commit
+and ref of the invoking directory when available. Run from the scanned
+repository root to record its Git metadata.
+
+Get check IDs from `ward history` and compare them with
+`ward compare-checks BASELINE_ID CURRENT_ID`. Compare checks with equivalent
+scope and advisory inputs.
+
+Use the manual [S3 verification workflow](.github/workflows/check-s3.yml)
+with a test prefix and an OIDC role. The workflow retains its isolated check
+objects for inspection. Configure a lifecycle policy if they should expire.
+
+### Local MCP server
+
+Use the same Ward JSON report with your terminal or an MCP client.
+
+```sh
+ward review current.json --baseline base.json
+ward mcp current.json --baseline base.json
+```
+
+Configure the second command as a stdio server with absolute paths. Omit
+`--baseline` for one scan. The server exposes `ward_summary`, searchable `ward_findings`,
+`ward_license_changes`, `ward_history` and `ward_compare_checks`. Snapshot tools load the selected
+reports at startup. History reads the configured store on demand and is also
+available through `ward history --limit 10`.
+
+MCP serves existing checks read-only. Use the CLI to scan, save checks and update baselines.
+
+[Ward skill for MCP and CLI workflows](examples/skills/ward/SKILL.md)
+
+### Measure performance
+
+See the [local comparison and reproduction steps](benchmarks/README.md).
+
+Use a trusted directory and run `cargo run --release --locked --manifest-path benchmarks/Cargo.toml -- PATH --runs 5` with
+Ward, Trivy, Syft and Grype on PATH. Select one pipeline with `--tools ward`,
+`--tools trivy` or `--tools syft-grype`. Each must generate a CycloneDX inventory
+and look up vulnerabilities. Trivy includes development dependencies. The first
+run can download a database. The median covers subsequent runs. Record the input
+revision, cache state, database timestamps and machine alongside results.
+Counts reflect tool-specific advisory grouping. Compare package lists as well as counts.
+The PURL hash decodes percent escapes for comparison. Equal counts alone do not
+establish equal coverage or accuracy.
+
 ## CI/CD integration
 
 ### GitHub Actions (with Code Scanning SARIF upload)
@@ -206,10 +367,14 @@ secret and pass it with the `sbom-sign-key` input:
           sbom-sign-key: ${{ secrets.SBOM_SIGNING_KEY }}
 ```
 
-All Action inputs (each maps to the CLI flag of the same name):
+Action inputs
 
 | Input | Default | Flag |
 |---|---|---|
+| `baseline` | | Previous Ward JSON report (unreleased) |
+| `summary` | `true` | Append a job summary (unreleased) |
+| `review-output` | | Markdown review file in an existing directory (unreleased) |
+| `sbom-output` | | Extra CycloneDX output from the same scan (unreleased) |
 | `target` | `.` | `TARGET` |
 | `workspace` | `auto` | `false` adds `--no-workspace` |
 | `exclude` | | `--exclude` (comma-separated globs) |
@@ -226,6 +391,11 @@ All Action inputs (each maps to the CLI flag of the same name):
 | `allow-partial` | `false` | `--allow-partial` |
 | `sbom-sign-key` | | `WARD_SBOM_SIGN_KEY` (pass a secret) |
 | `quiet` / `verbose` | `false` | `--quiet` / `--verbose` |
+
+The unreleased Action exposes numeric outputs `components`, `findings`, `exploited`,
+`skipped`, `unverified` and `scan-exit-code`. A baseline adds `new-findings` and
+`removed-findings`. Read these with `${{ steps.ward.outputs.findings }}` after
+assigning `id: ward`. Missing metrics indicate a failed review or missing scan.
 
 ### Container image (Docker / Podman)
 
@@ -619,6 +789,16 @@ See [contributing.md](contributing.md) for contribution guidelines,
 [code_of_conduct.md](code_of_conduct.md) for community expectations,
 [support.md](support.md) for help, and [security.md](security.md) for
 vulnerability reporting.
+
+## Repository layout
+
+| Directory | Responsibility |
+|---|---|
+| `crates/core/` | Dependency discovery, advisory lookup, SBOM formats and report comparison |
+| `crates/cli/` | The `ward` executable, terminal output and MCP stdio transport |
+| `examples/` | Copyable CI workflows and agent instructions |
+| `benchmarks/` | Standalone Rust benchmark runner and methodology. Generated reports stay under the ignored `reports/` directory. |
+| `.github/workflows/` | Project CI and release automation |
 
 ## License
 

@@ -1,8 +1,11 @@
 //! Subcommand handlers and shared CLI helpers.
 
+pub mod checks;
 pub mod doctor;
 pub mod lint;
+pub mod mcp;
 pub mod report;
+pub mod review;
 pub mod scan;
 pub mod update;
 pub mod verify;

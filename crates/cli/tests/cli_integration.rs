@@ -73,13 +73,107 @@ fn scan_with_seeded_kev_match_triggers_fail_on_and_report_last() {
     // Default --fail-on kev exits 1, stdout stays pure JSON.
     let out = Command::new(ward_bin())
         .env("WARD_HOME", dir.path())
-        .args(["scan", cdx_path.to_str().expect("path"), "--format", "json"])
+        .current_dir(dir.path())
+        .env_remove("WARD_CHECKS_S3")
+        .env_remove("WARD_CHECKS_DIR")
+        .args([
+            "scan",
+            cdx_path.to_str().expect("path"),
+            "--format",
+            "json",
+            "--save-check",
+        ])
         .output()
         .expect("run scan json");
     assert_eq!(out.status.code(), Some(1));
     let parsed: Value = serde_json::from_slice(&out.stdout).expect("valid JSON on stdout");
     assert_eq!(parsed["matches"].as_array().expect("matches").len(), 1);
     assert_eq!(parsed["matches"][0]["in_kev"], true);
+
+    let checks = dir.path().join(".ward/checks");
+    let history = fs::read_dir(checks.join("history"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let ward = || {
+        let mut command = Command::new(ward_bin());
+        command
+            .current_dir(dir.path())
+            .env_remove("WARD_CHECKS_S3")
+            .env_remove("WARD_CHECKS_DIR")
+            .env_remove("WARD_CHECK_BASELINE");
+        command
+    };
+    assert!(
+        ward()
+            .arg("set-baseline")
+            .arg(&history)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(checks.join("base/baseline.json").exists());
+    let review = ward().args(["review", "--json"]).output().unwrap();
+    assert!(review.status.success());
+    let report: Value = serde_json::from_slice(&review.stdout).unwrap();
+    assert_eq!(report["compared"], true);
+    assert_eq!(report["changes"], json!([]));
+    assert_eq!(report["exploited"], 1);
+    let timeline = ward().args(["history", "--limit", "1"]).output().unwrap();
+    assert!(timeline.status.success());
+    let timeline: Value = serde_json::from_slice(&timeline.stdout).unwrap();
+    assert_eq!(timeline["total"], 1);
+    assert_eq!(timeline["items"][0]["exploited"], 1);
+
+    let id = timeline["items"][0]["check"].as_str().unwrap();
+    let comparison = ward().args(["compare-checks", id, id]).output().unwrap();
+    assert!(comparison.status.success(), "{:?}", comparison.stderr);
+    let comparison: Value = serde_json::from_slice(&comparison.stdout).unwrap();
+    assert_eq!(comparison["scope_matches"], true);
+    assert_eq!(comparison["review"]["changes"], json!([]));
+    assert!(
+        ward()
+            .env("WARD_CHECK_BASELINE", "release-1")
+            .arg("set-baseline")
+            .arg(&history)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(checks.join("base/release-1.json").is_file());
+
+    use std::{io::Write, process::Stdio};
+    let mut mcp = ward()
+        .env("WARD_HOME", dir.path())
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = mcp.stdin.take().unwrap();
+    for request in [
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}),
+        json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ward_scan"}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"ward_compare_checks","arguments":{"baseline":id,"current":id}}}),
+    ] {
+        writeln!(input, "{request}").unwrap();
+    }
+    drop(input);
+    let output = mcp.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let replies: Vec<Value> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(replies[1]["error"]["code"], -32602);
+    assert_eq!(
+        replies[2]["result"]["structuredContent"]["scope_matches"],
+        true
+    );
+    assert_eq!(fs::read_dir(checks.join("history")).unwrap().count(), 1);
 
     // --fail-on none exits 0 and SPDX format produces valid SPDX 2.3 JSON.
     let spdx_out = Command::new(ward_bin())
@@ -838,4 +932,103 @@ fn shared_documents_of_a_workspace_scan_do_not_carry_the_local_path() {
         checked += 1;
     }
     assert!(checked >= 7, "{checked}");
+}
+
+#[test]
+fn review_compares_project_scoped_reports_and_escapes_untrusted_metadata() {
+    let dir = tempdir().unwrap();
+    let scan = json!({"target":".","scanned_at":"2026-01-01T00:00:00Z",
+        "sbom":{"components":[{"name":"demo","purl":"pkg:npm/demo@1.2.0","licenses":["MIT"]}]},
+        "matches":[{"purl":"pkg:npm/demo@1.2.0","osv_id":"OSV-1","in_kev":true,"fixed_versions":["1.2.1"]}]});
+    let workspace = |name: &str| {
+        json!({"root":".","scanned_at":"2026-01-01T00:00:00Z",
+        "summary":{"project_count":1,"ecosystems":[],"total_components":1,"total_matches":1,"total_kev_hits":1,"total_unverified":0},
+        "projects":[{"name":name,"relative_path":name,"ecosystems":[],"result":scan}]})
+    };
+    fs::write(dir.path().join("base"), workspace("a").to_string()).unwrap();
+    fs::write(dir.path().join("head"), workspace("b`|\n<img>").to_string()).unwrap();
+    let run = |args: &[&str]| {
+        Command::new(ward_bin())
+            .current_dir(dir.path())
+            .arg("review")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let out = run(&["head", "--baseline", "base", "--github-output", "metrics"]);
+    assert!(out.status.success(), "{:?}", out.stderr);
+    let md = String::from_utf8(out.stdout).unwrap();
+    assert!(md.contains("1.2.1") && !md.contains("<img>") && md.contains("MIT"));
+    let metrics = fs::read_to_string(dir.path().join("metrics")).unwrap();
+    assert!(
+        metrics.contains("new-findings=1\nremoved-findings=1") && metrics.contains("exploited=1")
+    );
+    let out = run(&["head", "--baseline", "head", "--json"]);
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["changes"], json!([]));
+    assert_eq!(report["removed"], json!([]));
+    fs::write(dir.path().join("bad"), "{}").unwrap();
+    assert_eq!(run(&["head", "--baseline", "bad"]).status.code(), Some(2));
+    let mut partial = scan.clone();
+    partial["unverified_components"] = json!([{"name":"missing"}]);
+    fs::write(dir.path().join("partial"), partial.to_string()).unwrap();
+    let out = run(&["partial"]);
+    assert!(
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .contains("Incomplete coverage")
+    );
+}
+
+#[test]
+fn mcp_serves_the_selected_snapshot_over_stdio() {
+    use std::{io::Write, process::Stdio};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("current.json");
+    std::fs::write(
+        &path,
+        json!({
+            "target": ".", "scanned_at": "2026-01-01T00:00:00Z", "sbom": {},
+            "matches": [{"purl": "pkg:npm/demo@1.2.0", "in_kev": true}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ward"))
+        .arg("mcp")
+        .arg(path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let requests = [
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}),
+        json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"ward_summary"}}),
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"ward_findings","arguments":{"limit":1}}}),
+        json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"ward_findings","arguments":{"limit":51}}}),
+    ];
+    for request in requests {
+        writeln!(input, "{request}").unwrap();
+    }
+    drop(input);
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let replies: Vec<Value> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(replies.len(), 5);
+    assert_eq!(replies[0]["result"]["protocolVersion"], "2025-06-18");
+    assert_eq!(replies[1]["result"]["tools"].as_array().unwrap().len(), 5);
+    assert_eq!(replies[2]["result"]["structuredContent"]["exploited"], 1);
+    assert_eq!(
+        replies[3]["result"]["structuredContent"]["items"][0]["purl"],
+        "pkg:npm/demo@1.2.0"
+    );
+    assert_eq!(replies[4]["error"]["code"], -32602);
 }

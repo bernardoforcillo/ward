@@ -192,6 +192,7 @@ pub fn merge_matches(
 
             let (severity, cvss_v3, cvss_v4) = extract_severity(vuln);
             matches.push(VulnMatch {
+                fixed_versions: fixed_versions(vuln, purl),
                 purl: purl.clone(),
                 component_name: Some(component.name.clone()),
                 component_version: component.version.clone(),
@@ -224,6 +225,74 @@ pub fn merge_matches(
     }
 
     matches
+}
+
+// Restrict hints to simple stable releases. A fixed event on another branch,
+// package or git range is not evidence that an upgrade applies here.
+fn fixed_versions(advisory: &Value, purl: &str) -> Vec<String> {
+    fn stable(raw: &str) -> Option<[u64; 3]> {
+        let mut parts = raw.strip_prefix('v').unwrap_or(raw).split('.');
+        let mut version = [0; 3];
+        for part in &mut version {
+            let digits = parts.next()?;
+            if !digits.bytes().all(|c| c.is_ascii_digit())
+                || (digits.len() > 1 && digits.starts_with('0'))
+            {
+                return None;
+            }
+            *part = digits.parse().ok()?;
+        }
+        parts.next().is_none().then_some(version)
+    }
+    let Some((package, current)) = purl
+        .rsplit_once('@')
+        .and_then(|(p, v)| Some((p, stable(v)?)))
+    else {
+        return vec![];
+    };
+    let mut fixes = std::collections::BTreeSet::new();
+    for affected in advisory["affected"].as_array().into_iter().flatten() {
+        if affected["package"]["purl"].as_str() != Some(package) {
+            continue;
+        }
+        for range in affected["ranges"].as_array().into_iter().flatten() {
+            if range["type"] != "SEMVER" {
+                continue;
+            }
+            let mut active = false;
+            for event in range["events"].as_array().into_iter().flatten() {
+                if let Some(start) = event["introduced"].as_str() {
+                    active = start == "0" || stable(start).is_some_and(|v| v <= current);
+                } else {
+                    if active
+                        && let Some(end) = event["fixed"].as_str()
+                        && stable(end).is_some_and(|v| v > current)
+                    {
+                        fixes.insert(end.to_owned());
+                    }
+                    active = false;
+                }
+            }
+        }
+    }
+    fixes.into_iter().collect()
+}
+
+#[test]
+fn hints_require_matching_package_and_interval() {
+    let advisory = serde_json::json!({"affected":[{"package":{"purl":"pkg:npm/demo"},"ranges":[
+        {"type":"SEMVER","events":[{"introduced":"0"},{"fixed":"1.0.0"},{"introduced":"2.0.0"},{"fixed":"2.1.1"}]},
+        {"type":"GIT","events":[{"introduced":"0"},{"fixed":"4.0.0"}]}
+    ]}]});
+    assert_eq!(fixed_versions(&advisory, "pkg:npm/demo@2.1.0"), ["2.1.1"]);
+    for p in [
+        "pkg:npm/demo@1.2.0",
+        "pkg:npm/demo@2.1.1",
+        "pkg:npm/other@2.1.0",
+        "pkg:npm/demo@2.1.0-beta",
+    ] {
+        assert!(fixed_versions(&advisory, p).is_empty());
+    }
 }
 
 #[cfg(test)]

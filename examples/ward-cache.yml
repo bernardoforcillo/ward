@@ -1,0 +1,79 @@
+# Use with the next Ward image, which preserves the original OSV refresh time.
+# Use only for public package identifiers. PR authors may read branch caches.
+name: Ward with cached advisory data
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: source
+          persist-credentials: false
+
+      - name: Create runner-owned cache directory
+        run: mkdir -p ward-state
+
+      - name: Restore advisory data
+        uses: actions/cache/restore@v5
+        with:
+          path: ward-state/feeds.db
+          key: ward-public-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            ward-public-v1-
+
+      - name: Scan with Ward
+        id: ward
+        uses: bernardoforcillo/ward@v0
+        env:
+          WARD_CACHE: /github/workspace/ward-state/feeds.db
+        with:
+          target: source
+          output: inventory.cdx.json
+          format: cyclonedx
+          fail-on: kev
+
+      - name: Upload the inventory
+        if: always() && hashFiles('inventory.cdx.json') != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: inventory
+          path: inventory.cdx.json
+          retention-days: 7
+
+      # Only the trusted default branch seeds shared entries. Rebuild a fresh
+      # database to exclude scan history, local paths and SQLite free pages.
+      - name: Retain current public advisory data only
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import sqlite3
+          from pathlib import Path
+          path = Path("ward-state/feeds.db")
+          output = path.with_suffix(".new")
+          if path.with_name("feeds.db-wal").exists():
+              raise SystemExit("Unexpected live WAL after scan")
+          with sqlite3.connect(output, uri=True) as db:
+              db.execute("ATTACH DATABASE 'file:ward-state/feeds.db?mode=ro&immutable=1' AS src")
+              db.execute("CREATE TABLE kev_meta(id INTEGER PRIMARY KEY CHECK(id=1), fetched_at TEXT NOT NULL, catalog_json TEXT NOT NULL)")
+              db.execute("CREATE TABLE osv_cache(purl TEXT PRIMARY KEY, fetched_at TEXT NOT NULL, vulns_json TEXT NOT NULL)")
+              db.execute("CREATE TABLE osv_vulns(vuln_id TEXT PRIMARY KEY, fetched_at TEXT NOT NULL, vuln_json TEXT NOT NULL)")
+              for table, hours in (("kev_meta", 24), ("osv_cache", 12), ("osv_vulns", 12)):
+                  db.execute(f"INSERT INTO main.{table} SELECT * FROM src.{table} WHERE julianday(fetched_at) >= julianday('now', ?)", (f"-{hours} hours",))
+          db.close()
+          output.replace(path)
+          PY
+
+      - name: Save public advisory data
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@v5
+        with:
+          path: ward-state/feeds.db
+          key: ward-public-v1-${{ github.run_id }}-${{ github.run_attempt }}

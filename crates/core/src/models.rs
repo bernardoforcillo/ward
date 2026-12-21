@@ -251,6 +251,9 @@ fn default_library_type() -> String {
 /// A matched vulnerability for a component, enriched with CISA KEV status.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VulnMatch {
+    /// Fixed releases reported by OSV for the matching package and SemVer interval.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fixed_versions: Vec<String>,
     /// Component Package URL.
     pub purl: String,
     /// Component name.

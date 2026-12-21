@@ -160,6 +160,19 @@ pub struct LogArgs {
 pub enum Commands {
     /// Generate or ingest an SBOM and match components against OSV + CISA KEV.
     Scan(Box<ScanArgs>),
+    /// Summarize Ward JSON and optionally compare it with a previous scan offline.
+    Review(ReviewArgs),
+    /// Set the baseline for stored checks from a Ward JSON report.
+    SetBaseline { report: PathBuf },
+    /// Compare two stored check IDs from ward history.
+    CompareChecks { baseline: String, current: String },
+    /// Summarize recent stored checks as a time series.
+    History {
+        #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u32).range(1..=50))]
+        limit: u32,
+    },
+    /// Serve a selected Ward report over MCP stdio.
+    Mcp(McpArgs),
     /// Check native SBOM scanner, local cache, and OSV reachability.
     Doctor,
     /// Refresh locally cached vulnerability data (the CISA KEV catalog).
@@ -287,6 +300,9 @@ pub struct OutputArgs {
     /// and a `manifest.json` with the SHA-256 of each file. With a key set, CycloneDX files are signed and the CSAF file and manifest get a `.sig` file.
     #[arg(long, help_heading = "Output")]
     pub bundle: Option<PathBuf>,
+    /// Save this verified scan in the configured check history.
+    #[arg(long, help_heading = "Output")]
+    pub save_check: bool,
 }
 
 /// Signing and CycloneDX version (shared by `scan` and `report`).
@@ -422,4 +438,30 @@ pub struct VerifyArgs {
     /// Trusted Ed25519 public key (SPKI PEM). Without it only integrity is checked.
     #[arg(long = "public-key")]
     pub public_key: Option<PathBuf>,
+}
+
+/// Arguments for offline review.
+#[derive(Debug, Args)]
+pub struct ReviewArgs {
+    /// Current Ward JSON scan. Defaults to the latest stored check.
+    pub current: Option<PathBuf>,
+    /// Previous Ward JSON scan for the same scope.
+    #[arg(long)]
+    pub baseline: Option<PathBuf>,
+    /// Emit structured JSON instead of Markdown.
+    #[arg(long)]
+    pub json: bool,
+    /// Append numeric metrics to the GitHub Actions output file.
+    #[arg(long)]
+    pub github_output: Option<PathBuf>,
+}
+
+/// Arguments for the local MCP server.
+#[derive(Debug, Args)]
+pub struct McpArgs {
+    /// Current Ward JSON scan. Defaults to the latest stored check.
+    pub current: Option<PathBuf>,
+    /// Optional previous scan for the same scope.
+    #[arg(long)]
+    pub baseline: Option<PathBuf>,
 }

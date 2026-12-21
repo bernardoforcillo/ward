@@ -19,7 +19,13 @@ pub const OSV_VULN: &str = "https://api.osv.dev/v1/vulns";
 /// Maximum number of PURLs queried per `querybatch` request.
 pub const BATCH_SIZE: usize = 100;
 
-const HYDRATE_KEYS: [&str; 4] = ["aliases", "summary", "severity", "database_specific"];
+const HYDRATE_KEYS: [&str; 5] = [
+    "affected",
+    "aliases",
+    "summary",
+    "severity",
+    "database_specific",
+];
 
 /// Outcome of an OSV batch lookup, distinguishing verified advisories from unverified PURLs.
 #[derive(Debug, Default, Clone)]
@@ -247,7 +253,7 @@ pub fn query_batch(purls: &[String], cache: &Cache) -> Result<OsvBatchResult> {
     for purl in purls {
         if let Some(cached) = cache.get_osv(purl)? {
             advisories.insert(purl.clone(), cached);
-            persist.insert(purl.clone());
+            // A cache hit must not extend the freshness window.
         } else {
             missing.push(purl.clone());
         }
@@ -281,19 +287,31 @@ pub fn query_batch(purls: &[String], cache: &Cache) -> Result<OsvBatchResult> {
     }
     let failed = fetch_details(ids, cache)?;
 
-    let keys: Vec<String> = advisories.keys().cloned().collect();
+    // Finish network requests before taking a write lock.
+    let tx = if persist.is_empty() {
+        None
+    } else {
+        Some(
+            cache
+                .conn
+                .unchecked_transaction()
+                .map_err(|e| crate::error::WardError::Cache(e.to_string()))?,
+        )
+    };
     let mut hydration_failures = 0usize;
-    for purl in keys {
-        if let Some(vulns) = advisories.get(&purl) {
-            let (hydrated, failed_ids) = hydrate_from_cache(vulns, cache, &failed)?;
-            if !failed_ids.is_empty() {
-                hydration_failures += failed_ids.len();
-                unverified_set.insert(purl.clone());
-            } else if persist.contains(&purl) {
-                cache.save_osv(&purl, &hydrated)?;
-            }
-            advisories.insert(purl, hydrated);
+    for (purl, vulns) in &mut advisories {
+        let (hydrated, failed_ids) = hydrate_from_cache(vulns, cache, &failed)?;
+        if !failed_ids.is_empty() {
+            hydration_failures += failed_ids.len();
+            unverified_set.insert(purl.clone());
+        } else if persist.contains(purl) {
+            cache.save_osv(purl, &hydrated)?;
         }
+        *vulns = hydrated;
+    }
+    if let Some(tx) = tx {
+        tx.commit()
+            .map_err(|e| crate::error::WardError::Cache(e.to_string()))?;
     }
 
     if hydration_failures > 0 {
@@ -317,4 +335,31 @@ pub fn ping() -> bool {
         Err(ureq::Error::StatusCode(code)) => matches!(code, 200 | 405 | 415),
         Err(_) => false,
     }
+}
+
+#[test]
+fn hydration_keeps_the_affected_ranges_for_review() {
+    let stub = json!({"id":"OSV-1"});
+    let detail = json!({"affected":[{"package":{"purl":"pkg:npm/demo"},
+        "ranges":[{"type":"SEMVER","events":[{"introduced":"0"},{"fixed":"1.0.0"}]}]}]});
+    assert_eq!(merge_detail(&stub, &detail)["affected"], detail["affected"]);
+}
+
+#[test]
+fn reading_cached_advisories_preserves_the_original_expiry() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = Cache::open(dir.path().join("cache.db")).unwrap();
+    let purl = "pkg:npm/demo@1.2.3";
+    let then = jiff::Timestamp::now() - jiff::SignedDuration::from_hours(1);
+    cache.save_osv_at(purl, &[], then).unwrap();
+    let result = query_batch(&[purl.to_owned()], &cache).unwrap();
+    assert!(result.advisories[purl].is_empty());
+    assert_eq!(
+        cache
+            .get_osv_with_meta(purl, false)
+            .unwrap()
+            .unwrap()
+            .fetched_at,
+        then
+    );
 }

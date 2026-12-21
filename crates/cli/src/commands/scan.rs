@@ -539,6 +539,26 @@ pub fn run(args: ScanArgs, log: LogArgs) -> ExitCode {
         );
     }
 
+    if args.output.save_check
+        && unverified == 0
+        && let Err(error) = outcome
+            .format_payload(OutputFormat::Json)
+            .map_err(|error| error.to_string())
+            .and_then(|json| {
+                super::checks::save(
+                    &json,
+                    serde_json::json!({
+                        "target": args.target, "directory": args.scope.dir,
+                        "project": args.scope.project, "exclude": args.scope.exclude,
+                        "workspace": !args.no_workspace, "vex": args.vex,
+                    }),
+                )
+                .map_err(|error| error.to_string())
+            })
+    {
+        return exit_with(2, Some(&error));
+    }
+
     let violations = outcome.license_violations(&args.policy.license_deny);
     if !violations.is_empty() {
         for v in violations.iter().take(20) {

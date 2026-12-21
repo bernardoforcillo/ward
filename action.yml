@@ -1,11 +1,24 @@
-name: "Ward SBOM & Vulnerability Scan"
-description: "SBOM generator and vulnerability scanner: CycloneDX, SPDX, VEX, SARIF, OSV, CISA KEV for EU CRA and BSI"
+name: "Ward Security Scan, CVE & SBOM"
+description: "Scan dependencies and containers, review new vulnerabilities, and generate CycloneDX, SPDX, VEX and SARIF reports."
 author: "bernardoforcillo"
 branding:
   icon: "shield"
   color: "blue"
 
 inputs:
+  baseline:
+    description: "Path to a previous Ward JSON scan for comparison. Policy checks still cover the entire current scan."
+    required: false
+  summary:
+    description: "Append a security review to the GitHub job summary."
+    required: false
+    default: "true"
+  review-output:
+    description: "Optional path for the Markdown review."
+    required: false
+  sbom-output:
+    description: "Optional extra CycloneDX file from the same scan."
+    required: false
   target:
     description: "Directory, lockfile, binary, CycloneDX JSON, Docker tarball, OCI layout, or OCI image reference."
     required: false
@@ -75,11 +88,33 @@ inputs:
     required: false
     default: "false"
 
+outputs:
+  components:
+    description: "Unique project components"
+  findings:
+    description: "Current findings"
+  exploited:
+    description: "Known exploited findings"
+  skipped:
+    description: "Skipped components"
+  unverified:
+    description: "Unverified components"
+  new-findings:
+    description: "New findings when a baseline is provided"
+  removed-findings:
+    description: "Findings no longer observed when comparing"
+  scan-exit-code:
+    description: "Original scan exit status"
+
 runs:
   using: "docker"
   image: "docker://ghcr.io/bernardoforcillo/ward:v0.3.3-action"
   entrypoint: "/usr/local/bin/ward-action-entrypoint.sh"
   env:
+    INPUT_BASELINE: ${{ inputs.baseline }}
+    INPUT_SUMMARY: ${{ inputs.summary }}
+    INPUT_REVIEW_OUTPUT: ${{ inputs.review-output }}
+    INPUT_SBOM_OUTPUT: ${{ inputs.sbom-output }}
     INPUT_TARGET: ${{ inputs.target }}
     INPUT_WORKSPACE: ${{ inputs.workspace }}
     INPUT_EXCLUDE: ${{ inputs.exclude }}
