@@ -4,13 +4,15 @@
 //! `pnpm-workspace.yaml`, `go.work`, and any nested directories containing supported lockfiles
 //! or ecosystem manifests.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
 use crate::error::{Result, WardError};
+use crate::sbom::NativeSbomScanner;
+use crate::sbom::native::inputs;
 use crate::scope::Scope;
 use crate::workspace::WorkspaceProject;
 
@@ -34,8 +36,10 @@ pub fn detect_ecosystems(dir: &Path) -> Vec<String> {
         set.insert("cargo".to_string());
     }
     if dir.join("package-lock.json").is_file()
+        || dir.join("npm-shrinkwrap.json").is_file()
         || dir.join("yarn.lock").is_file()
         || dir.join("pnpm-lock.yaml").is_file()
+        || dir.join("bun.lock").is_file()
         || dir.join("package.json").is_file()
     {
         set.insert("npm".to_string());
@@ -137,8 +141,10 @@ fn has_direct_lockfile(dir: &Path) -> bool {
             name,
             "Cargo.lock"
                 | "package-lock.json"
+                | "npm-shrinkwrap.json"
                 | "yarn.lock"
                 | "pnpm-lock.yaml"
+                | "bun.lock"
                 | "requirements.txt"
                 | "poetry.lock"
                 | "uv.lock"
@@ -214,7 +220,7 @@ fn expand_member_pattern(root: &Path, pattern: &str) -> Vec<PathBuf> {
 }
 
 fn parse_cargo_workspace_members(root: &Path) -> Vec<PathBuf> {
-    let Ok(content) = fs::read_to_string(root.join("Cargo.toml")) else {
+    let Ok(content) = inputs::read_text(&root.join("Cargo.toml")) else {
         return Vec::new();
     };
     let mut in_workspace = false;
@@ -254,39 +260,40 @@ fn parse_cargo_workspace_members(root: &Path) -> Vec<PathBuf> {
     let Some(start) = raw_list.find('[') else {
         return Vec::new();
     };
-    let end = raw_list.rfind(']').unwrap_or(raw_list.len());
+    let list = &raw_list[start + 1..];
+    let list = &list[..list.rfind(']').unwrap_or(list.len())];
     let mut out = Vec::new();
-    for item in raw_list[start + 1..end].split(',') {
+    for item in list.split(',') {
         out.extend(expand_member_pattern(root, item));
     }
     out
 }
 
-fn parse_package_json_workspaces(root: &Path) -> Vec<PathBuf> {
-    let Ok(content) = fs::read_to_string(root.join("package.json")) else {
+/// Workspace member patterns declared by `package.json` and `pnpm-workspace.yaml` in `root`.
+pub(crate) fn npm_workspace_patterns(root: &Path) -> Vec<String> {
+    let mut patterns = package_json_workspaces(root);
+    patterns.extend(pnpm_workspace_packages(root));
+    patterns
+}
+
+fn package_json_workspaces(root: &Path) -> Vec<String> {
+    let Ok(content) = inputs::read_text(&root.join("package.json")) else {
         return Vec::new();
     };
     let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(&content) else {
         return Vec::new();
     };
-    let Some(ws) = obj.get("workspaces") else {
-        return Vec::new();
-    };
-    let patterns: Vec<&str> = if let Some(arr) = ws.as_array() {
-        arr.iter().filter_map(Value::as_str).collect()
-    } else if let Some(arr) = ws.get("packages").and_then(Value::as_array) {
-        arr.iter().filter_map(Value::as_str).collect()
-    } else {
-        Vec::new()
-    };
-    patterns
+    obj.get("workspaces")
+        .and_then(|ws| ws.as_array().or_else(|| ws.get("packages")?.as_array()))
         .into_iter()
-        .flat_map(|p| expand_member_pattern(root, p))
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(ToString::to_string)
         .collect()
 }
 
-fn parse_pnpm_workspace(root: &Path) -> Vec<PathBuf> {
-    let Ok(content) = fs::read_to_string(root.join("pnpm-workspace.yaml")) else {
+fn pnpm_workspace_packages(root: &Path) -> Vec<String> {
+    let Ok(content) = inputs::read_text(&root.join("pnpm-workspace.yaml")) else {
         return Vec::new();
     };
     let mut in_packages = false;
@@ -302,8 +309,8 @@ fn parse_pnpm_workspace(root: &Path) -> Vec<PathBuf> {
         }
         if in_packages {
             if let Some(item) = line.strip_prefix('-') {
-                out.extend(expand_member_pattern(root, item));
-            } else if !line.starts_with(' ') && line.ends_with(':') {
+                out.push(item.trim().trim_matches(['"', '\'']).to_string());
+            } else if line.ends_with(':') {
                 break;
             }
         }
@@ -312,7 +319,7 @@ fn parse_pnpm_workspace(root: &Path) -> Vec<PathBuf> {
 }
 
 fn parse_go_work(root: &Path) -> Vec<PathBuf> {
-    let Ok(content) = fs::read_to_string(root.join("go.work")) else {
+    let Ok(content) = inputs::read_text(&root.join("go.work")) else {
         return Vec::new();
     };
     let mut in_use_block = false;
@@ -368,6 +375,39 @@ fn walk_for_lockfile_projects(root: &Path, dir: &Path, found: &mut Vec<PathBuf>)
     }
 }
 
+/// Topmost directories outside every project in `owned` that hold a file some parser reads.
+fn walk_for_stray_inputs(
+    dir: &Path,
+    scanner: &NativeSbomScanner,
+    owned: &HashSet<PathBuf>,
+    excluded: &HashSet<PathBuf>,
+    found: &mut Vec<PathBuf>,
+) {
+    if owned.contains(dir) || excluded.contains(dir) {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut children = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_file() && scanner.recognizes(&entry.path()) {
+            found.push(dir.to_path_buf());
+            return;
+        }
+        let ignored = |name: &str| IGNORED_DIRS.contains(&name);
+        if ft.is_dir() && !entry.file_name().to_str().is_some_and(ignored) {
+            children.push(entry.path());
+        }
+    }
+    for child in children {
+        walk_for_stray_inputs(&child, scanner, owned, excluded, found);
+    }
+}
+
 fn relative_label(root: &Path, dir: &Path) -> String {
     if dir == root {
         return ".".to_string();
@@ -415,8 +455,9 @@ pub fn discover_workspace_scoped(root: &Path, scope: &Scope) -> Result<Vec<Works
 
     let mut candidates: Vec<PathBuf> = Vec::new();
     candidates.extend(parse_cargo_workspace_members(root));
-    candidates.extend(parse_package_json_workspaces(root));
-    candidates.extend(parse_pnpm_workspace(root));
+    for pattern in npm_workspace_patterns(root) {
+        candidates.extend(expand_member_pattern(root, &pattern));
+    }
     candidates.extend(parse_go_work(root));
     walk_for_lockfile_projects(root, root, &mut candidates);
 
@@ -448,6 +489,27 @@ pub fn discover_workspace_scoped(root: &Path, scope: &Scope) -> Result<Vec<Works
         );
     }
 
+    // In a workspace without a root project, files that only a parser recognizes (such as an
+    // `app/lib/x/library.json`) would belong to nobody and be lost: give them a project.
+    if by_rel.len() > 1 && !by_rel.contains_key(".") {
+        let owned: HashSet<PathBuf> = by_rel.values().map(|p| p.path.clone()).collect();
+        let mut stray = Vec::new();
+        let scanner = NativeSbomScanner::with_default_parsers();
+        walk_for_stray_inputs(root, &scanner, &owned, &excluded, &mut stray);
+        for dir in stray {
+            let rel = relative_label(root, &dir);
+            by_rel.insert(
+                rel.clone(),
+                WorkspaceProject {
+                    name: project_name(root, &dir, &rel),
+                    ecosystems: detect_ecosystems(&dir),
+                    path: dir,
+                    relative_path: rel,
+                },
+            );
+        }
+    }
+
     // Ensure `.` (root) appears first when present, followed by sorted relative paths.
     let mut projects: Vec<WorkspaceProject> = by_rel.into_values().collect();
     projects.sort_by(|a, b| {
@@ -471,4 +533,48 @@ pub fn discover_workspace_scoped(root: &Path, scope: &Scope) -> Result<Vec<Works
     }
 
     Ok(projects)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write(root: &Path, files: &[(&str, &str)]) {
+        for (path, content) in files {
+            let path = root.join(path);
+            fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+            fs::write(path, content).expect("write");
+        }
+    }
+
+    #[test]
+    fn malformed_cargo_members_do_not_panic() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for members in ["] [", "[", "]", "[ ] [", "[\"a\""] {
+            let toml = format!("[workspace]\nmembers = {members}\n");
+            write(dir.path(), &[("Cargo.toml", &toml)]);
+            assert_eq!(discover_workspace(dir.path()).expect("discover").len(), 1);
+        }
+    }
+
+    #[test]
+    fn files_only_a_parser_knows_get_a_project_in_a_rootless_workspace() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write(
+            dir.path(),
+            &[
+                ("a/Cargo.lock", ""),
+                ("b/npm-shrinkwrap.json", "{}"),
+                ("lib/x/library.json", "{}"),
+                ("skip/library.json", "{}"),
+            ],
+        );
+        let scope = Scope {
+            exclude: vec!["skip".to_string()],
+            projects: Vec::new(),
+        };
+        let found = discover_workspace_scoped(dir.path(), &scope).expect("discover");
+        let paths: Vec<&str> = found.iter().map(|p| p.relative_path.as_str()).collect();
+        assert_eq!(paths, ["a", "b", "lib/x"]);
+    }
 }

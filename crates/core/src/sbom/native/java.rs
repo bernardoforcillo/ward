@@ -1,5 +1,6 @@
 //! Pure-Rust parsers for Java Maven `pom.xml` and Gradle `gradle.lockfile`.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -61,7 +62,54 @@ fn extract_xml_tag(block: &str, tag: &str) -> Option<String> {
     }
 }
 
-/// Collect `<properties>` entries plus the project's own version (`project.version`).
+/// Remove every `open`...`close` span, such as comments or `<exclusions>`.
+fn strip_spans<'a>(xml: &'a str, open: &str, close: &str) -> Cow<'a, str> {
+    let mut out = String::new();
+    let mut rest = xml;
+    while let Some(start) = rest.find(open) {
+        let Some(len) = rest[start..].find(close) else {
+            break;
+        };
+        out.push_str(&rest[..start]);
+        rest = &rest[start + len + close.len()..];
+    }
+    if out.is_empty() && rest.len() == xml.len() {
+        return Cow::Borrowed(xml);
+    }
+    out.push_str(rest);
+    Cow::Owned(out)
+}
+
+/// The version a Maven `<version>` pins: itself, or `1.0` for the exact range `[1.0]`. `None` for
+/// real ranges and the floating `LATEST` / `RELEASE`, whose result this file does not record.
+fn pinned_maven_version(raw: &str) -> Option<&str> {
+    let version = match raw.strip_prefix('[').and_then(|v| v.strip_suffix(']')) {
+        Some(exact) => exact.trim(),
+        None => raw,
+    };
+    let floating = version.is_empty()
+        || version.contains(['[', ']', '(', ')', ','])
+        || matches!(version, "LATEST" | "RELEASE");
+    (!floating).then_some(version)
+}
+
+/// The project's own `<groupId>`, inherited from `<parent>` when it declares none.
+fn project_group_id(content: &str) -> Option<String> {
+    let mut head = strip_spans(content, "<parent>", "</parent>").into_owned();
+    for block in ["dependencies", "dependencyManagement", "build", "profiles"] {
+        if let Some(at) = head.find(&format!("<{block}>")) {
+            head.truncate(at);
+        }
+    }
+    extract_xml_tag(&head, "groupId").or_else(|| {
+        let start = content.find("<parent>")?;
+        let end = start + content[start..].find("</parent>")?;
+        extract_xml_tag(&content[start..end], "groupId")
+    })
+}
+
+/// Collect `<properties>` entries plus the project's own version (`project.version`)
+/// and group (`project.groupId`).
 fn collect_pom_properties(content: &str) -> BTreeMap<String, String> {
     let mut props = BTreeMap::new();
     if let Some(start) = content.find("<properties>")
@@ -73,7 +121,7 @@ fn collect_pom_properties(content: &str) -> BTreeMap<String, String> {
                 break;
             };
             let tag = &rest[open + 1..open + close];
-            if tag.starts_with('/') || tag.contains(' ') || tag.is_empty() {
+            if tag.starts_with('/') || tag.ends_with('/') || tag.contains(' ') || tag.is_empty() {
                 rest = &rest[open + close + 1..];
                 continue;
             }
@@ -100,6 +148,9 @@ fn collect_pom_properties(content: &str) -> BTreeMap<String, String> {
         props.insert("project.version".to_string(), version.clone());
         props.insert("pom.version".to_string(), version);
     }
+    if let Some(group) = project_group_id(content) {
+        props.insert("project.groupId".to_string(), group);
+    }
     props
 }
 
@@ -122,6 +173,41 @@ fn resolve_pom_value(raw: &str, props: &BTreeMap<String, String>) -> Result<Stri
     Err(raw.to_string())
 }
 
+fn maven_dependency(
+    raw_group: &str,
+    raw_artifact: &str,
+    raw_version: Option<String>,
+    props: &BTreeMap<String, String>,
+) -> Component {
+    let resolved = resolve_pom_value(raw_group, props)
+        .and_then(|group| Ok((group, resolve_pom_value(raw_artifact, props)?)));
+    let (group, artifact) = match resolved {
+        Ok(coordinates) => coordinates,
+        Err(name) => {
+            let reason = format!("unresolved coordinate property `{name}`");
+            return unresolved_maven_component(raw_group, raw_artifact, &reason);
+        }
+    };
+    // Versions managed by a parent POM or BOM cannot be resolved from this file.
+    let Some(raw) = raw_version else {
+        let reason = "version managed by a parent POM or BOM";
+        return unresolved_maven_component(&group, &artifact, reason);
+    };
+    match resolve_pom_value(&raw, props) {
+        Ok(version) => match pinned_maven_version(&version) {
+            Some(pinned) => make_maven_component(&group, &artifact, pinned),
+            None => {
+                let reason = format!("version not pinned (`{version}`)");
+                unresolved_maven_component(&group, &artifact, &reason)
+            }
+        },
+        Err(name) => {
+            let reason = format!("unresolved version property `{name}`");
+            unresolved_maven_component(&group, &artifact, &reason)
+        }
+    }
+}
+
 /// Parses `<dependency>` entries from Maven `pom.xml` files.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct MavenPomParser;
@@ -137,6 +223,7 @@ impl LockfileParser for MavenPomParser {
 
     fn parse(&self, content: &str) -> Vec<Component> {
         let mut out = Vec::new();
+        let content = &*strip_spans(content, "<!--", "-->");
         let props = collect_pom_properties(content);
         let mut rest = content;
         while let Some(start) = rest.find("<dependency>") {
@@ -144,28 +231,18 @@ impl LockfileParser for MavenPomParser {
             let Some(end) = after_open.find("</dependency>") else {
                 break;
             };
-            let block = &after_open[..end];
+            // An exclusion has its own <groupId> and <artifactId>.
+            let block = strip_spans(&after_open[..end], "<exclusions>", "</exclusions>");
             if let (Some(group), Some(artifact)) = (
-                extract_xml_tag(block, "groupId").map(|g| resolve_pom_value(&g, &props)),
-                extract_xml_tag(block, "artifactId"),
-            ) && let Ok(group) = group
-            {
-                match extract_xml_tag(block, "version") {
-                    Some(raw) => match resolve_pom_value(&raw, &props) {
-                        Ok(version) => out.push(make_maven_component(&group, &artifact, &version)),
-                        Err(name) => out.push(unresolved_maven_component(
-                            &group,
-                            &artifact,
-                            &format!("unresolved version property `{name}`"),
-                        )),
-                    },
-                    // Versions managed by a parent POM or BOM cannot be resolved from this file.
-                    None => out.push(unresolved_maven_component(
-                        &group,
-                        &artifact,
-                        "version managed by a parent POM or BOM",
-                    )),
-                }
+                extract_xml_tag(&block, "groupId"),
+                extract_xml_tag(&block, "artifactId"),
+            ) {
+                out.push(maven_dependency(
+                    &group,
+                    &artifact,
+                    extract_xml_tag(&block, "version"),
+                    &props,
+                ));
             }
             rest = &after_open[end + "</dependency>".len()..];
         }
@@ -204,5 +281,56 @@ impl LockfileParser for GradleLockParser {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(dependencies: &str) -> Vec<Component> {
+        MavenPomParser.parse(&format!(
+            "<project><parent><groupId>org.acme</groupId></parent><artifactId>app</artifactId>\
+             <version>1.0</version><dependencies>{dependencies}</dependencies></project>"
+        ))
+    }
+
+    fn dependency(group: &str, version: &str) -> String {
+        format!(
+            "<dependency><exclusions><exclusion><groupId>x</groupId><artifactId>y</artifactId>\
+             </exclusion></exclusions><groupId>{group}</groupId><artifactId>a</artifactId>\
+             <version>{version}</version></dependency>"
+        )
+    }
+
+    #[test]
+    fn exclusions_and_comments_are_not_dependencies() {
+        let real = dependency("g", "1.0");
+        let comps = parse(&format!("<!-- {} -->{real}", dependency("old", "0.1")));
+        assert_eq!(comps.len(), 1);
+        assert_eq!(comps[0].purl.as_deref(), Some("pkg:maven/g/a@1.0"));
+    }
+
+    #[test]
+    fn self_closing_properties_do_not_hide_later_ones() {
+        let props = collect_pom_properties("<properties><args/><v>1.0</v></properties>");
+        assert_eq!(props.get("v").map(String::as_str), Some("1.0"));
+    }
+
+    #[test]
+    fn ranges_and_unresolved_groups_stay_visible_without_a_purl() {
+        for (group, version) in [
+            ("g", "[1.0,2.0)"),
+            ("g", "(,1.0]"),
+            ("g", "LATEST"),
+            ("${unknown.group}", "1.0"),
+        ] {
+            let comps = parse(&dependency(group, version));
+            assert_eq!(comps.len(), 1, "{group} {version}");
+            assert_eq!(comps[0].purl, None, "{group} {version}");
+            assert!(comps[0].skipped_reason.is_some());
+        }
+        let exact = parse(&dependency("${project.groupId}", "[1.0]"));
+        assert_eq!(exact[0].purl.as_deref(), Some("pkg:maven/org.acme/a@1.0"));
     }
 }

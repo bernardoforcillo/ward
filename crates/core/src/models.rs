@@ -93,7 +93,7 @@ impl OutputFormat {
     }
 }
 
-/// Failure threshold for `--fail-on`.
+/// Failure threshold for `--fail-on`. Known malicious packages fail all of them except `none`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum FailOn {
@@ -248,6 +248,31 @@ fn default_library_type() -> String {
     "library".to_string()
 }
 
+/// Exploitation status of one CVE of an advisory that covers several.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CveStatus {
+    /// Uppercase CVE identifier.
+    pub cve_id: String,
+    /// ENISA EUVD identifier, when enrichment found one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub euvd_id: Option<String>,
+    /// Whether ENISA EUVD marks this CVE as actively exploited.
+    #[serde(default)]
+    pub in_euvd_kev: bool,
+    /// Whether this CVE appears in the CISA KEV catalog.
+    #[serde(default)]
+    pub in_kev: bool,
+    /// CISA KEV federal remediation due date, if applicable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kev_due_date: Option<Timestamp>,
+    /// Date added to CISA KEV, if applicable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kev_added_at: Option<Timestamp>,
+    /// CISA KEV known ransomware campaign use indicator.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kev_ransomware: Option<String>,
+}
+
 /// A matched vulnerability for a component, enriched with CISA KEV status.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VulnMatch {
@@ -277,6 +302,10 @@ pub struct VulnMatch {
     /// CVSS v4.0 base score, if the advisory carries a `CVSS:4.0/…` vector.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cvss_v4: Option<f64>,
+    /// Whether enrichment found no score for some of the CVEs this match covers, so the real
+    /// severity may be higher than the one shown.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub score_incomplete: bool,
     /// Optional EPSS exploit probability (`0.0..=1.0`).
     #[serde(default)]
     pub epss: Option<f64>,
@@ -304,6 +333,18 @@ pub struct VulnMatch {
     /// Advisory aliases (e.g., CVE IDs, GHSA IDs).
     #[serde(default)]
     pub aliases: Vec<String>,
+    /// Upstream vulnerabilities covered by a distribution advisory (OSV `upstream`). One
+    /// advisory may cover several CVEs, so these are not aliases of each other.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub upstream: Vec<String>,
+    /// Status of each CVE when the advisory covers several, without those a VEX file rules out.
+    /// Empty for a single CVE, whose status is that of the match.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cves: Vec<CveStatus>,
+    /// Whether the package itself is reported as malicious (OSV `MAL-*` advisories).
+    /// Read it with [`VulnMatch::is_malicious`], which also covers older reports.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub malicious: bool,
     /// Triage status (defaults to `"open"`).
     #[serde(default = "default_status")]
     pub status: String,
@@ -316,10 +357,72 @@ pub struct VulnMatch {
 }
 
 impl VulnMatch {
+    /// Take the reported CVE and the CISA KEV fields from the most urgent of [`Self::cves`]: the
+    /// exploited one with the earliest due date, else the first.
+    pub(crate) fn report_most_urgent_cve(&mut self) {
+        let kev = self
+            .cves
+            .iter()
+            .filter(|c| c.in_kev)
+            .min_by_key(|c| (c.kev_due_date.is_none(), c.kev_due_date));
+        let Some(reported) = kev.or(self.cves.first()).cloned() else {
+            return;
+        };
+        self.cve_id = Some(reported.cve_id);
+        self.in_kev = reported.in_kev;
+        self.kev_due_date = reported.kev_due_date;
+        self.kev_added_at = reported.kev_added_at;
+        self.kev_ransomware = reported.kev_ransomware;
+    }
+
     /// Return `true` when this vulnerability is flagged as actively exploited
     /// in either CISA KEV or ENISA EUVD.
     pub fn is_exploited(&self) -> bool {
         self.in_kev || self.in_euvd_kev
+    }
+
+    /// Return `true` when the package is known malware (a `MAL-*` advisory) rather than
+    /// software with a vulnerability.
+    pub fn is_malicious(&self) -> bool {
+        self.malicious
+            || self
+                .osv_id
+                .iter()
+                .chain(&self.aliases)
+                .any(|id| is_malware_id(id))
+    }
+
+    /// Return `true` when neither a severity nor a CVSS score is known, so severity
+    /// thresholds cannot judge this match.
+    pub fn is_unscored(&self) -> bool {
+        self.severity_rank() == 0
+            && self.max_cvss().is_none()
+            && !self
+                .severity
+                .as_deref()
+                .is_some_and(|s| s.eq_ignore_ascii_case("NONE"))
+    }
+
+    /// Severity from 4 (critical) to 1 (low), or 0 when unknown or none.
+    fn severity_rank(&self) -> u8 {
+        match self
+            .severity
+            .as_deref()
+            .map(str::to_ascii_uppercase)
+            .as_deref()
+        {
+            Some("CRITICAL") => 4,
+            Some("HIGH") => 3,
+            Some("MEDIUM" | "MODERATE") => 2,
+            Some("LOW") => 1,
+            _ => match self.max_cvss() {
+                Some(s) if s >= 9.0 => 4,
+                Some(s) if s >= 7.0 => 3,
+                Some(s) if s >= 4.0 => 2,
+                Some(s) if s > 0.0 => 1,
+                _ => 0,
+            },
+        }
     }
 
     /// Highest known CVSS base score across v3 and v4.0, if any.
@@ -331,8 +434,37 @@ impl VulnMatch {
     }
 }
 
+/// Whether an advisory ID belongs to the OpenSSF malicious-packages database.
+fn is_malware_id(id: &str) -> bool {
+    id.get(..4)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("MAL-"))
+}
+
 fn default_status() -> String {
     "open".to_string()
+}
+
+/// A file or directory in scope that could not be read, or whose content is damaged. Its
+/// dependencies may be missing from the scan.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnreadInput {
+    /// Path relative to the scan target, `/`-separated.
+    pub path: String,
+    /// Why it could not be read.
+    #[serde(default)]
+    pub reason: String,
+}
+
+impl UnreadInput {
+    /// Record `path` with a `reason`. Paths come from the scanned tree and end up on terminals and
+    /// in reports, so control characters are replaced.
+    pub fn new(path: &str, reason: &str) -> Self {
+        let clean = |text: &str| text.replace(char::is_control, "\u{FFFD}");
+        Self {
+            path: clean(path),
+            reason: clean(reason),
+        }
+    }
 }
 
 /// Normalized CycloneDX SBOM document.
@@ -362,6 +494,16 @@ pub struct SbomDocument {
     /// File declaring each component (by PURL), relative to the scanned directory.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub sources: std::collections::BTreeMap<String, String>,
+    /// Inputs that could not be read: the component list may be incomplete.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unread_inputs: Vec<UnreadInput>,
+    /// RPM databases and manifests of an image, whose packages were not checked. Unlike
+    /// `unread_inputs` they do not make a scan incomplete, but it must not be called clean.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unread_rpm_databases: Vec<String>,
+    /// Notes on what the SBOM does not cover. A scan moves them to [`ScanResult::warnings`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     /// Original raw JSON payload, when parsed from an existing CycloneDX document.
     #[serde(default)]
     pub raw: serde_json::Map<String, serde_json::Value>,
@@ -394,9 +536,23 @@ impl Default for SbomDocument {
             components: Vec::new(),
             root_dependencies: Vec::new(),
             sources: std::collections::BTreeMap::new(),
+            unread_inputs: Vec::new(),
+            unread_rpm_databases: Vec::new(),
+            warnings: Vec::new(),
             raw: serde_json::Map::new(),
         }
     }
+}
+
+/// Age of the CISA KEV catalog a scan used.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KevCatalogStatus {
+    /// When the catalog was downloaded, if known.
+    #[serde(default)]
+    pub fetched_at: Option<Timestamp>,
+    /// Whether the catalog could not be refreshed and is too old to rely on.
+    #[serde(default)]
+    pub outdated: bool,
 }
 
 /// Complete output of a scan run.
@@ -411,7 +567,8 @@ pub struct ScanResult {
     /// Vulnerability matches across all components.
     #[serde(default)]
     pub matches: Vec<VulnMatch>,
-    /// Components skipped due to missing or invalid PURLs.
+    /// Dependencies that could not be looked up, for the cause in `skipped_reason`. Packages of
+    /// the scanned project itself have no PURL either and are only in `sbom`.
     #[serde(default)]
     pub skipped_components: Vec<Component>,
     /// Components that could not be verified (e.g. OSV network failure or hydration error).
@@ -420,12 +577,21 @@ pub struct ScanResult {
     /// Non-fatal warnings emitted during scanning.
     #[serde(default)]
     pub warnings: Vec<String>,
+    /// Age of the CISA KEV catalog used. Absent in reports of older versions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kev_catalog: Option<KevCatalogStatus>,
 }
 
 impl ScanResult {
-    /// Return `true` when one or more components could not be verified against OSV.
+    /// Return `true` when the KEV catalog was too old to rely on, which makes the scan partial.
+    pub fn kev_outdated(&self) -> bool {
+        self.kev_catalog.as_ref().is_some_and(|c| c.outdated)
+    }
+
+    /// Return `true` when one or more components could not be verified against OSV, or an input
+    /// could not be read.
     pub fn has_unverified(&self) -> bool {
-        !self.unverified_components.is_empty()
+        !self.unverified_components.is_empty() || !self.sbom.unread_inputs.is_empty()
     }
     /// Return all matches flagged as actively exploited (CISA KEV or ENISA EUVD).
     pub fn kev_hits(&self) -> Vec<&VulnMatch> {
@@ -433,7 +599,12 @@ impl ScanResult {
     }
 
     /// Evaluate whether this scan result triggers the configured `--fail-on` threshold.
+    ///
+    /// A known malicious package fails every threshold except [`FailOn::None`].
     pub fn fails(&self, threshold: FailOn) -> bool {
+        if threshold != FailOn::None && self.matches.iter().any(VulnMatch::is_malicious) {
+            return true;
+        }
         match threshold {
             FailOn::None => false,
             FailOn::Kev => self.matches.iter().any(VulnMatch::is_exploited),
@@ -445,27 +616,7 @@ impl ScanResult {
             }
             FailOn::Critical | FailOn::High => {
                 let cutoff = if threshold == FailOn::Critical { 4 } else { 3 };
-                self.matches.iter().any(|m| {
-                    let rank = match m
-                        .severity
-                        .as_deref()
-                        .map(str::to_ascii_uppercase)
-                        .as_deref()
-                    {
-                        Some("CRITICAL") => 4,
-                        Some("HIGH") => 3,
-                        Some("MEDIUM" | "MODERATE") => 2,
-                        Some("LOW") => 1,
-                        _ => match m.max_cvss() {
-                            Some(s) if s >= 9.0 => 4,
-                            Some(s) if s >= 7.0 => 3,
-                            Some(s) if s >= 4.0 => 2,
-                            Some(s) if s > 0.0 => 1,
-                            _ => 0,
-                        },
-                    };
-                    rank >= cutoff
-                })
+                self.matches.iter().any(|m| m.severity_rank() >= cutoff)
             }
         }
     }
@@ -525,6 +676,7 @@ mod kev_overdue_tests {
             skipped_components: vec![],
             unverified_components: vec![],
             warnings: vec![],
+            kev_catalog: None,
         }
     }
 
@@ -579,5 +731,52 @@ mod format_registry_tests {
                 "{specific} must precede .json"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod malicious_tests {
+    use super::*;
+
+    fn scan(vuln: serde_json::Value) -> ScanResult {
+        serde_json::from_value(serde_json::json!({
+            "target": ".", "scanned_at": "2026-01-01T00:00:00Z", "sbom": {}, "matches": [vuln],
+        }))
+        .expect("reports without the newer fields still load")
+    }
+
+    #[test]
+    fn malware_fails_every_threshold_except_none() {
+        for vuln in [
+            serde_json::json!({"purl": "pkg:npm/evil@1.0.0", "osv_id": "MAL-2024-1"}),
+            serde_json::json!({"purl": "pkg:npm/evil@1.0.0", "osv_id": "GHSA-1", "aliases": ["MAL-2024-1"]}),
+            serde_json::json!({"purl": "pkg:npm/evil@1.0.0", "osv_id": "X-1", "malicious": true}),
+        ] {
+            let result = scan(vuln);
+            for level in [
+                FailOn::Kev,
+                FailOn::KevOverdue,
+                FailOn::Critical,
+                FailOn::High,
+            ] {
+                assert!(result.fails(level), "{level:?}");
+            }
+            assert!(!result.fails(FailOn::None));
+        }
+    }
+
+    #[test]
+    fn unscored_matches_are_told_apart_from_harmless_ones() {
+        let unscored = |extra: serde_json::Value| {
+            let mut vuln = serde_json::json!({"purl": "pkg:npm/a@1.0.0", "osv_id": "OSV-1"});
+            vuln.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            scan(vuln).matches[0].is_unscored()
+        };
+        assert!(unscored(serde_json::json!({})));
+        assert!(!unscored(serde_json::json!({"severity": "NONE"})));
+        assert!(!unscored(serde_json::json!({"severity": "LOW"})));
+        assert!(!unscored(serde_json::json!({"cvss_v3": 0.0})));
     }
 }

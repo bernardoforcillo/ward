@@ -6,8 +6,10 @@ use std::process::ExitCode;
 
 use ward_core::cache::Cache;
 use ward_core::error::Result as CoreResult;
-use ward_core::models::{FailOn, OutputFormat, SbomEntity, ScanResult};
+use ward_core::models::{FailOn, OutputFormat, SbomEntity, ScanResult, UnreadInput, VulnMatch};
+use ward_core::providers::remote_image_target;
 use ward_core::report::{format_payload, format_workspace_payload, infer_format_from_path};
+use ward_core::sanitize::terminal;
 use ward_core::sbom::{Profile, bsi_compliance_warnings, compliance_warnings};
 use ward_core::scope::Scope;
 use ward_core::workspace::{WorkspaceScanResult, discover_workspace_scoped, run_workspace_scan};
@@ -32,9 +34,7 @@ impl ScanOutcome {
                 cache.save_scan(res)?;
             }
             Self::Workspace(ws) => {
-                for project in &ws.projects {
-                    cache.save_scan(&project.result)?;
-                }
+                cache.save_workspace_scan(ws)?;
             }
         }
         Ok(())
@@ -94,6 +94,46 @@ impl ScanOutcome {
         match self {
             Self::Single(res) => res.unverified_components.len(),
             Self::Workspace(ws) => ws.summary.total_unverified,
+        }
+    }
+
+    fn unread_inputs(&self) -> Vec<UnreadInput> {
+        match self {
+            Self::Single(res) => res.sbom.unread_inputs.clone(),
+            Self::Workspace(ws) => ws.all_unread_inputs(),
+        }
+    }
+
+    /// Warnings for stderr, when the table that normally shows them is not printed.
+    fn warnings(&self) -> Vec<String> {
+        match self {
+            Self::Single(res) => res.warnings.clone(),
+            Self::Workspace(ws) => ws
+                .projects
+                .iter()
+                .flat_map(|p| {
+                    p.result
+                        .warnings
+                        .iter()
+                        .map(|w| format!("[{}] {w}", p.relative_path))
+                })
+                .chain(ws.warnings.iter().cloned())
+                .collect(),
+        }
+    }
+
+    fn kev_outdated(&self) -> bool {
+        match self {
+            Self::Single(res) => res.kev_outdated(),
+            Self::Workspace(ws) => ws.kev_outdated(),
+        }
+    }
+
+    fn count_matches(&self, predicate: fn(&VulnMatch) -> bool) -> usize {
+        let count = |res: &ScanResult| res.matches.iter().filter(|m| predicate(m)).count();
+        match self {
+            Self::Single(res) => count(res),
+            Self::Workspace(ws) => ws.projects.iter().map(|p| count(&p.result)).sum(),
         }
     }
 
@@ -348,6 +388,18 @@ pub fn run(args: ScanArgs, log: LogArgs) -> ExitCode {
             }
         });
 
+    if !log.quiet
+        && let Some(image) = remote_image_target(&target)
+    {
+        eprintln!(
+            "ward: '{}' is not a local path; scanning the remote image {}/{}:{}.",
+            terminal(&target),
+            image.registry,
+            image.repository,
+            image.reference
+        );
+    }
+
     let opts_target = target.clone();
     let opts = ScanOptions {
         target,
@@ -378,6 +430,8 @@ pub fn run(args: ScanArgs, log: LogArgs) -> ExitCode {
     };
 
     let mut outcome = outcome;
+    // Applied together: the CVEs of one advisory may be covered by statements in several files.
+    let mut vex = ward_core::vexfile::VexInput::default();
     for path in &args.vex {
         let text = match std::fs::read_to_string(path) {
             Ok(t) => t,
@@ -388,15 +442,21 @@ pub fn run(args: ScanArgs, log: LogArgs) -> ExitCode {
                 );
             }
         };
-        let vex = match ward_core::vexfile::VexInput::parse(&text) {
-            Ok(v) => v,
+        match ward_core::vexfile::VexInput::parse(&text) {
+            Ok(v) => vex.extend(v),
             Err(e) => return exit_with(2, Some(&format!("{}: {e}", path.display()))),
-        };
+        }
+    }
+    if !args.vex.is_empty() {
         let suppressed = outcome.apply_vex(&vex);
         if !log.quiet {
             eprintln!(
                 "ward: VEX {} — {suppressed} finding(s) suppressed ({} not_affected statement(s)).",
-                path.display(),
+                args.vex
+                    .iter()
+                    .map(|path| path.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", "),
                 vex.len()
             );
         }
@@ -433,9 +493,9 @@ pub fn run(args: ScanArgs, log: LogArgs) -> ExitCode {
             Err(msg) => return exit_with(2, Some(&msg)),
         };
         if !log.quiet {
-            println!("Wrote {} to {}", fmt.as_str(), path.display());
+            eprintln!("Wrote {} to {}", fmt.as_str(), path.display());
             if let Some(sig) = signature_path {
-                println!("Wrote detached signature to {}", sig.display());
+                eprintln!("Wrote detached signature to {}", sig.display());
             }
         }
     }
@@ -521,14 +581,41 @@ pub fn run(args: ScanArgs, log: LogArgs) -> ExitCode {
         {
             let profiles: Vec<Profile> = args.policy.profile.iter().map(|p| (*p).into()).collect();
             for warning in outcome.bsi_warnings(&profiles, signed) {
-                eprintln!("warn: {warning}");
+                eprintln!("warn: {}", terminal(&warning));
             }
         }
         let to_stderr = stdout_format != Some(OutputFormat::Table);
+        if to_stderr {
+            for warning in outcome.warnings() {
+                eprintln!("warn: {}", terminal(&warning));
+            }
+        }
         outcome.print_completion_banner(to_stderr);
     }
 
     let unverified = outcome.unverified_count();
+    let unread = outcome.unread_inputs();
+    let in_table = !log.quiet && stdout_format == Some(OutputFormat::Table);
+    let silenced = log.quiet && args.policy.allow_partial;
+    if !in_table && !silenced {
+        for input in &unread {
+            eprintln!(
+                "not read: {}: {}",
+                terminal(&input.path),
+                terminal(&input.reason)
+            );
+        }
+    }
+    if !unread.is_empty() && !args.policy.allow_partial {
+        return exit_with(
+            2,
+            Some(&format!(
+                "{} incomplete: {} input(s) could not be read. Fix them, exclude their folder, or pass --allow-partial.",
+                outcome.label(),
+                unread.len()
+            )),
+        );
+    }
     if unverified > 0 && !args.policy.allow_partial {
         return exit_with(
             2,
@@ -539,8 +626,35 @@ pub fn run(args: ScanArgs, log: LogArgs) -> ExitCode {
         );
     }
 
-    if args.output.save_check
-        && unverified == 0
+    let kev_outdated = outcome.kev_outdated();
+    if kev_outdated && !args.policy.allow_partial {
+        return exit_with(
+            2,
+            Some(&format!(
+                "{} incomplete: the CISA KEV catalog is over {} days old and could not be refreshed. Re-run online or pass --allow-partial.",
+                outcome.label(),
+                ward_core::kev::KEV_MAX_AGE_DAYS
+            )),
+        );
+    }
+
+    let mut gaps = Vec::new();
+    if unverified > 0 {
+        gaps.push(format!("{unverified} component(s) not verified"));
+    }
+    if !unread.is_empty() {
+        gaps.push(format!("{} input(s) not read", unread.len()));
+    }
+    if kev_outdated {
+        gaps.push("outdated CISA KEV catalog".to_string());
+    }
+    if args.output.save_check && !gaps.is_empty() {
+        // Even with --quiet: `ward review` would take the previous check for the latest one.
+        eprintln!(
+            "warn: check not saved: the scan is incomplete ({}).",
+            gaps.join(", ")
+        );
+    } else if args.output.save_check
         && let Err(error) = outcome
             .format_payload(OutputFormat::Json)
             .map_err(|error| error.to_string())
@@ -553,7 +667,12 @@ pub fn run(args: ScanArgs, log: LogArgs) -> ExitCode {
                         "workspace": !args.no_workspace, "vex": args.vex,
                     }),
                 )
-                .map_err(|error| error.to_string())
+                .map_err(|error| format!("cannot save the check: {error}"))
+            })
+            .map(|id| {
+                if !log.quiet {
+                    eprintln!("Saved check {id}");
+                }
             })
     {
         return exit_with(2, Some(&error));
@@ -562,7 +681,11 @@ pub fn run(args: ScanArgs, log: LogArgs) -> ExitCode {
     let violations = outcome.license_violations(&args.policy.license_deny);
     if !violations.is_empty() {
         for v in violations.iter().take(20) {
-            eprintln!("license denied: {} ({})", v.component, v.license);
+            eprintln!(
+                "license denied: {} ({})",
+                terminal(&v.component),
+                terminal(&v.license)
+            );
         }
         return exit_with(
             1,
@@ -575,6 +698,22 @@ pub fn run(args: ScanArgs, log: LogArgs) -> ExitCode {
     }
 
     let fail_on: FailOn = args.policy.fail_on.into();
+    if !log.quiet && matches!(fail_on, FailOn::Critical | FailOn::High) {
+        let unscored = outcome.count_matches(VulnMatch::is_unscored);
+        if unscored > 0 {
+            eprintln!(
+                "warn: {unscored} finding(s) have no severity, so --fail-on {} does not consider them.",
+                fail_on.as_str()
+            );
+        }
+        let incomplete = outcome.count_matches(|m| m.score_incomplete);
+        if incomplete > 0 {
+            eprintln!(
+                "warn: {incomplete} finding(s) cover CVEs without a known score, so --fail-on {} may underestimate them.",
+                fail_on.as_str()
+            );
+        }
+    }
     if outcome.fails(fail_on) {
         return exit_with(
             1,

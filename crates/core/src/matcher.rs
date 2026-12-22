@@ -6,7 +6,7 @@ use std::str::FromStr;
 use serde_json::Value;
 
 use crate::kev::extract_cves;
-use crate::models::{Component, KevEntry, VulnMatch};
+use crate::models::{Component, CveStatus, KevEntry, VulnMatch};
 
 fn normalize_severity_label(raw: &str) -> Option<String> {
     match raw.trim().to_ascii_uppercase().as_str() {
@@ -20,7 +20,7 @@ fn normalize_severity_label(raw: &str) -> Option<String> {
 }
 
 /// Ordering of severity labels (higher is more severe).
-fn severity_rank(label: &str) -> u8 {
+pub(crate) fn severity_rank(label: &str) -> u8 {
     match label {
         "CRITICAL" => 4,
         "HIGH" => 3,
@@ -151,18 +151,19 @@ pub fn merge_matches(
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
-            let aliases: Vec<String> = vuln
-                .get("aliases")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(Value::as_str)
-                        .map(ToString::to_string)
-                        .collect()
-                })
-                .unwrap_or_default();
+            let ids = |key: &str| -> Vec<String> {
+                vuln.get(key)
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(ToString::to_string)
+                    .collect()
+            };
+            let aliases = ids("aliases");
+            let upstream = ids("upstream");
 
-            let cves = extract_cves(
+            let mut cves = extract_cves(
                 &aliases,
                 if osv_id.is_empty() {
                     None
@@ -170,7 +171,13 @@ pub fn merge_matches(
                     Some(&osv_id)
                 },
             );
-            let mut cve_id = cves.first().cloned();
+            // Distribution advisories name their CVEs in `upstream`, not in `aliases`.
+            for cve in extract_cves(&upstream, None) {
+                if !cves.contains(&cve) {
+                    cves.push(cve);
+                }
+            }
+            let cve_id = cves.first().cloned();
             let dedup_id = if !osv_id.is_empty() {
                 osv_id.clone()
             } else {
@@ -181,17 +188,23 @@ pub fn merge_matches(
                 continue;
             }
 
-            let mut kev: Option<&KevEntry> = None;
-            for cve in &cves {
-                if let Some(entry) = kev_index.get(cve) {
-                    kev = Some(entry);
-                    cve_id = Some(cve.clone());
-                    break;
-                }
-            }
+            let cves = cves
+                .into_iter()
+                .map(|cve_id| {
+                    let kev = kev_index.get(&cve_id);
+                    CveStatus {
+                        cve_id,
+                        in_kev: kev.is_some(),
+                        kev_due_date: kev.and_then(|k| k.due_date),
+                        kev_added_at: kev.and_then(|k| k.date_added),
+                        kev_ransomware: kev.and_then(|k| k.known_ransomware.clone()),
+                        ..CveStatus::default()
+                    }
+                })
+                .collect();
 
             let (severity, cvss_v3, cvss_v4) = extract_severity(vuln);
-            matches.push(VulnMatch {
+            let mut found = VulnMatch {
                 fixed_versions: fixed_versions(vuln, purl),
                 purl: purl.clone(),
                 component_name: Some(component.name.clone()),
@@ -205,22 +218,37 @@ pub fn merge_matches(
                 severity,
                 cvss_v3,
                 cvss_v4,
+                score_incomplete: false,
                 epss: None,
                 epss_percentile: None,
                 euvd_id: None,
                 in_euvd_kev: false,
-                in_kev: kev.is_some(),
-                kev_due_date: kev.and_then(|k| k.due_date),
-                kev_added_at: kev.and_then(|k| k.date_added),
-                kev_ransomware: kev.and_then(|k| k.known_ransomware.clone()),
+                in_kev: false,
+                kev_due_date: None,
+                kev_added_at: None,
+                kev_ransomware: None,
                 aliases,
+                upstream,
+                cves,
+                malicious: false,
                 status: "open".to_string(),
                 vex_status: None,
                 summary: vuln
                     .get("summary")
                     .and_then(Value::as_str)
                     .map(ToString::to_string),
-            });
+            };
+            // An advisory may cover several exploited CVEs: report the most urgent one.
+            found.report_most_urgent_cve();
+            if found.cves.len() < 2 {
+                found.cves.clear();
+            }
+            // Malware advisories carry no score, but there is no milder reading of them.
+            if found.is_malicious() {
+                found.malicious = true;
+                found.severity = Some("CRITICAL".to_string());
+            }
+            matches.push(found);
         }
     }
 
@@ -340,5 +368,56 @@ mod cvss_tests {
         assert!(v3.is_some_and(|s| s < 6.0));
         assert_eq!(v4, Some(9.3));
         assert_eq!(severity.as_deref(), Some("CRITICAL"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kev::{index_kev_by_cve, parse_kev_catalog};
+    use serde_json::json;
+
+    fn merge(vuln: Value, kev: Value) -> VulnMatch {
+        let component: Component = serde_json::from_value(json!({
+            "name": "pkg", "version": "1.0.0", "purl": "pkg:npm/pkg@1.0.0",
+        }))
+        .unwrap();
+        let advisories = HashMap::from([("pkg:npm/pkg@1.0.0".to_string(), vec![vuln])]);
+        let kev = index_kev_by_cve(parse_kev_catalog(&json!({ "vulnerabilities": kev })));
+        merge_matches(&[component], &advisories, &kev).remove(0)
+    }
+
+    #[test]
+    fn every_upstream_cve_is_checked_against_kev() {
+        let found = merge(
+            json!({"id": "DSA-1-1", "aliases": [],
+                "upstream": ["CVE-2020-0001", "CVE-2020-0002", "CVE-2020-0003"]}),
+            json!([{"cveID": "CVE-2020-0002", "dueDate": "2024-06-01"},
+                {"cveID": "CVE-2020-0003", "dueDate": "2022-01-01"}]),
+        );
+        assert!(found.in_kev);
+        // The earliest due date decides `--fail-on kev-overdue`.
+        assert_eq!(found.cve_id.as_deref(), Some("CVE-2020-0003"));
+        assert_eq!(found.upstream.len(), 3);
+        let exploited: Vec<bool> = found.cves.iter().map(|c| c.in_kev).collect();
+        assert_eq!(exploited, [false, true, true]);
+        assert!(found.aliases.is_empty());
+
+        let found = merge(
+            json!({"id": "DEBIAN-CVE-2021-44228", "upstream": ["CVE-2021-44228"]}),
+            json!([]),
+        );
+        assert!(!found.in_kev);
+        assert_eq!(found.cve_id.as_deref(), Some("CVE-2021-44228"));
+    }
+
+    #[test]
+    fn malicious_packages_are_flagged_and_critical() {
+        let found = merge(json!({"id": "MAL-2024-1"}), json!([]));
+        assert!(found.malicious);
+        assert_eq!(found.severity.as_deref(), Some("CRITICAL"));
+        let found = merge(json!({"id": "GHSA-1"}), json!([]));
+        assert!(!found.malicious);
+        assert!(found.severity.is_none());
     }
 }

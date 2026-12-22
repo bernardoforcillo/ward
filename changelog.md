@@ -12,6 +12,120 @@ All notable changes to this project will be documented here.
   license changes, coverage gaps and fixed releases from matching OSV SemVer ranges.
 - GitHub job summaries, numeric Action outputs, optional Markdown and CycloneDX files,
   example pull request and GitLab pipelines, a Rust benchmark runner and a read-only MCP server.
+- `ward set-baseline` accepts a check ID from `ward history`, also with the S3 backend. `--save-check` prints the ID of the saved check on `stderr`.
+- `ward review` and the MCP tools `ward_summary` and `ward_findings` name the loaded report and baseline with target and scan time. `ward_summary` returns `newer_check_available`.
+- SPDX 2.3 and 3.0.1 JSON files can be scanned, like CycloneDX files.
+- `npm-shrinkwrap.json` is read.
+- Warnings for manifests without a supported lockfile and for lockfile formats Ward does not read,
+  also in monorepo directories that belong to no project.
+- `bun.lock` support (Bun's text lockfile), including aliases and nested versions.
+- `-r` includes in requirements files are followed when they stay inside the scanned directory.
+- Container layers compressed with zstd are scanned.
+- Warnings when an archive, OCI layout or multi-platform image holds several images and only one is
+  scanned, when an image contains an RPM database or manifest, when an image contains a lockfile in
+  an unsupported format, and when a lockfile inside a third-party package is skipped.
+
+### Changed
+- `Wrote ...` messages of `--output` are printed on `stderr` instead of `stdout`.
+- Markdown reports show names, versions, IDs, paths and warnings as code spans.
+- The local cache keeps the last five scans instead of all of them and no longer stores components and matches in separate tables.
+- `ward-core`: `Cache::last_scan` returns a `review::Report` (single target or workspace); new `Cache::save_workspace_scan`.
+- Packages from Debian, Ubuntu and Alpine images carry `distro` and, when it differs, `upstream` (source package) qualifiers in their PURL. A comparison with an older baseline shows these packages as changed once.
+- Table and Markdown reports and `ward report` do not call an image clean when its RPM packages were
+  not checked. The exit code is unchanged. JSON lists the files in `sbom.unread_rpm_databases`.
+- JSON findings of advisories that cover several CVEs carry `cves`, with the CISA KEV and EUVD status
+  of each.
+- Known malicious packages (OSV `MAL-*`) fail every `--fail-on` threshold except `none`, and are CRITICAL in every output.
+- A scan exits with code 2 when the CISA KEV catalog is over 7 days old and cannot be refreshed, unless `--allow-partial` is passed.
+- JSON output carries `kev_catalog` (download date and whether it is outdated), and `upstream` and `malicious` on findings.
+- The first run after the update drops cached OSV answers and queries them again.
+- A file target Ward does not recognize is an error (exit 2) instead of an empty clean scan.
+- A scan that checked no components says so and is no longer called clean.
+- Scan warnings are printed on stderr when the table is not shown.
+- JSON output carries `sbom.unread_inputs`, and workspace JSON `warnings` and `unread_inputs`, when
+  there is something to report.
+- Workspace members, path dependencies and Git dependencies in Cargo, npm, pnpm, uv, Poetry and
+  Bundler lockfiles no longer get the PURL of a registry package with the same name. They stay
+  in the SBOM with the reason. Git dependencies count as skipped; packages of the scanned project
+  itself do not.
+- The warning about skipped components names them by cause (Git, URL, local archive, not pinned)
+  instead of "invalid or missing PURLs".
+- Requirements without an exact version, or installed from a path or URL, are listed as skipped
+  components instead of being left out. Maven version ranges and dependencies with an unresolved
+  group are treated the same way.
+- Workspace scans load and refresh the CISA KEV catalog once instead of once per project, and look up each CVE once per enrichment source. License, EUVD and NVD lookups reuse their connections.
+- `ward-core`: `NvdEnricher` and `EpssEnricher` are created with `default()`, `KevIndex::entries` is an `Arc`, `VulnMatch` has the field `score_incomplete`, and `fetch_epss_batch_counted` is replaced by `fetch_epss_batch_reporting`, which returns the CVEs that failed.
+
+### Fixed
+- `ward report` after a monorepo scan rendered only the last project, so a VEX made this way missed findings and pointed at another SBOM. It now renders the whole scan. Run `ward scan` again after upgrading: a workspace scan cached by an earlier version still shows one project.
+- `--format json` together with `--output` printed status lines before the JSON.
+- A mistyped path was sent to a container registry and failed with HTTP 401. Paths and file names are now reported as missing, and Ward says when it reads a target as a remote image.
+- Errors about unreadable or invalid reports name the file.
+- Debian, Ubuntu and Alpine advisories were missed when the binary package has another name than its source package, for example `libssl3` and `openssl`.
+- Distribution advisories were not matched against CISA KEV, because their CVEs are in the OSV `upstream` field.
+- Further pages of a large OSV answer were ignored. Ward now follows them and marks a component unverified when a page cannot be read.
+- A failed CISA KEV refresh was silent, and an empty download could replace a good catalog.
+- Failed EPSS, EUVD and NVD lookups are reported as warnings, and `--fail-on critical` or `high` warns about findings without a severity.
+- Lockfiles that could not be read or parsed, and directories that could not be listed, were skipped
+  silently and the scan was reported as clean. They now exit with code 2 unless `--allow-partial` is
+  passed.
+- Files with a UTF-8 or UTF-16 byte order mark, and line-based files with a stray non-UTF-8 byte,
+  are read instead of ignored.
+- A malformed `members` list in `Cargo.toml` no longer crashes workspace discovery.
+- Components nested inside other components of a CycloneDX file were ignored.
+- npm packages pinned by a tarball URL of the public npm registry are looked up in
+  `package-lock.json` v1, `pnpm-lock.yaml` and `bun.lock`, as in `yarn.lock`.
+- npm aliases in `yarn.lock` and `package-lock.json` v1 were looked up under the alias name.
+- pnpm v5 lockfiles gave wrong names and versions for packages with a peer dependency suffix.
+- `requirements.txt` pins such as `===2.0` and `==1.19.0,<2` produced invalid versions, and a
+  leading byte order mark became part of the first package name.
+- `Gemfile.lock` platform suffixes (`1.16.0-x86_64-linux`) were kept in the version, so those gems
+  matched no advisory.
+- `pom.xml`: exclusions and commented-out dependencies are no longer read as dependencies, and a
+  self-closing property no longer hides the properties after it.
+- SPDX 2.3 output could contain duplicate ids and relationships. SPDX 2.3 and 3.0.1 output could
+  contain invalid license expressions; free-text licenses are now recorded in a comment.
+- Corrupt, truncated, missing or unsupported container layers were ignored and could be reported
+  as a clean scan. They now stop the scan with exit code 2.
+- An OCI layout placed in a project no longer hides the lockfiles next to it.
+- gzip layers made of several members, such as eStargz, are read completely.
+- Large layers have more time to download, based on their size.
+- Damaged lockfiles and package databases inside container images (truncated, merge conflict, Git LFS pointer, not valid text) are reported as not read and the scan exits with code 2. They were scanned as clean before.
+- Lockfiles with a byte order mark and `npm-shrinkwrap.json` are read inside container images.
+- Hard-linked lockfiles, package metadata and executables inside an image layer are no longer skipped.
+- An OCI index that lists a build attestation before the image can be scanned.
+- Unread inputs and warnings of an OCI layout are kept when the same directory also holds lockfiles.
+- SARIF messages escape links and neutralize control characters in package names, versions and advisory summaries.
+- A VEX statement on one CVE no longer suppresses a distribution advisory that covers several CVEs. All of them, or the advisory itself, must be covered; statements from several `--vex` files count together.
+- Scanning an SPDX or CycloneDX file checks the package the document describes when it says nothing
+  about its dependencies. Otherwise that package is the product: it is not looked up, and a warning
+  names it. Both were silent before.
+- Development, optional and peer dependencies in SPDX files, as `npm sbom` writes them, are read as
+  dependencies.
+- An older `not_affected` VEX statement no longer suppresses a finding that a newer statement reopens.
+  The newest statement decides, across all `--vex` files. When the timestamps give no order,
+  `affected` or `under_investigation` wins, with a warning.
+- When a VEX file covers only some CVEs of an advisory, only the others decide whether the finding is
+  exploited and which CVE it is listed under.
+- A CVSS score from `--enrich nvd` or `euvd` that is higher than the severity the advisory states now
+  raises it, so `--fail-on critical` or `high` no longer misses the finding.
+- Damaged metadata of an installed npm or Python package in an image is reported as not read and the
+  scan exits with code 2.
+- An OCI layout that lists several platforms but holds only some of them is scanned, and the missing
+  platforms are named.
+- `--enrich nvd`, `euvd` and `epss` use the highest score among the CVEs of an advisory instead of the score of the first one. Findings with a CVE that has no known score carry `score_incomplete` in JSON, and `--fail-on critical|high` warns about them.
+- Table and Markdown reports no longer call a scan clean when the CISA KEV catalog is outdated.
+- `--save-check` prints a warning when the check is not stored because the scan is incomplete, also with `--quiet`.
+
+### Security
+- Control characters in package names, paths, licenses and advisory text are replaced in terminal output, so a scanned repository can no longer send escape codes or forge CI log commands. Markdown reports no longer pass on HTML or links from such values.
+- `ward sbom verify` accepted a signed SBOM altered with duplicate JSON keys. Such documents are now rejected.
+- `ward review` and `ward mcp` ignore files in the check history that Ward did not name or that are dated in the future, so a planted file cannot outrank every real check.
+- Manifests and layers of remote images and OCI layouts are verified against their digests and
+  sizes, and `docker save` layers against the image config.
+- Image digests are validated, so an OCI layout can no longer make Ward read files outside it or
+  devices such as `/dev/zero`.
+- Image archives and layers are streamed within fixed limits instead of being loaded into memory.
 
 ## 0.3.3 - 2026-12-16
 

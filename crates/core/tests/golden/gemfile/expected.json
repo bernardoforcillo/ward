@@ -13,17 +13,17 @@
     "version": "7.1.2"
   },
   {
-    "bom_ref": "pkg:gem/nokogiri@1.16.0-x86_64-linux",
+    "bom_ref": "pkg:gem/nokogiri@1.16.0",
     "dependencies": [
       "pkg:gem/racc@1.7.3"
     ],
     "hashes": {},
     "licenses": [],
     "name": "nokogiri",
-    "purl": "pkg:gem/nokogiri@1.16.0-x86_64-linux",
+    "purl": "pkg:gem/nokogiri@1.16.0",
     "skipped_reason": null,
     "type": "library",
-    "version": "1.16.0-x86_64-linux"
+    "version": "1.16.0"
   },
   {
     "bom_ref": "pkg:gem/racc@1.7.3",

@@ -4,7 +4,7 @@
 //! same facts as the SPDX 2.3 export: packages with PURL, hashes, supplier and declared
 //! licenses, plus `dependsOn` relationships built from the dependency graph.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use jiff::Timestamp;
 use serde_json::{Value, json};
@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use crate::models::{Component, SbomDocument};
 use crate::sbom::cyclonedx::{
     component_ref, effective_root_dependencies, infer_component_supplier, is_unknown_license,
-    is_valid_hash, normalize_license_expression,
+    is_valid_hash, spdx_license_expression,
 };
 
 const CONTEXT: &str = "https://spdx.org/rdf/3.0.1/spdx-context.jsonld";
@@ -129,20 +129,22 @@ pub fn serialize_spdx3(document: &SbomDocument) -> Value {
 
     for (idx, component) in document.components.iter().enumerate() {
         let pkg_id = id("package", idx + 1);
-        ref_to_id.insert(component_ref(component), pkg_id.clone());
+        ref_to_id
+            .entry(component_ref(component))
+            .or_insert_with(|| pkg_id.clone());
         if let Some(purl) = &component.purl {
-            ref_to_id.insert(purl.clone(), pkg_id.clone());
+            ref_to_id
+                .entry(purl.clone())
+                .or_insert_with(|| pkg_id.clone());
         }
         elements.push(pkg_id.clone());
-        packages.push(package_value(
-            component,
-            &pkg_id,
-            &mut organization,
-            &mut agents,
-        ));
-
-        for license in component.licenses.iter().filter(|l| !is_unknown_license(l)) {
-            let license = normalize_license_expression(license);
+        let mut package = package_value(component, &pkg_id, &mut organization, &mut agents);
+        let mut free_text: Vec<&str> = Vec::new();
+        for declared in component.licenses.iter().filter(|l| !is_unknown_license(l)) {
+            let Some(license) = spdx_license_expression(declared) else {
+                free_text.push(declared);
+                continue;
+            };
             let lic_id = license_ids
                 .entry(license.clone())
                 .or_insert_with(|| {
@@ -165,13 +167,25 @@ pub fn serialize_spdx3(document: &SbomDocument) -> Value {
                 "to": [lic_id],
             }));
         }
+        if !free_text.is_empty() {
+            package["comment"] = json!(format!(
+                "Declared license is not an SPDX expression: {}",
+                free_text.join("; ")
+            ));
+        }
+        packages.push(package);
     }
 
     // Dependency graph, one `dependsOn` relationship per source element.
-    let root_deps: Vec<String> = effective_root_dependencies(document)
-        .iter()
-        .filter_map(|d| ref_to_id.get(d).cloned())
-        .collect();
+    let targets = |refs: &[String]| -> Vec<String> {
+        let mut seen = HashSet::new();
+        refs.iter()
+            .filter_map(|d| ref_to_id.get(d))
+            .filter(|id| seen.insert(*id))
+            .cloned()
+            .collect()
+    };
+    let root_deps = targets(&effective_root_dependencies(document));
     if !root_deps.is_empty() {
         relationships.push(json!({
             "type": "Relationship",
@@ -182,15 +196,9 @@ pub fn serialize_spdx3(document: &SbomDocument) -> Value {
             "to": root_deps,
         }));
     }
-    for component in &document.components {
-        let Some(from) = ref_to_id.get(&component_ref(component)) else {
-            continue;
-        };
-        let to: Vec<String> = component
-            .dependencies
-            .iter()
-            .filter_map(|d| ref_to_id.get(d).cloned())
-            .collect();
+    for (idx, component) in document.components.iter().enumerate() {
+        let from = id("package", idx + 1);
+        let to = targets(&component.dependencies);
         if !to.is_empty() {
             relationships.push(json!({
                 "type": "Relationship",
@@ -342,5 +350,28 @@ mod tests {
             .expect("a");
         assert_eq!(a["verifiedUsing"][0]["algorithm"], "sha512");
         assert_eq!(a["software_packageUrl"], "pkg:cargo/a@1.0.0");
+    }
+
+    #[test]
+    fn free_text_licenses_become_a_comment_not_an_expression() {
+        let mut item = component("a", "1.0.0", &["pkg:cargo/a@1.0.0", "pkg:cargo/a@1.0.0"]);
+        item.licenses = vec!["MIT/X11".into(), "SEE LICENSE IN LICENSE".into()];
+        let out = serialize_spdx3(&SbomDocument {
+            components: vec![item],
+            ..SbomDocument::default()
+        });
+        let graph = out["@graph"].as_array().expect("graph");
+        let expressions: Vec<_> = graph
+            .iter()
+            .filter_map(|e| e["simplelicensing_licenseExpression"].as_str())
+            .collect();
+        assert_eq!(expressions, ["MIT OR X11", "CC0-1.0"]);
+        let a = graph.iter().find(|e| e["name"] == "a").expect("a");
+        let comment = a["comment"].as_str().expect("comment");
+        assert!(comment.contains("SEE LICENSE IN LICENSE"));
+        let edge = graph
+            .iter()
+            .find(|e| e["from"] == a["spdxId"] && e["relationshipType"] == "dependsOn");
+        assert_eq!(edge.expect("edge")["to"].as_array().map(Vec::len), Some(1));
     }
 }

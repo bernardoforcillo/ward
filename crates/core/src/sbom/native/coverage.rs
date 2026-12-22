@@ -1,0 +1,639 @@
+//! Dependencies in scope that a scan cannot check: manifests without a supported lockfile, and
+//! lockfiles in formats Ward does not read. They are warnings, because projects without a lockfile
+//! are legitimate, but a scan must say that it left them out.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde_json::Value;
+
+use super::javascript::strip_jsonc;
+use super::{IGNORED_DIRS, LockfileParser, inputs, matching_parsers};
+use crate::scope::Scope;
+
+/// Files named in one warning before the rest is summarized as a count.
+const MAX_LISTED: usize = 5;
+
+/// A manifest that declares dependencies without pinning the whole tree.
+struct Manifest {
+    /// File name, or an extension when it starts with `*`.
+    name: &'static str,
+    ecosystem: &'static str,
+    /// Supported lockfiles the user can add.
+    lockfiles: &'static str,
+    declares: fn(&str) -> bool,
+}
+
+const NPM: &str = "package-lock.json, yarn.lock or pnpm-lock.yaml";
+const PYPI: &str = "poetry.lock, uv.lock or a pinned requirements.txt";
+const NUGET: &str = "packages.lock.json";
+const GRADLE: &str = "gradle.lockfile";
+
+const MANIFESTS: [Manifest; 19] = [
+    manifest("package.json", "npm", NPM, package_json_declares),
+    manifest("pyproject.toml", "pypi", PYPI, pyproject_declares),
+    manifest("Pipfile", "pypi", PYPI, |t| {
+        toml_section_has_keys(t, |s| s.ends_with("packages"))
+    }),
+    manifest("setup.py", "pypi", PYPI, |t| t.contains("install_requires")),
+    manifest("setup.cfg", "pypi", PYPI, |t| {
+        t.contains("install_requires")
+    }),
+    manifest("Cargo.toml", "cargo", "Cargo.lock", |t| {
+        toml_section_has_keys(t, |s| s.contains("dependencies"))
+    }),
+    manifest("*.csproj", "nuget", NUGET, has_package_reference),
+    manifest("*.fsproj", "nuget", NUGET, has_package_reference),
+    manifest("*.vbproj", "nuget", NUGET, has_package_reference),
+    manifest("packages.config", "nuget", NUGET, |t| {
+        t.contains("<package ")
+    }),
+    manifest(
+        "composer.json",
+        "composer",
+        "composer.lock",
+        composer_declares,
+    ),
+    manifest("Gemfile", "gem", "Gemfile.lock", |t| {
+        has_line_starting(t, "gem ")
+    }),
+    manifest("pubspec.yaml", "pub", "pubspec.lock", |t| {
+        has_line_starting(t, "dependencies:")
+    }),
+    manifest("build.gradle", "maven", GRADLE, gradle_declares),
+    manifest("build.gradle.kts", "maven", GRADLE, gradle_declares),
+    manifest("Podfile", "cocoapods", "Podfile.lock", |t| {
+        has_line_starting(t, "pod ")
+    }),
+    manifest("mix.exs", "hex", "mix.lock", |t| t.contains("{:")),
+    manifest("conanfile.txt", "conan", "conan.lock", |t| {
+        t.contains("[requires]")
+    }),
+    manifest("Package.swift", "swift", "Package.resolved", |t| {
+        t.contains(".package(")
+    }),
+];
+
+/// Lockfiles Ward knows but does not read. A registered parser that claims the file wins.
+pub(crate) const UNSUPPORTED_LOCKFILES: [(&str, &str); 9] = [
+    ("bun.lockb", "npm"),
+    ("deno.lock", "npm"),
+    ("Pipfile.lock", "pypi"),
+    ("pdm.lock", "pypi"),
+    ("pylock.toml", "pypi"),
+    ("pixi.lock", "pypi"),
+    ("conda-lock.yml", "pypi"),
+    ("gems.locked", "gem"),
+    ("paket.lock", "nuget"),
+];
+
+const fn manifest(
+    name: &'static str,
+    ecosystem: &'static str,
+    lockfiles: &'static str,
+    declares: fn(&str) -> bool,
+) -> Manifest {
+    Manifest {
+        name,
+        ecosystem,
+        lockfiles,
+        declares,
+    }
+}
+
+fn has_package_reference(text: &str) -> bool {
+    text.contains("<PackageReference")
+}
+
+fn has_line_starting(text: &str, prefix: &str) -> bool {
+    text.lines().any(|l| l.trim_start().starts_with(prefix))
+}
+
+fn gradle_declares(text: &str) -> bool {
+    ["implementation", "api", "compile", "runtimeOnly"]
+        .iter()
+        .any(|config| {
+            has_line_starting(text, &format!("{config} "))
+                || has_line_starting(text, &format!("{config}("))
+        })
+}
+
+/// A manifest that is not valid JSON may declare anything, so it counts as declaring.
+fn package_json_declares(text: &str) -> bool {
+    serde_json::from_str::<Value>(text).map_or(true, |root| {
+        ["dependencies", "devDependencies", "optionalDependencies"]
+            .iter()
+            .filter_map(|key| root.get(key).and_then(Value::as_object))
+            .any(|deps| !deps.is_empty())
+    })
+}
+
+fn composer_declares(text: &str) -> bool {
+    serde_json::from_str::<Value>(text).map_or(true, |root| {
+        ["require", "require-dev"]
+            .iter()
+            .filter_map(|key| root.get(key).and_then(Value::as_object))
+            .flat_map(|deps| deps.keys())
+            // Platform requirements (`php`, `ext-json`) have no vendor and are not packages.
+            .any(|name| name.contains('/'))
+    })
+}
+
+fn pyproject_declares(text: &str) -> bool {
+    toml_section_has_keys(text, |s| {
+        s == "project.optional-dependencies"
+            || s == "dependency-groups"
+            || (s.starts_with("tool.") && s.ends_with("dependencies"))
+    }) || toml_entries(text)
+        .any(|(section, key, value)| section == "project" && key == "dependencies" && value != "[]")
+}
+
+fn toml_section_has_keys(text: &str, wanted: impl Fn(&str) -> bool) -> bool {
+    toml_entries(text).any(|(section, key, _)| wanted(section) && key != "python")
+}
+
+/// `(section, key, value)` of every single-line TOML assignment.
+fn toml_entries(text: &str) -> impl Iterator<Item = (&str, &str, &str)> {
+    let mut section = "";
+    text.lines().filter_map(move |raw| {
+        let line = raw.trim();
+        if line.starts_with('[') && line.ends_with(']') {
+            section = line.trim_matches(['[', ']']);
+            return None;
+        }
+        let (key, value) = line.split_once('=')?;
+        (!line.starts_with('#')).then(|| (section, key.trim(), value.trim()))
+    })
+}
+
+/// `dev-requirements.txt`, `requirements/base.txt`: requirement files under other names.
+fn is_requirements_variant(path: &Path) -> bool {
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let folder = path
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(|n| n.to_str());
+    name.ends_with(".txt") && (name.contains("requirements") || folder == Some("requirements"))
+}
+
+/// Why the file at `path` cannot be scanned on its own, when Ward knows what it is.
+pub(crate) fn describe_unsupported(path: &Path) -> Option<String> {
+    let name = path.file_name()?.to_str()?;
+    if UNSUPPORTED_LOCKFILES
+        .iter()
+        .any(|(known, _)| *known == name)
+        || is_requirements_variant(path)
+    {
+        return Some("this lockfile format is not supported yet".to_string());
+    }
+    find_manifest(name).map(|m| {
+        format!(
+            "it is a manifest without resolved versions; scan {} instead",
+            m.lockfiles
+        )
+    })
+}
+
+fn find_manifest(name: &str) -> Option<&'static Manifest> {
+    MANIFESTS.iter().find(|m| match m.name.strip_prefix('*') {
+        Some(extension) => name.ends_with(extension),
+        None => m.name == name,
+    })
+}
+
+/// What a scan of some directories left out.
+#[derive(Default)]
+pub(crate) struct Gaps {
+    /// Manifests without lockfile and unsupported lockfiles, one message per kind.
+    pub warnings: Vec<String>,
+    /// Directories that could not be listed.
+    pub unreadable_dirs: Vec<(PathBuf, String)>,
+}
+
+#[derive(Default)]
+struct Walk {
+    /// Ecosystems locked by a file directly inside each directory.
+    locked: HashMap<PathBuf, BTreeSet<&'static str>>,
+    manifests: Vec<(PathBuf, &'static Manifest)>,
+    unsupported: BTreeSet<PathBuf>,
+    unreadable: Vec<(PathBuf, String)>,
+    seen: HashSet<PathBuf>,
+    /// Folders of Rush projects with the directory that holds their lockfile.
+    rush_projects: HashMap<PathBuf, PathBuf>,
+}
+
+impl Walk {
+    fn visit(
+        &mut self,
+        dir: &Path,
+        excluded: &HashSet<PathBuf>,
+        parsers: &[Box<dyn LockfileParser>],
+    ) {
+        if excluded.contains(dir) || !self.seen.insert(dir.to_path_buf()) {
+            return;
+        }
+        let entries = match fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(e) => {
+                self.unreadable.push((dir.to_path_buf(), e.to_string()));
+                return;
+            }
+        };
+        let mut locked = BTreeSet::new();
+        let mut unsupported = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(ft) = entry.file_type() else { continue };
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if ft.is_dir() {
+                if !IGNORED_DIRS.contains(&name.as_ref()) {
+                    self.visit(&path, excluded, parsers);
+                }
+                continue;
+            }
+            if !ft.is_file() {
+                continue;
+            }
+            if name == "rush.json" {
+                self.rush_projects.extend(rush_projects(dir, &path));
+            }
+            let mut supported = false;
+            for parser in matching_parsers(parsers, &path) {
+                supported = true;
+                locked.insert(parser.ecosystem());
+            }
+            if supported {
+                continue;
+            }
+            if let Some((_, ecosystem)) = UNSUPPORTED_LOCKFILES.iter().find(|(n, _)| *n == name) {
+                unsupported.push((path, *ecosystem));
+            } else if is_requirements_variant(&path) {
+                // Pins of its own, whatever else locks this directory.
+                self.unsupported.insert(path);
+            } else if let Some(manifest) = find_manifest(&name) {
+                self.manifests.push((path, manifest));
+            }
+        }
+        for (path, ecosystem) in unsupported {
+            // Next to a supported lockfile it is only a second copy of the same tree.
+            if !locked.contains(ecosystem) {
+                self.unsupported.insert(path);
+            }
+        }
+        // An unsupported lockfile already has its own warning; its manifests need no second one.
+        for path in &self.unsupported {
+            if path.parent() == Some(dir) {
+                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                let known = UNSUPPORTED_LOCKFILES.iter().find(|(n, _)| *n == name);
+                locked.insert(known.map_or("pypi", |(_, ecosystem)| ecosystem));
+            }
+        }
+        if !locked.is_empty() {
+            self.locked.insert(dir.to_path_buf(), locked);
+        }
+    }
+
+    /// Whether a lockfile in scope covers this manifest: next to it, or in the root of the
+    /// workspace it is a member of.
+    fn is_covered(&self, path: &Path, manifest: &Manifest, text: &str) -> bool {
+        let Some(dir) = path.parent() else {
+            return false;
+        };
+        let is_locked = |at: &Path| {
+            self.locked
+                .get(at)
+                .is_some_and(|locked| locked.contains(manifest.ecosystem))
+        };
+        let in_rush = manifest.ecosystem == "npm"
+            && self.rush_projects.get(dir).is_some_and(|at| is_locked(at));
+        in_rush
+            || dir.ancestors().any(|ancestor| {
+                is_locked(ancestor)
+                    && (ancestor == dir || is_member(ancestor, dir, manifest.ecosystem, text))
+            })
+    }
+}
+
+/// Projects registered in the `rush.json` of `root`. Rush keeps one lockfile for all of them, or
+/// one per subspace, below `common/config`.
+fn rush_projects(root: &Path, file: &Path) -> Vec<(PathBuf, PathBuf)> {
+    let config = root.join("common").join("config");
+    let subspaces = config.join("subspaces");
+    let parsed = inputs::read_text(file)
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&strip_jsonc(&text)).ok());
+    let projects = parsed.as_ref().and_then(|v| v.get("projects")?.as_array());
+    projects
+        .into_iter()
+        .flatten()
+        .filter_map(|project| {
+            let folder = project.get("projectFolder")?.as_str()?;
+            let subspace = project.get("subspaceName").and_then(Value::as_str);
+            let lock_dir = if subspaces.is_dir() {
+                subspaces.join(subspace.unwrap_or("default"))
+            } else {
+                config.join("rush")
+            };
+            Some((root.join(folder), lock_dir))
+        })
+        .collect()
+}
+
+/// Whether `mix.exs` in `dir` shares the lockfile in `root`, as the apps of an umbrella do with
+/// `lockfile: "../../mix.lock"`.
+fn is_umbrella_app(root: &Path, dir: &Path, manifest_text: &str) -> bool {
+    manifest_text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.starts_with('#'))
+        .filter_map(|line| {
+            line.split_once("lockfile:")?
+                .1
+                .trim_start()
+                .split('"')
+                .nth(1)
+        })
+        .filter_map(|lockfile| lockfile.strip_suffix("mix.lock"))
+        .any(|up| {
+            up.replace("../", "").is_empty() && dir.ancestors().nth(up.len() / 3) == Some(root)
+        })
+}
+
+/// Whether the project in `dir` shares the lockfile of the workspace rooted at `root`.
+fn is_member(root: &Path, dir: &Path, ecosystem: &str, manifest_text: &str) -> bool {
+    match ecosystem {
+        "npm" => {
+            let Ok(rel) = dir.strip_prefix(root) else {
+                return false;
+            };
+            let patterns = crate::workspace::discover::npm_workspace_patterns(root)
+                .iter()
+                .map(|p| {
+                    let (negated, p) = match p.strip_prefix('!') {
+                        Some(p) => ("!", p),
+                        None => ("", p.as_str()),
+                    };
+                    let p = p.trim_start_matches("./").trim_start_matches('/');
+                    format!("{negated}/{p}")
+                })
+                .collect();
+            Scope {
+                exclude: patterns,
+                projects: Vec::new(),
+            }
+            .is_excluded(&rel.to_string_lossy().replace('\\', "/"))
+        }
+        // Cargo resolves path dependencies below a root into its Cargo.lock unless they are a
+        // workspace of their own.
+        "cargo" => !manifest_text.lines().any(|l| l.trim() == "[workspace]"),
+        "pypi" => inputs::read_text(&root.join("pyproject.toml"))
+            .is_ok_and(|t| t.contains("[tool.uv.workspace]")),
+        "pub" => has_line_starting(manifest_text, "resolution: workspace"),
+        "hex" => is_umbrella_app(root, dir, manifest_text),
+        _ => false,
+    }
+}
+
+/// The first few of `files`, or other names, and how many more there are.
+pub(crate) fn list_files(files: &[String]) -> String {
+    let shown = files[..files.len().min(MAX_LISTED)].join(", ");
+    match files.len().saturating_sub(MAX_LISTED) {
+        0 => shown,
+        more => format!("{shown} and {more} more"),
+    }
+}
+
+/// Look for dependencies nobody reads in `dirs` and below. Paths in messages are relative to
+/// `base`; `excluded` directories are out of scope and stay silent. `included` holds the canonical
+/// paths of files that were read through another file (`-r` in requirements).
+pub(crate) fn find_gaps(
+    base: &Path,
+    dirs: &[&Path],
+    excluded: &HashSet<PathBuf>,
+    included: &HashSet<PathBuf>,
+    parsers: &[Box<dyn LockfileParser>],
+) -> Gaps {
+    let mut walk = Walk::default();
+    for dir in dirs {
+        walk.visit(dir, excluded, parsers);
+    }
+    if !included.is_empty() {
+        walk.unsupported
+            .retain(|path| !fs::canonicalize(path).is_ok_and(|p| included.contains(&p)));
+    }
+
+    let label = |path: &Path| super::input_label(base, path);
+    let mut unlocked: BTreeMap<&str, (&Manifest, Vec<String>)> = BTreeMap::new();
+    for (path, manifest) in &walk.manifests {
+        // An unreadable manifest may declare anything.
+        let text = inputs::read_text(path);
+        let declares = text.as_deref().map_or(true, manifest.declares);
+        if declares && !walk.is_covered(path, manifest, text.as_deref().unwrap_or("")) {
+            unlocked
+                .entry(manifest.name)
+                .or_insert((manifest, Vec::new()))
+                .1
+                .push(label(path));
+        }
+    }
+
+    let mut warnings = Vec::new();
+    if !walk.unsupported.is_empty() {
+        let files: Vec<String> = walk.unsupported.iter().map(|p| label(p)).collect();
+        warnings.push(format!(
+            "Dependencies not checked, lockfile format not supported: {}.",
+            list_files(&files)
+        ));
+    }
+    for (manifest, mut files) in unlocked.into_values() {
+        files.sort();
+        warnings.push(format!(
+            "Dependencies not checked, no supported lockfile for: {}. Add {}.",
+            list_files(&files),
+            manifest.lockfiles
+        ));
+    }
+    Gaps {
+        warnings,
+        unreadable_dirs: walk.unreadable,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sbom::native::NativeSbomScanner;
+
+    fn gaps(files: &[(&str, &str)], excluded: &[&str]) -> Vec<String> {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for (path, content) in files {
+            let path = dir.path().join(path);
+            fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+            fs::write(path, content).expect("write");
+        }
+        let excluded = excluded.iter().map(|e| dir.path().join(e)).collect();
+        let scanner = NativeSbomScanner::with_default_parsers();
+        let mut warnings = scanner
+            .scan_path_excluding(dir.path(), &excluded)
+            .expect("scan")
+            .warnings;
+        warnings.retain(|w| w.starts_with("Dependencies not checked"));
+        warnings
+    }
+
+    const DEPS: &str = r#"{"dependencies":{"lodash":"^4"}}"#;
+
+    #[test]
+    fn manifests_without_a_lockfile_are_named_and_scope_is_respected() {
+        let found = gaps(
+            &[
+                ("a/package.json", DEPS),
+                ("b/package.json", r#"{"type":"module"}"#),
+                ("c/package.json", DEPS),
+                ("c/yarn.lock", ""),
+                ("skip/package.json", DEPS),
+                ("node_modules/x/package.json", DEPS),
+                (
+                    "py/pyproject.toml",
+                    "[project]\nname = \"x\"\ndependencies = [\n  \"django\",\n]\n",
+                ),
+                ("empty/pyproject.toml", "[project]\ndependencies = []\n"),
+                (
+                    "net/App.csproj",
+                    "<Project><PackageReference Include=\"X\"/></Project>",
+                ),
+            ],
+            &["skip"],
+        );
+        assert_eq!(found.len(), 3, "{found:?}");
+        assert!(found.iter().any(|w| w.contains("for: a/package.json. Add")));
+        assert!(found.iter().any(|w| w.contains("py/pyproject.toml")));
+        assert!(found.iter().any(|w| w.contains("net/App.csproj")));
+    }
+
+    #[test]
+    fn workspace_members_share_the_root_lockfile_and_strangers_do_not() {
+        let found = gaps(
+            &[
+                (
+                    "package.json",
+                    r#"{"workspaces":["packages/**","!packages/old"]}"#,
+                ),
+                ("package-lock.json", "{}"),
+                ("packages/ui/core/package.json", DEPS),
+                ("packages/old/package.json", DEPS),
+                ("example/package.json", DEPS),
+                ("rust/Cargo.lock", ""),
+                ("rust/member/Cargo.toml", "[dependencies]\nserde = \"1\"\n"),
+                (
+                    "rust/fuzz/Cargo.toml",
+                    "[dependencies]\nserde = \"1\"\n[workspace]\n",
+                ),
+            ],
+            &[],
+        );
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert!(found[0].contains("for: rust/fuzz/Cargo.toml."));
+        assert!(found[1].contains("for: example/package.json, packages/old/package.json."));
+    }
+
+    #[test]
+    fn unsupported_lockfiles_are_named_once() {
+        let found = gaps(
+            &[
+                ("web/package.json", DEPS),
+                ("web/deno.lock", "{}"),
+                ("both/deno.lock", "{}"),
+                ("both/package-lock.json", "{}"),
+            ],
+            &[],
+        );
+        assert_eq!(
+            found,
+            ["Dependencies not checked, lockfile format not supported: web/deno.lock."]
+        );
+    }
+
+    #[test]
+    fn requirements_read_through_an_include_are_not_reported() {
+        let found = gaps(
+            &[
+                (
+                    "requirements.txt",
+                    "-r requirements/base.txt\nflask==3.0.0\n",
+                ),
+                ("requirements/base.txt", "-r nested.txt\ndjango==3.2.0\n"),
+                ("requirements/nested.txt", "six==1.16.0\n"),
+                ("requirements/dev.txt", "pytest==8.0.0\n"),
+            ],
+            &[],
+        );
+        assert_eq!(
+            found,
+            ["Dependencies not checked, lockfile format not supported: requirements/dev.txt."]
+        );
+    }
+
+    #[test]
+    fn rush_projects_share_the_lockfile_in_common_config() {
+        let rush = r#"{ // comment
+            "projects": [
+                {"packageName": "a", "projectFolder": "apps/a"},
+                {"packageName": "b", "projectFolder": "apps/b", "subspaceName": "other"},
+            ]
+        }"#;
+        let gaps_with = |lockfile| {
+            gaps(
+                &[
+                    ("rush.json", rush),
+                    (lockfile, ""),
+                    ("apps/a/package.json", DEPS),
+                    ("apps/b/package.json", DEPS),
+                    ("apps/unregistered/package.json", DEPS),
+                ],
+                &[],
+            )
+        };
+        let found = gaps_with("common/config/rush/pnpm-lock.yaml");
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].contains("for: apps/unregistered/package.json."));
+        // The lockfile of one subspace does not cover the projects of another.
+        let found = gaps_with("common/config/subspaces/default/pnpm-lock.yaml");
+        assert!(found[0].contains("for: apps/b/package.json, apps/unregistered/package.json."));
+        let found = gaps_with("elsewhere/pnpm-lock.yaml");
+        assert!(found[0].contains("for: apps/a/package.json, apps/b/package.json,"));
+    }
+
+    #[test]
+    fn elixir_umbrella_apps_share_the_root_lockfile() {
+        let app =
+            |lockfile: &str| format!("[\n  {lockfile}\n  deps: [{{:phoenix, \"~> 1.7\"}}]\n]\n");
+        let found = gaps(
+            &[
+                ("mix.lock", "%{}"),
+                ("apps/web/mix.exs", &app(r#"lockfile: "../../mix.lock","#)),
+                ("apps/own/mix.exs", &app("")),
+                (
+                    "apps/off/mix.exs",
+                    &app(r##"# lockfile: "../../mix.lock","##),
+                ),
+                ("apps/x/y/mix.exs", &app(r#"lockfile: "../../mix.lock","#)),
+            ],
+            &[],
+        );
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(
+            found[0].contains("for: apps/off/mix.exs, apps/own/mix.exs, apps/x/y/mix.exs."),
+            "{found:?}"
+        );
+    }
+
+    #[test]
+    fn long_lists_are_summarized() {
+        let files: Vec<String> = (0..8).map(|i| format!("p{i}/package.json")).collect();
+        let files: Vec<(&str, &str)> = files.iter().map(|f| (f.as_str(), DEPS)).collect();
+        assert!(gaps(&files, &[])[0].contains("p4/package.json and 3 more."));
+    }
+}

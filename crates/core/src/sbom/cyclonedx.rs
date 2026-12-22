@@ -64,6 +64,70 @@ pub(crate) fn normalize_license_expression(license: &str) -> String {
     }
 }
 
+/// Whether a [`canonical_spdx_id`] names a license exception, valid only after `WITH`.
+fn is_license_exception(id: &str) -> bool {
+    matches!(
+        id,
+        "GPL-CC-1.0" | "Linux-syscall-note" | "LLGPL" | "SHL-2.0" | "SHL-2.1"
+    ) || id.contains("exception") && !id.contains("-with-")
+}
+
+/// Operand of a license expression: a listed id, an id with the `+` operator, or a `LicenseRef-`.
+fn spdx_license_operand(token: &str) -> Option<String> {
+    if let Some(custom) = token.strip_prefix("LicenseRef-") {
+        let valid = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-');
+        return (!custom.is_empty() && custom.bytes().all(valid)).then(|| token.to_string());
+    }
+    let license = |id: &str| canonical_spdx_id(id).filter(|id| !is_license_exception(id));
+    if let Some(id) = license(token) {
+        return Some(id.to_string());
+    }
+    license(token.strip_suffix('+')?).map(|id| format!("{id}+"))
+}
+
+/// `license` as a valid SPDX license expression with canonical identifiers, or `None` when it is
+/// free text (`SEE LICENSE IN LICENSE`), which SPDX validators reject.
+pub(crate) fn spdx_license_expression(license: &str) -> Option<String> {
+    let spaced = normalize_license_expression(license)
+        .replace('(', " ( ")
+        .replace(')', " ) ");
+    let mut out = String::new();
+    let mut depth = 0usize;
+    // `true` where the grammar wants a license or `(`, `false` where it wants an operator or `)`.
+    let mut wants_operand = true;
+    let mut tokens = spaced.split_whitespace();
+    while let Some(token) = tokens.next() {
+        match (wants_operand, token.to_ascii_uppercase().as_str()) {
+            (true, "(") => {
+                depth += 1;
+                out.push('(');
+            }
+            (true, _) => {
+                out.push_str(&spdx_license_operand(token)?);
+                wants_operand = false;
+            }
+            (false, ")") => {
+                depth = depth.checked_sub(1)?;
+                out.push(')');
+            }
+            (false, "WITH") => {
+                let exception = canonical_spdx_id(tokens.next()?)?;
+                if out.ends_with(')') || !is_license_exception(exception) {
+                    return None;
+                }
+                out.push_str(" WITH ");
+                out.push_str(exception);
+            }
+            (false, operator @ ("AND" | "OR")) => {
+                out.push_str(&format!(" {operator} "));
+                wants_operand = true;
+            }
+            (false, _) => return None,
+        }
+    }
+    (!wants_operand && depth == 0).then_some(out)
+}
+
 /// CycloneDX license entry: an `expression` for compound licenses, an `id` only for a known
 /// SPDX identifier, and a free-form `name` otherwise (an unknown `id` is schema-invalid).
 fn license_to_cdx(license: &str) -> Value {
@@ -567,7 +631,45 @@ pub fn normalize_component(raw: &Map<String, Value>) -> Option<Component> {
     })
 }
 
+/// Every component in `list`, including those nested in another component's `components`.
+///
+/// Nesting means assembly, not dependency, so it adds no dependency edge. The walk keeps its own
+/// stack, so depth is limited only by the JSON parser and nothing is dropped.
+fn flatten_components<'a>(list: Option<&'a Value>, out: &mut Vec<Component>) {
+    let children = |list: Option<&'a Value>| list.and_then(Value::as_array).into_iter().flatten();
+    let mut stack: Vec<&Value> = children(list).rev().collect();
+    while let Some(raw) = stack.pop() {
+        if let Some(obj) = raw.as_object() {
+            out.extend(normalize_component(obj));
+            stack.extend(children(obj.get("components")).rev());
+        }
+    }
+}
+
+/// Like [`parse_cyclonedx`], for a scan: also returns the described component when it has a PURL.
+pub(crate) fn parse_cyclonedx_target(
+    payload: &Map<String, Value>,
+) -> (SbomDocument, Option<Component>) {
+    let document = parse_cyclonedx(payload);
+    let root = payload
+        .get("metadata")
+        .and_then(|m| m.get("component"))
+        .and_then(Value::as_object)
+        .filter(|c| {
+            let purl = c.get("purl").and_then(Value::as_str);
+            purl.is_some_and(|purl| !purl.trim().is_empty())
+        })
+        .and_then(normalize_component)
+        .map(|root| Component {
+            dependencies: document.root_dependencies.clone(),
+            ..root
+        });
+    (document, root)
+}
+
 /// Parse a CycloneDX JSON object into a normalized [`SbomDocument`], preserving `dependencies`.
+///
+/// Components nested in other components, or in the root component, are listed like top-level ones.
 pub fn parse_cyclonedx(payload: &Map<String, Value>) -> SbomDocument {
     let metadata_raw = payload.get("metadata").and_then(Value::as_object);
     let component_raw = metadata_raw
@@ -607,18 +709,14 @@ pub fn parse_cyclonedx(payload: &Map<String, Value>) -> SbomDocument {
         .and_then(|s| s.parse::<Timestamp>().ok());
 
     let mut components = Vec::new();
-    if let Some(list) = payload.get("components").and_then(Value::as_array) {
-        for raw in list {
-            if let Some(obj) = raw.as_object()
-                && let Some(component) = normalize_component(obj)
-            {
-                components.push(component);
-            }
-        }
-    }
+    flatten_components(payload.get("components"), &mut components);
+    flatten_components(
+        component_raw.and_then(|c| c.get("components")),
+        &mut components,
+    );
 
     let root_ref = component_raw
-        .and_then(|c| c.get("bom-ref"))
+        .and_then(|c| c.get("bom-ref").or_else(|| c.get("purl")))
         .and_then(Value::as_str)
         .map(ToString::to_string);
 
@@ -717,8 +815,8 @@ pub fn parse_cyclonedx(payload: &Map<String, Value>) -> SbomDocument {
         },
         components,
         root_dependencies,
-        sources: std::collections::BTreeMap::new(),
         raw: payload.clone(),
+        ..SbomDocument::default()
     }
 }
 
@@ -908,6 +1006,60 @@ mod license_serialization_tests {
         assert!(!is_valid_hash("SHA-512", &"a".repeat(130)));
         assert!(!is_valid_hash("SHA-256", &"g".repeat(64)));
         assert!(!is_valid_hash("SHA-256", &"a".repeat(128))); // right charset, wrong algorithm
+    }
+
+    #[test]
+    fn spdx_expressions_are_validated_and_canonicalized() {
+        for (raw, expected) in [
+            ("mit", Some("MIT")),
+            ("MIT/X11", Some("MIT OR X11")),
+            (
+                "(MIT or Apache-2.0) AND BSD-3-Clause",
+                Some("(MIT OR Apache-2.0) AND BSD-3-Clause"),
+            ),
+            (
+                "Apache-2.0 WITH LLVM-exception",
+                Some("Apache-2.0 WITH LLVM-exception"),
+            ),
+            ("Apache-2.0+", Some("Apache-2.0+")),
+            ("LicenseRef-Acme-1", Some("LicenseRef-Acme-1")),
+            ("SEE LICENSE IN LICENSE", None),
+            ("Custom OR MIT", None),
+            ("MIT OR", None),
+            ("(MIT", None),
+            ("MIT)", None),
+            ("()", None),
+            ("MIT WITH Apache-2.0", None),
+            ("LLVM-exception", None),
+            ("", None),
+        ] {
+            assert_eq!(spdx_license_expression(raw).as_deref(), expected, "{raw}");
+        }
+    }
+
+    #[test]
+    fn nested_components_are_listed_without_dependency_edges() {
+        let payload = json!({
+            "bomFormat": "CycloneDX",
+            "specVersion": "1.5",
+            "metadata": { "component": {
+                "name": "root", "bom-ref": "root", "type": "application",
+                "components": [{ "name": "in-root", "purl": "pkg:npm/in-root@1.0.0" }],
+            }},
+            "components": [
+                { "name": "app", "bom-ref": "app", "purl": "pkg:npm/app@1.0.0", "components": [
+                    { "components": [{ "name": "deep", "purl": "pkg:npm/deep@1.0.0" }] },
+                    { "name": "lodash", "bom-ref": "app|lodash", "purl": "pkg:npm/lodash@4.17.20" },
+                ]},
+                { "name": "ms", "bom-ref": "ms", "purl": "pkg:npm/ms@2.0.0" },
+            ],
+            "dependencies": [{ "ref": "app|lodash", "dependsOn": ["ms"] }],
+        });
+        let doc = parse_cyclonedx(payload.as_object().expect("object"));
+        let names: Vec<&str> = doc.components.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["app", "deep", "lodash", "ms", "in-root"]);
+        assert!(doc.components[0].dependencies.is_empty());
+        assert_eq!(doc.components[2].dependencies, ["ms"]);
     }
 
     #[test]

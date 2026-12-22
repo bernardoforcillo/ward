@@ -1,20 +1,21 @@
 //! Workspace scan runner orchestrating multi-language monorepo scans.
 
 use std::collections::{BTreeSet, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use jiff::Timestamp;
 
 use crate::ScanOptions;
 use crate::cache::Cache;
 use crate::error::Result;
-use crate::models::{EnrichProvider, SbomDocument};
+use crate::models::{EnrichProvider, SbomDocument, UnreadInput};
 use crate::paths::expand_tilde;
 use crate::pipeline::{ScanPipeline, partition_components};
 use crate::providers::{
     CisaKevProvider, EpssEnricher, EuvdEnricher, NvdEnricher, OsvAdvisoryProvider, SbomProvider,
 };
 use crate::sbom::NativeSbomScanner;
+use crate::sbom::native::input_label;
 use crate::workspace::discover::discover_workspace_scoped;
 use crate::workspace::{ProjectScanResult, WorkspaceScanResult, WorkspaceSummary};
 use crate::{http, osv};
@@ -38,9 +39,10 @@ pub fn run_workspace_scan(opts: &ScanOptions, cache: &Cache) -> Result<Workspace
 
     let all_project_dirs: Vec<PathBuf> = discovered.iter().map(|p| p.path.clone()).collect();
     let advisory_provider = OsvAdvisoryProvider::new(cache);
+    // One instance each for all projects: they remember what was loaded or looked up.
     let kev_provider = CisaKevProvider::new(cache, false);
-    let nvd_enricher = NvdEnricher;
-    let epss_enricher = EpssEnricher;
+    let nvd_enricher = NvdEnricher::default();
+    let epss_enricher = EpssEnricher::default();
     let euvd_enricher = EuvdEnricher::new(cache);
 
     // Phase 1: read every project's lockfiles in parallel. Lockfiles are attributed to their
@@ -61,10 +63,39 @@ pub fn run_workspace_scan(opts: &ScanOptions, cache: &Cache) -> Result<Workspace
         .map(|p| &p.path)
         .zip(&excluded_per_project)
         .collect();
-    let documents: Vec<Result<SbomDocument>> = http::parallel_map(&jobs, |(path, excluded)| {
-        NativeSbomScanner::with_default_parsers().scan_path_excluding(path, excluded)
+    let scanned = http::parallel_map(&jobs, |(path, excluded)| {
+        let mut included = HashSet::new();
+        let scanner = NativeSbomScanner::with_default_parsers();
+        let (document, _) = scanner.scan_project(path, excluded, &mut included)?;
+        Ok((document, included))
     });
-    let documents: Vec<SbomDocument> = documents.into_iter().collect::<Result<_>>()?;
+    let scanned: Vec<(SbomDocument, HashSet<PathBuf>)> =
+        scanned.into_iter().collect::<Result<_>>()?;
+    let (documents, included): (Vec<SbomDocument>, Vec<HashSet<PathBuf>>) =
+        scanned.into_iter().unzip();
+    let included = included.into_iter().flatten().collect();
+
+    // Look for what the projects leave out over the whole tree, so a member finds the lockfile of
+    // its root and a directory without lockfile is seen although it is no project. With a project
+    // selection only the selected directories are in scope.
+    let in_scope: Vec<&Path> = if opts.scope.projects.is_empty() {
+        vec![&root]
+    } else {
+        all_project_dirs.iter().map(PathBuf::as_path).collect()
+    };
+    let gaps = NativeSbomScanner::with_default_parsers().find_gaps(
+        &root,
+        &in_scope,
+        &scope_excluded,
+        &included,
+    );
+    let unread_inputs: Vec<UnreadInput> = gaps
+        .unreadable_dirs
+        .iter()
+        // The project scans report the ones inside a project.
+        .filter(|(dir, _)| !all_project_dirs.iter().any(|p| dir.starts_with(p)))
+        .map(|(dir, reason)| UnreadInput::new(&input_label(&root, dir), reason))
+        .collect();
 
     // Phase 2: query OSV once for the union of all PURLs. Shared dependencies are resolved a
     // single time and batches are full. Results land in the cache, so each project's pipeline
@@ -142,5 +173,7 @@ pub fn run_workspace_scan(opts: &ScanOptions, cache: &Cache) -> Result<Workspace
         scanned_at: Timestamp::now(),
         summary,
         projects: project_results,
+        warnings: gaps.warnings,
+        unread_inputs,
     })
 }

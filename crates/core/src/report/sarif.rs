@@ -5,13 +5,14 @@ use std::collections::BTreeMap;
 use serde_json::{Value, json};
 
 use crate::models::{ScanResult, VulnMatch};
+use crate::sanitize;
 use crate::workspace::WorkspaceScanResult;
 
 const SARIF_SCHEMA: &str = "https://json.schemastore.org/sarif-2.1.0.json";
 const REPO_URI: &str = "https://github.com/bernardoforcillo/ward";
 
 fn sarif_level(m: &VulnMatch) -> &'static str {
-    if m.is_exploited() {
+    if m.is_exploited() || m.is_malicious() {
         return "error";
     }
     match m
@@ -27,6 +28,9 @@ fn sarif_level(m: &VulnMatch) -> &'static str {
 }
 
 fn security_severity_score(m: &VulnMatch) -> String {
+    if m.is_malicious() {
+        return "10.0".to_string();
+    }
     if let Some(score) = m.max_cvss() {
         return format!("{score:.1}");
     }
@@ -77,6 +81,15 @@ fn repository_path(parts: &[&str]) -> String {
         .join("/")
 }
 
+/// Untrusted text for a SARIF message: safe on one line, and with the brackets escaped that would
+/// otherwise start an embedded link (SARIF 2.1.0, section 3.11.6).
+fn message_text(value: &str) -> String {
+    sanitize::terminal(value)
+        .replace('\\', "\\\\")
+        .replace('[', "\\[")
+        .replace(']', "\\]")
+}
+
 fn build_sarif_document(entries: &[(String, &VulnMatch)]) -> Value {
     let mut rules_by_id: BTreeMap<String, Value> = BTreeMap::new();
     let mut results: Vec<Value> = Vec::with_capacity(entries.len());
@@ -84,13 +97,15 @@ fn build_sarif_document(entries: &[(String, &VulnMatch)]) -> Value {
     for (artifact_uri, m) in entries {
         let rule_id = rule_id_for(m);
         let level = sarif_level(m);
-        let pkg = m.component_name.as_deref().unwrap_or(&m.purl);
-        let ver = m.component_version.as_deref().unwrap_or("unknown");
-        let summary = m
-            .summary
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .unwrap_or("Known vulnerability in software dependency");
+        let pkg = message_text(m.component_name.as_deref().unwrap_or(&m.purl));
+        let ver = message_text(m.component_version.as_deref().unwrap_or("unknown"));
+        let summary = message_text(
+            m.summary
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Known vulnerability in software dependency"),
+        );
+        let rule = message_text(&rule_id);
 
         rules_by_id.entry(rule_id.clone()).or_insert_with(|| {
             let mut tags = vec!["security", "vulnerability", "sca"];
@@ -101,12 +116,15 @@ fn build_sarif_document(entries: &[(String, &VulnMatch)]) -> Value {
             if m.in_euvd_kev {
                 tags.push("enisa-euvd-kev");
             }
+            if m.is_malicious() {
+                tags.push("malicious-package");
+            }
             json!({
                 "id": rule_id,
                 "name": rule_id,
                 "shortDescription": { "text": summary },
                 "fullDescription": {
-                    "text": format!("{rule_id}: {summary} (package {pkg}@{ver})")
+                    "text": format!("{rule}: {summary} (package {pkg}@{ver})")
                 },
                 "helpUri": help_uri_for(m),
                 "defaultConfiguration": { "level": level },
@@ -126,8 +144,8 @@ fn build_sarif_document(entries: &[(String, &VulnMatch)]) -> Value {
             ""
         };
         let message = format!(
-            "{rule_id} in {pkg}@{ver} ({}) — {summary}{kev_note}",
-            m.purl
+            "{rule} in {pkg}@{ver} ({}) — {summary}{kev_note}",
+            message_text(&m.purl)
         );
 
         let clean_uri = artifact_uri.replace('\\', "/");
@@ -205,4 +223,56 @@ pub fn render_workspace_sarif(result: &WorkspaceScanResult) -> Value {
         })
         .collect();
     build_sarif_document(&entries)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn malware_is_critical_even_without_a_stored_severity() {
+        let result: ScanResult = serde_json::from_value(json!({
+            "target": ".", "scanned_at": "2026-01-01T00:00:00Z", "sbom": {},
+            "matches": [{"purl": "pkg:npm/evil@1.0.0", "osv_id": "MAL-2024-1"}],
+        }))
+        .unwrap();
+        let run = &render_sarif(&result)["runs"][0];
+        assert_eq!(run["results"][0]["level"], "error");
+        let rule = &run["tool"]["driver"]["rules"][0];
+        assert_eq!(rule["properties"]["security-severity"], "10.0");
+    }
+
+    #[test]
+    fn untrusted_text_cannot_add_links_or_control_characters() {
+        let purl = "pkg:npm/lod[x](http://e)@1";
+        let result: ScanResult = serde_json::from_value(json!({
+            "target": ".", "scanned_at": "2026-01-01T00:00:00Z", "sbom": {},
+            "matches": [{
+                "purl": purl,
+                "osv_id": "GHSA-1",
+                "component_name": "lod\u{1b}[2J\u{202e}ash",
+                "component_version": "1\n::error::x",
+                "summary": "##[error]s [click](https://evil.example) C:\\x",
+            }],
+        }))
+        .unwrap();
+        let run = &render_sarif(&result)["runs"][0];
+        let rule = &run["tool"]["driver"]["rules"][0];
+        for text in [
+            &run["results"][0]["message"]["text"],
+            &rule["shortDescription"]["text"],
+            &rule["fullDescription"]["text"],
+        ] {
+            let text = text.as_str().unwrap();
+            assert!(!text.contains(['\n', '\u{1b}', '\u{202e}']), "{text}");
+            assert!(!text.contains("##["), "{text}");
+            assert!(
+                text.contains(r"\[click\](https://evil.example) C:\\x"),
+                "{text}"
+            );
+            assert_eq!(text.matches('[').count(), text.matches(r"\[").count());
+        }
+        assert_eq!(run["results"][0]["ruleId"], "GHSA-1");
+        assert_eq!(run["results"][0]["properties"]["purl"], purl);
+    }
 }

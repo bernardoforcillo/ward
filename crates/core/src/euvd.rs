@@ -82,11 +82,15 @@ pub fn parse_euvd_response(payload: &Value, cve_id: &str) -> Option<EuvdRecord> 
 
 /// Query ENISA EUVD for a single CVE identifier, distinguishing network errors from not-found.
 pub fn fetch_cve(cve_id: &str) -> Result<Option<EuvdRecord>> {
+    fetch_cve_with(&http::build_agent(HTTP_TIMEOUT), cve_id)
+}
+
+/// [`fetch_cve`] over an existing agent, so that several lookups share its connections.
+pub fn fetch_cve_with(agent: &ureq::Agent, cve_id: &str) -> Result<Option<EuvdRecord>> {
     let trimmed = cve_id.trim();
     if trimmed.is_empty() {
         return Ok(None);
     }
-    let agent = http::build_agent(HTTP_TIMEOUT);
     let url = format!("{EUVD_SEARCH_URL}?text={trimmed}&page=0&size=5");
     let mut response = http::with_retry(|| agent.get(&url).call())
         .map_err(|e| WardError::Http(format!("EUVD lookup failed for {trimmed}: {e}")))?;

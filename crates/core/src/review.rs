@@ -5,13 +5,31 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// A JSON report from either scan mode.
-#[derive(Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Report {
     /// One target.
     Single(Box<ScanResult>),
     /// Multiple projects.
     Workspace(WorkspaceScanResult),
+}
+
+impl Report {
+    /// The scanned target: the target string of a single scan, or the workspace root.
+    pub fn target(&self) -> &str {
+        match self {
+            Self::Single(scan) => &scan.target,
+            Self::Workspace(ws) => &ws.root,
+        }
+    }
+
+    /// When the scan completed.
+    pub fn scanned_at(&self) -> jiff::Timestamp {
+        match self {
+            Self::Single(scan) => scan.scanned_at,
+            Self::Workspace(ws) => ws.scanned_at,
+        }
+    }
 }
 
 type Key<'a> = (&'a str, &'a str, &'a str);
@@ -27,7 +45,7 @@ struct Index<'a> {
 impl<'a> Index<'a> {
     fn add(&mut self, project: &'a str, scan: &'a ScanResult) {
         self.skipped += scan.skipped_components.len();
-        self.unverified += scan.unverified_components.len();
+        self.unverified += scan.unverified_components.len() + scan.sbom.unread_inputs.len();
         self.warnings += scan.warnings.len();
         for c in &scan.sbom.components {
             let id = c.purl.as_deref().unwrap_or(&c.name);
@@ -51,6 +69,8 @@ impl<'a> Index<'a> {
         match report {
             Report::Single(scan) => index.add(".", scan),
             Report::Workspace(ws) => {
+                index.unverified += ws.unread_inputs.len();
+                index.warnings += ws.warnings.len();
                 for p in &ws.projects {
                     index.add(&p.relative_path, &p.result);
                 }

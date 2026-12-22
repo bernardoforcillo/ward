@@ -8,6 +8,7 @@ pub mod cocoapods;
 pub mod composer;
 pub mod conan;
 pub mod container;
+pub(crate) mod coverage;
 pub mod crystal;
 pub mod dart;
 pub mod dotnet;
@@ -16,6 +17,7 @@ pub mod erlang;
 pub mod espidf;
 pub mod go_mod;
 pub mod haskell;
+pub(crate) mod inputs;
 pub mod installed;
 pub mod java;
 pub mod javascript;
@@ -42,7 +44,7 @@ use std::path::{Path, PathBuf};
 use jiff::Timestamp;
 
 use crate::error::{Result, WardError};
-use crate::models::{Component, SbomDocument, SbomMetadata, SbomTool};
+use crate::models::{Component, SbomDocument, SbomMetadata, SbomTool, UnreadInput};
 use crate::sbom::native::arduino::{ArduinoLibraryParser, ArduinoSketchParser};
 use crate::sbom::native::binaries::{inspect_binary_file, is_executable_magic};
 use crate::sbom::native::cargo_lock::CargoLockParser;
@@ -61,7 +63,9 @@ use crate::sbom::native::espidf::EspIdfLockParser;
 use crate::sbom::native::go_mod::GoModParser;
 use crate::sbom::native::haskell::CabalFreezeParser;
 use crate::sbom::native::java::{GradleLockParser, MavenPomParser};
-use crate::sbom::native::javascript::{NpmLockParser, PnpmLockParser, YarnLockParser};
+use crate::sbom::native::javascript::{
+    BunLockParser, NpmLockParser, PnpmLockParser, YarnLockParser,
+};
 use crate::sbom::native::julia::JuliaManifestParser;
 use crate::sbom::native::opkg::OpkgStatusParser;
 use crate::sbom::native::os_packages::{ApkInstalledParser, DpkgStatusParser};
@@ -95,7 +99,7 @@ const MAX_BINARY_STREAM_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 /// Summary list of ecosystems and artifacts supported natively without external binaries.
 pub const SUPPORTED_LOCKFILES: &str = "\
-Cargo.lock, package-lock.json, yarn.lock, pnpm-lock.yaml, requirements.txt, poetry.lock, uv.lock, \
+Cargo.lock, package-lock.json, npm-shrinkwrap.json, yarn.lock, pnpm-lock.yaml, bun.lock, requirements.txt, poetry.lock, uv.lock, \
 go.mod, composer.lock, pom.xml, gradle.lockfile, Gemfile.lock, packages.lock.json, pubspec.lock, \
 Package.resolved, mix.lock, conan.lock, vcpkg.json, sketch.yaml, library.properties, \
 platformio.ini, dependencies.lock (ESP-IDF), west.yml (Zephyr), Podfile.lock, renv.lock, \
@@ -130,7 +134,7 @@ impl Default for NativeSbomScanner {
 fn record_sources(sources: &mut BTreeMap<String, String>, found: &[Component], file: &str) {
     let rank = |path: &str| {
         let name = path.rsplit('/').next().unwrap_or(path);
-        let is_lockfile = name.contains("lock") || name == "go.sum";
+        let is_lockfile = name.contains("lock") || name.contains("shrinkwrap") || name == "go.sum";
         (!is_lockfile, path.len(), path.to_string())
     };
     let file = file.replace('\\', "/");
@@ -143,6 +147,47 @@ fn record_sources(sources: &mut BTreeMap<String, String>, found: &[Component], f
             }
         }
     }
+}
+
+/// Parsers that claim `path`. `npm-shrinkwrap.json` is a published `package-lock.json`: same
+/// format, other name.
+pub(crate) fn matching_parsers<'a>(
+    parsers: &'a [Box<dyn LockfileParser>],
+    path: &Path,
+) -> Vec<&'a dyn LockfileParser> {
+    let alias = (path.file_name().and_then(|n| n.to_str()) == Some("npm-shrinkwrap.json"))
+        .then(|| path.with_file_name("package-lock.json"));
+    parsers
+        .iter()
+        .filter(|p| p.matches(path) || alias.as_deref().is_some_and(|a| p.matches(a)))
+        .map(Box::as_ref)
+        .collect()
+}
+
+/// `path` relative to the scan root, `/`-separated; a file target is its own name.
+pub(crate) fn input_label(root: &Path, path: &Path) -> String {
+    match path.strip_prefix(root) {
+        Ok(relative) if !relative.as_os_str().is_empty() => {
+            relative.to_string_lossy().replace('\\', "/")
+        }
+        _ if path.is_file() => path.file_name().map_or_else(
+            || path.to_string_lossy().into_owned(),
+            |name| name.to_string_lossy().into_owned(),
+        ),
+        _ => ".".to_string(),
+    }
+}
+
+/// What reading the files of one target produced.
+#[derive(Default)]
+struct Collected {
+    components: Vec<Component>,
+    sources: BTreeMap<String, String>,
+    unread: Vec<UnreadInput>,
+    /// Dependency files and executables seen, whether or not they listed any component.
+    recognized: usize,
+    /// Canonical paths of requirements files read through `-r`.
+    included: HashSet<PathBuf>,
 }
 
 fn parse_cargo_toml_root_metadata(content: &str) -> (Option<String>, Option<String>) {
@@ -348,7 +393,7 @@ fn project_dir(root: &Path) -> &Path {
 pub(crate) fn detect_root_project_metadata(root: &Path) -> (Option<String>, Option<String>) {
     let base = project_dir(root);
 
-    if let Ok(content) = fs::read_to_string(base.join("Cargo.toml")) {
+    if let Ok(content) = inputs::read_text(&base.join("Cargo.toml")) {
         let (name, ver) = parse_cargo_toml_root_metadata(&content);
         if name.is_some() || ver.is_some() {
             return (name, ver);
@@ -356,7 +401,7 @@ pub(crate) fn detect_root_project_metadata(root: &Path) -> (Option<String>, Opti
     }
 
     for json_manifest in ["package.json", "composer.json", "vcpkg.json"] {
-        if let Ok(content) = fs::read_to_string(base.join(json_manifest))
+        if let Ok(content) = inputs::read_text(&base.join(json_manifest))
             && let Ok(val) = serde_json::from_str::<serde_json::Value>(&content)
         {
             let name = val
@@ -379,14 +424,14 @@ pub(crate) fn detect_root_project_metadata(root: &Path) -> (Option<String>, Opti
         }
     }
 
-    if let Ok(content) = fs::read_to_string(base.join("pyproject.toml")) {
+    if let Ok(content) = inputs::read_text(&base.join("pyproject.toml")) {
         let (name, ver) = parse_pyproject_toml_root(&content);
         if name.is_some() || ver.is_some() {
             return (name, ver);
         }
     }
 
-    if let Ok(content) = fs::read_to_string(base.join("pom.xml")) {
+    if let Ok(content) = inputs::read_text(&base.join("pom.xml")) {
         let (name, ver) = parse_pom_xml_root(&content);
         if name.is_some() || ver.is_some() {
             return (name, ver);
@@ -394,7 +439,7 @@ pub(crate) fn detect_root_project_metadata(root: &Path) -> (Option<String>, Opti
     }
 
     for yaml_manifest in ["pubspec.yaml", "shard.yml"] {
-        if let Ok(content) = fs::read_to_string(base.join(yaml_manifest)) {
+        if let Ok(content) = inputs::read_text(&base.join(yaml_manifest)) {
             let (name, ver) = parse_simple_yaml_name_version(&content);
             if name.is_some() || ver.is_some() {
                 return (name, ver);
@@ -402,7 +447,7 @@ pub(crate) fn detect_root_project_metadata(root: &Path) -> (Option<String>, Opti
         }
     }
 
-    if let Ok(content) = fs::read_to_string(base.join("build.zig.zon")) {
+    if let Ok(content) = inputs::read_text(&base.join("build.zig.zon")) {
         let (name, ver) = parse_zig_zon_root(&content);
         if name.is_some() || ver.is_some() {
             return (name, ver);
@@ -413,7 +458,7 @@ pub(crate) fn detect_root_project_metadata(root: &Path) -> (Option<String>, Opti
         for entry in entries.flatten() {
             let path = entry.path();
             if path.extension().and_then(|e| e.to_str()) == Some("csproj")
-                && let Ok(content) = fs::read_to_string(&path)
+                && let Ok(content) = inputs::read_text(&path)
             {
                 let name = extract_xml_tag_value(&content, "PackageId")
                     .or_else(|| extract_xml_tag_value(&content, "AssemblyName"));
@@ -437,6 +482,7 @@ impl NativeSbomScanner {
                 Box::new(NpmLockParser),
                 Box::new(YarnLockParser),
                 Box::new(PnpmLockParser),
+                Box::new(BunLockParser),
                 Box::new(RequirementsTxtParser),
                 Box::new(PythonTomlLockParser),
                 Box::new(GoModParser),
@@ -494,13 +540,57 @@ impl NativeSbomScanner {
         self.scan_path_excluding(root, &HashSet::new())
     }
 
-    /// Scan a path while skipping any subdirectories listed in `excluded_dirs`
-    /// (used in workspace mode so parent directories do not double-count child projects).
+    /// Whether a parser claims the file at `path` (by name, without reading it).
+    pub fn recognizes(&self, path: &Path) -> bool {
+        !matching_parsers(&self.parsers, path).is_empty()
+    }
+
+    /// Scan a path while skipping any subdirectories listed in `excluded_dirs`.
+    ///
+    /// Files and directories that could not be read end up in [`SbomDocument::unread_inputs`], and
+    /// dependencies no parser covers in [`SbomDocument::warnings`]. A file target nothing
+    /// recognizes is an error.
     pub fn scan_path_excluding(
         &self,
         root: &Path,
         excluded_dirs: &HashSet<PathBuf>,
     ) -> Result<SbomDocument> {
+        let mut included = HashSet::new();
+        let (mut document, recognized) = self.scan_project(root, excluded_dirs, &mut included)?;
+        if root.is_dir() {
+            // An image in this directory may already have warnings of its own.
+            let gaps = self.find_gaps(root, &[root], excluded_dirs, &included);
+            document.warnings.extend(gaps.warnings);
+            if recognized == 0 && document.unread_inputs.is_empty() {
+                document
+                    .warnings
+                    .push("No supported dependency files were found.".to_string());
+            }
+        }
+        Ok(document)
+    }
+
+    /// Manifests without lockfile, unsupported lockfiles and unreadable directories in `dirs`.
+    /// `included` are the files that project scans read through another file.
+    pub(crate) fn find_gaps(
+        &self,
+        base: &Path,
+        dirs: &[&Path],
+        excluded_dirs: &HashSet<PathBuf>,
+        included: &HashSet<PathBuf>,
+    ) -> coverage::Gaps {
+        coverage::find_gaps(base, dirs, excluded_dirs, included, &self.parsers)
+    }
+
+    /// Scan one project without looking for gaps, which in a workspace need the whole tree.
+    /// Also returns how many dependency files and executables were recognized, and adds the
+    /// requirements files read through `-r` to `included`.
+    pub(crate) fn scan_project(
+        &self,
+        root: &Path,
+        excluded_dirs: &HashSet<PathBuf>,
+        included: &mut HashSet<PathBuf>,
+    ) -> Result<(SbomDocument, usize)> {
         if !root.exists() {
             return Err(WardError::Config(format!(
                 "Scan path does not exist: {}",
@@ -508,25 +598,65 @@ impl NativeSbomScanner {
             )));
         }
 
-        if is_oci_layout_dir(root) {
-            return scan_oci_layout(root, &self.parsers);
-        }
+        let image = is_oci_layout_dir(root)
+            .then(|| scan_oci_layout(root, &self.parsers))
+            .transpose()?;
         if is_tar_archive_path(root) {
-            return scan_docker_tar(root, &self.parsers);
+            return Ok((scan_docker_tar(root, &self.parsers)?, 1));
         }
 
-        let mut raw_components = Vec::new();
-        let mut sources = BTreeMap::new();
+        let mut found = Collected::default();
         if root.is_file() {
-            self.scan_file(root, &mut raw_components);
+            self.scan_file(root, root, &mut found);
+            if found.recognized == 0 {
+                let reason = coverage::describe_unsupported(root).unwrap_or_else(|| {
+                    "it is not a supported lockfile, SBOM, image archive or executable".to_string()
+                });
+                return Err(WardError::Config(format!(
+                    "Cannot scan '{}': {reason}.",
+                    root.display()
+                )));
+            }
+            python::follow_requirement_includes(
+                project_dir(root),
+                root,
+                0,
+                &mut found.components,
+                &mut found.included,
+            );
         } else {
-            self.walk_dir(root, root, excluded_dirs, &mut raw_components, &mut sources)?;
+            self.walk_dir(root, root, excluded_dirs, &mut found);
         }
+        let Collected {
+            components: raw_components,
+            sources,
+            unread: mut unread_inputs,
+            recognized,
+            included: read,
+        } = found;
+        included.extend(read);
+        unread_inputs.sort_by(|a, b| a.path.cmp(&b.path));
 
+        let mut warnings = Vec::new();
+        let mut unread_rpm_databases = Vec::new();
         let mut components = util::resolve_and_deduplicate_components(raw_components);
         cargo_lock::enrich_cargo_components_from_manifests(root, &mut components);
         javascript::enrich_npm_components_from_node_modules(root, &mut components);
         python::enrich_python_components_from_venv(root, &mut components);
+
+        // Layout files must not hide the lockfiles next to them, so such a directory is a project
+        // that also contains an image.
+        if let Some(mut image) = image {
+            if components.is_empty() {
+                image.unread_inputs.extend(unread_inputs);
+                return Ok((image, recognized + 1));
+            }
+            components.extend(image.components);
+            components = util::resolve_and_deduplicate_components(components);
+            unread_inputs.extend(image.unread_inputs);
+            unread_rpm_databases = image.unread_rpm_databases;
+            warnings = image.warnings;
+        }
 
         let dir_name = root
             .file_name()
@@ -544,7 +674,7 @@ impl NativeSbomScanner {
         let project_name = (root.is_file() && manifest_version.is_some())
             .then(|| crate::workspace::folder_name(&project_dir(root).to_string_lossy()));
 
-        Ok(SbomDocument {
+        let document = SbomDocument {
             metadata: SbomMetadata {
                 timestamp: Some(Timestamp::now()),
                 name: manifest_name.or(project_name).or(dir_name),
@@ -561,8 +691,12 @@ impl NativeSbomScanner {
             },
             components,
             sources,
+            unread_inputs,
+            unread_rpm_databases,
+            warnings,
             ..SbomDocument::default()
-        })
+        };
+        Ok((document, recognized))
     }
 
     fn walk_dir(
@@ -570,18 +704,26 @@ impl NativeSbomScanner {
         root: &Path,
         dir: &Path,
         excluded_dirs: &HashSet<PathBuf>,
-        out: &mut Vec<Component>,
-        sources: &mut BTreeMap<String, String>,
-    ) -> Result<()> {
+        found: &mut Collected,
+    ) {
+        let mut unread = |path: &Path, error: std::io::Error| {
+            found.unread.push(UnreadInput::new(
+                &input_label(root, path),
+                &error.to_string(),
+            ));
+        };
         let entries = match fs::read_dir(dir) {
             Ok(rd) => rd,
-            Err(_) => return Ok(()),
+            Err(e) => return unread(dir, e),
         };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let Ok(ft) = entry.file_type() else {
-                continue;
-            };
+        let mut listed = Vec::new();
+        for entry in entries {
+            match entry.and_then(|e| Ok((e.path(), e.file_type()?))) {
+                Ok(item) => listed.push(item),
+                Err(e) => unread(dir, e),
+            }
+        }
+        for (path, ft) in listed {
             if ft.is_symlink() {
                 continue;
             }
@@ -595,44 +737,60 @@ impl NativeSbomScanner {
                     .map(|name| IGNORED_DIRS.contains(&name))
                     .unwrap_or(false);
                 if !skip {
-                    self.walk_dir(root, &path, excluded_dirs, out, sources)?;
+                    self.walk_dir(root, &path, excluded_dirs, found);
                 }
             } else if ft.is_file() {
-                let start = out.len();
-                self.scan_file(&path, out);
+                let start = found.components.len();
+                self.scan_file(root, &path, found);
+                python::follow_requirement_includes(
+                    root,
+                    &path,
+                    start,
+                    &mut found.components,
+                    &mut found.included,
+                );
                 if let Ok(relative) = path.strip_prefix(root) {
-                    record_sources(sources, &out[start..], &relative.to_string_lossy());
+                    record_sources(
+                        &mut found.sources,
+                        &found.components[start..],
+                        &relative.to_string_lossy(),
+                    );
                 }
             }
         }
-        Ok(())
     }
 
-    fn scan_file(&self, path: &Path, out: &mut Vec<Component>) {
-        let matching: Vec<&dyn LockfileParser> = self
-            .parsers
-            .iter()
-            .filter(|p| p.matches(path))
-            .map(Box::as_ref)
-            .collect();
+    fn scan_file(&self, root: &Path, path: &Path, found: &mut Collected) {
+        let matching = matching_parsers(&self.parsers, path);
         if !matching.is_empty() {
-            if let Ok(content) = fs::read_to_string(path) {
-                let start_len = out.len();
-                for parser in matching {
-                    out.extend(parser.parse(&content));
-                }
-                // Enrich Go modules with SHA-256 hashes from sibling `go.sum` when present.
-                if path.file_name().and_then(|n| n.to_str()) == Some("go.mod") {
-                    let go_sum_path = path.with_file_name("go.sum");
-                    if let Ok(sum_content) = fs::read_to_string(go_sum_path) {
-                        let sum_map = go_mod::parse_go_sum(&sum_content);
-                        for comp in &mut out[start_len..] {
-                            if let Some(ver) = &comp.version
-                                && let Some(hash) = sum_map.get(&(comp.name.clone(), ver.clone()))
-                            {
-                                comp.hashes.insert("SHA-256".to_string(), hash.clone());
-                            }
-                        }
+            found.recognized += 1;
+            let mut unread = |reason: &str| {
+                found
+                    .unread
+                    .push(UnreadInput::new(&input_label(root, path), reason));
+            };
+            let input = match inputs::read_input(path) {
+                Ok(input) => input,
+                Err(reason) => return unread(&reason),
+            };
+            let start_len = found.components.len();
+            for parser in matching {
+                found.components.extend(parser.parse(&input.text));
+            }
+            let parsed = &mut found.components[start_len..];
+            if let Some(reason) = input.problem.or_else(|| inputs::find_undecodable(parsed)) {
+                unread(&reason);
+            }
+            // Enrich Go modules with SHA-256 hashes from sibling `go.sum` when present.
+            if path.file_name().and_then(|n| n.to_str()) == Some("go.mod")
+                && let Ok(sum_content) = inputs::read_text(&path.with_file_name("go.sum"))
+            {
+                let sum_map = go_mod::parse_go_sum(&sum_content);
+                for comp in parsed {
+                    if let Some(ver) = &comp.version
+                        && let Some(hash) = sum_map.get(&(comp.name.clone(), ver.clone()))
+                    {
+                        comp.hashes.insert("SHA-256".to_string(), hash.clone());
                     }
                 }
             }
@@ -653,10 +811,31 @@ impl NativeSbomScanner {
         if file.read_exact(&mut head).is_err() || !is_executable_magic(&head) {
             return;
         }
-        out.extend(inspect_binary_file(
+        found.recognized += 1;
+        found.components.extend(inspect_binary_file(
             path,
             meta.len(),
             MAX_BINARY_INSPECT_BYTES,
         ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_directory_that_cannot_be_listed_is_reported() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut found = Collected::default();
+        // Permission bits do not stop a root user, a missing directory fails for everyone.
+        NativeSbomScanner::with_default_parsers().walk_dir(
+            dir.path(),
+            &dir.path().join("gone"),
+            &HashSet::new(),
+            &mut found,
+        );
+        assert_eq!(found.unread.len(), 1);
+        assert_eq!(found.unread[0].path, "gone");
     }
 }

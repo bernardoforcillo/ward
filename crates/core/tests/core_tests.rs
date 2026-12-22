@@ -148,6 +148,7 @@ fn kev_and_matcher_merge_and_thresholds() {
         skipped_components: Vec::new(),
         unverified_components: Vec::new(),
         warnings: Vec::new(),
+        kev_catalog: None,
     };
 
     assert!(!result.fails(FailOn::None));
@@ -183,10 +184,11 @@ fn cache_round_trips_kev_osv_and_scans() {
         skipped_components: Vec::new(),
         unverified_components: Vec::new(),
         warnings: Vec::new(),
+        kev_catalog: None,
     };
     cache.save_scan(&result).expect("save scan");
     let last = cache.last_scan().expect("last scan").expect("present");
-    assert_eq!(last.target, ".");
+    assert_eq!(last.target(), ".");
 }
 
 #[test]
@@ -217,6 +219,7 @@ fn nvd_cdx_loader_and_report_export_work() {
         skipped_components: Vec::new(),
         unverified_components: Vec::new(),
         warnings: Vec::new(),
+        kev_catalog: None,
     };
     let json_text = format_payload(&result, OutputFormat::Json).expect("json");
     assert!(json_text.contains("sample.cdx.json"));
@@ -709,7 +712,7 @@ fn native_container_scanner_handles_docker_tar_whiteouts_and_oci_layout() {
         ("app/.wh.requirements.txt", b""),
         (
             "app/Cargo.lock",
-            b"[[package]]\nname = \"ring\"\nversion = \"0.17.8\"\n",
+            b"[[package]]\nname = \"ring\"\nversion = \"0.17.8\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n",
         ),
     ]);
 
@@ -756,15 +759,23 @@ fn native_container_scanner_handles_docker_tar_whiteouts_and_oci_layout() {
         r#"{"imageLayoutVersion":"1.0.0"}"#,
     )
     .expect("oci-layout");
-    fs::write(blobs.join("layer1hex"), &layer1).expect("write blob layer1");
+    let write_blob = |data: &[u8]| {
+        use sha2::Digest;
+        let hex: String = sha2::Sha256::digest(data)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        fs::write(blobs.join(&hex), data).expect("write blob");
+        format!("sha256:{hex}")
+    };
     let oci_manifest = json!({
-        "layers": [{ "digest": "sha256:layer1hex" }]
+        "layers": [{ "digest": write_blob(&layer1) }]
     })
     .to_string();
-    fs::write(blobs.join("manifesthex"), oci_manifest).expect("write blob manifest");
+    let manifest_digest = write_blob(oci_manifest.as_bytes());
     fs::write(
         oci_dir.join("index.json"),
-        json!({ "manifests": [{ "digest": "sha256:manifesthex" }] }).to_string(),
+        json!({ "manifests": [{ "digest": manifest_digest }] }).to_string(),
     )
     .expect("write index.json");
 
@@ -773,7 +784,7 @@ fn native_container_scanner_handles_docker_tar_whiteouts_and_oci_layout() {
         .expect("scan oci layout");
     assert_eq!(
         oci_doc.metadata.version.as_deref(),
-        Some("sha256:manifesthex")
+        Some(manifest_digest.as_str())
     );
     let oci_purls: Vec<&str> = oci_doc
         .components
@@ -976,6 +987,7 @@ fn cvss_vector_scoring_moderate_mapping_and_real_osv_advisories() {
         skipped_components: Vec::new(),
         unverified_components: Vec::new(),
         warnings: Vec::new(),
+        kev_catalog: None,
     };
     assert!(result.fails(FailOn::Critical));
     assert!(result.fails(FailOn::High));
@@ -1072,7 +1084,8 @@ checksum = \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"
     let cdx = serialize_cyclonedx(&doc);
     let cdx_deps = cdx["dependencies"].as_array().expect("cdx dependencies");
     assert!(cdx_deps.iter().any(|d| {
-        d["ref"] == "pkg:cargo/app@0.1.0"
+        // `app` has no `source`, so it is a local package and gets no registry PURL.
+        d["ref"] == "cargo:app@0.1.0"
             && d["dependsOn"]
                 .as_array()
                 .map(|a| a.contains(&json!("pkg:cargo/serde@1.0.200")))
@@ -1147,6 +1160,7 @@ fn sarif_markdown_and_extension_inference_work() {
             severity: Some("CRITICAL".to_string()),
             cvss_v3: Some(9.8),
             cvss_v4: None,
+            score_incomplete: false,
             kev_due_date: None,
             epss: None,
             epss_percentile: None,
@@ -1157,6 +1171,9 @@ fn sarif_markdown_and_extension_inference_work() {
             kev_added_at: None,
             kev_ransomware: None,
             aliases: vec!["CVE-2021-33503".to_string()],
+            upstream: Vec::new(),
+            cves: Vec::new(),
+            malicious: false,
             status: "open".to_string(),
             vex_status: None,
             summary: Some("ReDoS in urllib3".to_string()),
@@ -1164,6 +1181,7 @@ fn sarif_markdown_and_extension_inference_work() {
         skipped_components: Vec::new(),
         unverified_components: Vec::new(),
         warnings: Vec::new(),
+        kev_catalog: None,
     };
 
     let sarif = render_sarif(&result);
@@ -1181,7 +1199,7 @@ fn sarif_markdown_and_extension_inference_work() {
 
     let md = render_markdown(&result);
     assert!(md.contains("| Package | Version | ID | Severity | Exploited (KEV/EUVD) |"));
-    assert!(md.contains("| urllib3 | 1.26.4 | CVE-2021-33503 | CRITICAL | **KEV** |"));
+    assert!(md.contains("| `urllib3` | `1.26.4` | `CVE-2021-33503` | `CRITICAL` | **KEV** |"));
 
     let unverified_only = ScanResult {
         target: "offline-app".to_string(),
@@ -1203,6 +1221,7 @@ fn sarif_markdown_and_extension_inference_work() {
             skipped_reason: None,
         }],
         warnings: Vec::new(),
+        kev_catalog: None,
     };
     let unverified_md = render_markdown(&unverified_only);
     assert!(unverified_md.contains(
@@ -1542,6 +1561,7 @@ fn epss_and_euvd_parsers_and_report_rendering() {
         severity: None,
         cvss_v3: None,
         cvss_v4: None,
+        score_incomplete: false,
         kev_due_date: None,
         epss: Some(score.epss),
         epss_percentile: Some(score.percentile),
@@ -1552,6 +1572,9 @@ fn epss_and_euvd_parsers_and_report_rendering() {
         kev_added_at: None,
         kev_ransomware: None,
         aliases: vec!["CVE-2021-40438".to_string()],
+        upstream: Vec::new(),
+        cves: Vec::new(),
+        malicious: false,
         status: "open".to_string(),
         vex_status: None,
         summary: Some("SSRF vulnerability".to_string()),
@@ -1570,6 +1593,7 @@ fn epss_and_euvd_parsers_and_report_rendering() {
         skipped_components: Vec::new(),
         unverified_components: Vec::new(),
         warnings: Vec::new(),
+        kev_catalog: None,
     };
 
     // ENISA EUVD exploited vulnerabilities must block --fail-on kev, and derived severity must block high/critical.
@@ -1584,7 +1608,7 @@ fn epss_and_euvd_parsers_and_report_rendering() {
         md.contains("| Package | Version | ID | Severity | EPSS | EUVD | Exploited (KEV/EUVD) |")
     );
     assert!(md.contains(
-        "| demo | 1.0.0 | CVE-2021-40438 | CRITICAL | 97.2% | EUVD-2021-40438 | **EUVD** |"
+        "| `demo` | `1.0.0` | `CVE-2021-40438` | `CRITICAL` | 97.2% | `EUVD-2021-40438` | **EUVD** |"
     ));
 
     let sarif = render_sarif(&result);
@@ -1623,7 +1647,7 @@ fn bsi_tr_03183_2_cyclonedx_creator_supplier_licenses_and_properties() {
     .expect("library.properties");
     fs::write(
         dir.path().join("Cargo.lock"),
-        "version = 3\n\n[[package]]\nname = \"acme-core\"\nversion = \"2.5.0\"\n\n[[package]]\nname = \"mystery-crate\"\nversion = \"0.0.1\"\n",
+        "version = 3\n\n[[package]]\nname = \"acme-core\"\nversion = \"2.5.0\"\n\n[[package]]\nname = \"mystery-crate\"\nversion = \"0.0.1\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n",
     )
     .expect("Cargo.lock");
 
@@ -1693,9 +1717,9 @@ fn bsi_tr_03183_2_cyclonedx_creator_supplier_licenses_and_properties() {
     let acme_ext = acme_comp["externalReferences"]
         .as_array()
         .expect("externalReferences");
-    assert!(acme_ext.iter().any(|r| {
-        r["type"] == "distribution" && r["url"] == "https://crates.io/crates/acme-core/2.5.0"
-    }));
+    // A workspace member is not distributed through crates.io, whatever its name.
+    assert!(acme_comp.get("purl").is_none());
+    assert!(!acme_ext.iter().any(|r| r["type"] == "distribution"));
     assert!(
         acme_ext
             .iter()
@@ -1827,6 +1851,7 @@ fn euvd_cache_persists_records_negative_hits_and_serves_offline() {
         severity: None,
         cvss_v3: None,
         cvss_v4: None,
+        score_incomplete: false,
         kev_due_date: None,
         epss: None,
         epss_percentile: None,
@@ -1837,6 +1862,9 @@ fn euvd_cache_persists_records_negative_hits_and_serves_offline() {
         kev_added_at: None,
         kev_ransomware: None,
         aliases: Vec::new(),
+        upstream: Vec::new(),
+        cves: Vec::new(),
+        malicious: false,
         status: "open".to_string(),
         vex_status: None,
         summary: None,
@@ -2064,6 +2092,10 @@ fn container_scan_reports_installed_python_and_npm_packages_and_large_go_binarie
     let layer = build_tar_bytes(&[
         ("etc/os-release", b"ID=debian\nVERSION_ID=12\n"),
         (
+            "var/lib/dpkg/status",
+            b"Package: libssl3\nStatus: install ok installed\nSource: openssl\nArchitecture: amd64\nVersion: 3.0.11-1\n",
+        ),
+        (
             "usr/local/lib/python3.12/site-packages/requests-2.31.0.dist-info/METADATA",
             b"Metadata-Version: 2.1\nName: requests\nVersion: 2.31.0\nLicense: Apache-2.0\n\nbody",
         ),
@@ -2096,6 +2128,13 @@ fn container_scan_reports_installed_python_and_npm_packages_and_large_go_binarie
         .filter_map(|c| c.purl.as_deref())
         .collect();
     assert!(purls.contains(&"pkg:pypi/requests@2.31.0"), "{purls:?}");
+    // The image's release and the source package travel with the binary package.
+    assert!(
+        purls.contains(
+            &"pkg:deb/debian/libssl3@3.0.11-1?arch=amd64&distro=debian-12&upstream=openssl"
+        ),
+        "{purls:?}"
+    );
     assert!(purls.contains(&"pkg:npm/@scope/pkg@1.2.3"), "{purls:?}");
     assert!(
         purls.contains(&"pkg:golang/example.com/dep@v1.4.0"),
@@ -2144,6 +2183,8 @@ fn workspace_sbom_takes_the_product_version_from_the_root_manifest() {
             total_unverified: 0,
         },
         projects: Vec::new(),
+        warnings: Vec::new(),
+        unread_inputs: Vec::new(),
     };
     let sbom = result.merged_sbom();
     assert_eq!(sbom.metadata.name.as_deref(), Some("demo"));
@@ -2184,6 +2225,7 @@ fn sarif_points_each_finding_at_the_lockfile_that_declares_it() {
         skipped_components: Vec::new(),
         unverified_components: Vec::new(),
         warnings: Vec::new(),
+        kev_catalog: None,
     };
 
     let sarif = render_sarif(&result);
@@ -2191,4 +2233,50 @@ fn sarif_points_each_finding_at_the_lockfile_that_declares_it() {
         sarif["runs"][0]["results"][0]["locations"][0]["physicalLocation"]["artifactLocation"]["uri"],
         "web/package-lock.json"
     );
+}
+
+#[test]
+fn workspace_markdown_names_unread_rpm_packages() {
+    use ward_core::workspace::{ProjectScanResult, WorkspaceScanResult, WorkspaceSummary};
+
+    let report = |rpm: &[&str]| {
+        let result = ScanResult {
+            target: "image".to_string(),
+            scanned_at: Timestamp::now(),
+            sbom: ward_core::models::SbomDocument {
+                unread_rpm_databases: rpm.iter().map(ToString::to_string).collect(),
+                ..Default::default()
+            },
+            matches: Vec::new(),
+            skipped_components: Vec::new(),
+            unverified_components: Vec::new(),
+            warnings: Vec::new(),
+            kev_catalog: None,
+        };
+        ward_core::report::render_workspace_markdown(&WorkspaceScanResult {
+            root: ".".to_string(),
+            scanned_at: Timestamp::now(),
+            summary: WorkspaceSummary {
+                project_count: 1,
+                ecosystems: Vec::new(),
+                total_components: 1,
+                total_matches: 0,
+                total_kev_hits: 0,
+                total_unverified: 0,
+            },
+            projects: vec![ProjectScanResult {
+                name: "image".to_string(),
+                relative_path: "image".to_string(),
+                ecosystems: Vec::new(),
+                result,
+            }],
+            warnings: Vec::new(),
+            unread_inputs: Vec::new(),
+        })
+    };
+    let clean = "No vulnerability matches across workspace.";
+    assert!(report(&[]).contains(clean));
+    let text = report(&["var/lib/rpm/rpmdb.sqlite"]);
+    assert!(!text.contains(clean), "{text}");
+    assert!(text.contains("the RPM packages of the image were not checked"));
 }

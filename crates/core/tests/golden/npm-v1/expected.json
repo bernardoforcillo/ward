@@ -1,0 +1,57 @@
+[
+  {
+    "bom_ref": "npm:from-disk",
+    "dependencies": [],
+    "hashes": {},
+    "licenses": [],
+    "name": "from-disk",
+    "purl": null,
+    "skipped_reason": "local package, not an npm registry release",
+    "type": "library",
+    "version": null
+  },
+  {
+    "bom_ref": "npm:from-git",
+    "dependencies": [],
+    "hashes": {},
+    "licenses": [],
+    "name": "from-git",
+    "purl": null,
+    "skipped_reason": "installed from Git or a URL, not the npm registry",
+    "type": "library",
+    "version": null
+  },
+  {
+    "bom_ref": "pkg:npm/express@4.18.2",
+    "dependencies": [],
+    "hashes": {},
+    "licenses": [],
+    "name": "express",
+    "purl": "pkg:npm/express@4.18.2",
+    "skipped_reason": null,
+    "type": "library",
+    "version": "4.18.2"
+  },
+  {
+    "bom_ref": "pkg:npm/lodash@4.17.20",
+    "dependencies": [],
+    "hashes": {},
+    "licenses": [],
+    "name": "lodash",
+    "purl": "pkg:npm/lodash@4.17.20",
+    "skipped_reason": null,
+    "type": "library",
+    "version": "4.17.20"
+  },
+  {
+    "bom_ref": "pkg:npm/ms@2.0.0",
+    "dependencies": [],
+    "hashes": {},
+    "licenses": [],
+    "name": "ms",
+    "purl": "pkg:npm/ms@2.0.0",
+    "skipped_reason": null,
+    "type": "library",
+    "version": "2.0.0"
+  }
+]

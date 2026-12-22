@@ -12,7 +12,23 @@ use serde_json::{Map, Value};
 use crate::models::{Component, SbomDocument, SbomEntity, SbomTool};
 
 /// Parse an SPDX 2.3 or 3.0.1 JSON document; `None` when `payload` is neither.
+///
+/// The only package a document describes is its root and ends up in the metadata. When it describes
+/// several, they all are components.
 pub fn parse_spdx(payload: &Map<String, Value>) -> Option<SbomDocument> {
+    parse(payload).map(|(document, _)| document)
+}
+
+/// Like [`parse_spdx`], for a scan: also returns the root when it has a PURL.
+pub(crate) fn parse_spdx_target(
+    payload: &Map<String, Value>,
+) -> Option<(SbomDocument, Option<Component>)> {
+    let (document, root) = parse(payload)?;
+    Some((document, root.filter(|r| r.purl.is_some())))
+}
+
+/// The document, and its root package when there is exactly one.
+fn parse(payload: &Map<String, Value>) -> Option<(SbomDocument, Option<Component>)> {
     if let Some(version) = payload.get("spdxVersion").and_then(Value::as_str) {
         return version.starts_with("SPDX-2.").then(|| parse_v2(payload));
     }
@@ -80,7 +96,34 @@ fn component(name: &str, id: &str, version: Option<&str>) -> Component {
     }
 }
 
-fn parse_v2(payload: &Map<String, Value>) -> SbomDocument {
+/// Take the root out of the components when `described` names a single package. The metadata comes
+/// from the first described package either way.
+fn split_root(doc: &mut SbomDocument, described: &[&str]) -> Option<Component> {
+    let mut positions: HashMap<&str, usize> = HashMap::new();
+    for (index, item) in doc.components.iter().enumerate() {
+        if let Some(id) = item.bom_ref.as_deref() {
+            positions.entry(id).or_insert(index);
+        }
+    }
+    // Taking the position out leaves a package that is described twice in the list once.
+    let found: Vec<(usize, &str)> = described
+        .iter()
+        .filter_map(|id| Some((positions.remove(id)?, *id)))
+        .collect();
+    let &(index, _) = found.first()?;
+    let first = &doc.components[index];
+    doc.metadata.name = Some(first.name.clone());
+    doc.metadata.version = first.version.clone();
+    doc.metadata.supplier = first.supplier.clone();
+    if found.len() > 1 {
+        doc.root_dependencies = found.iter().map(|(_, id)| id.to_string()).collect();
+        return None;
+    }
+    doc.root_dependencies = first.dependencies.clone();
+    Some(doc.components.remove(index))
+}
+
+fn parse_v2(payload: &Map<String, Value>) -> (SbomDocument, Option<Component>) {
     let mut doc = SbomDocument {
         bom_format: "SPDX".to_string(),
         ..SbomDocument::default()
@@ -103,16 +146,19 @@ fn parse_v2(payload: &Map<String, Value>) -> SbomDocument {
         .get("relationships")
         .and_then(Value::as_array)
         .map_or(&[][..], Vec::as_slice);
-    let root_id = relationships
+    let described: Vec<&str> = relationships
         .iter()
-        .find(|r| text(r, "relationshipType") == Some("DESCRIBES"))
-        .and_then(|r| text(r, "relatedSpdxElement"))
-        .or_else(|| {
+        .filter(|r| text(r, "relationshipType") == Some("DESCRIBES"))
+        .filter_map(|r| text(r, "relatedSpdxElement"))
+        .chain(
             payload
                 .get("documentDescribes")
-                .and_then(|d| d.get(0))
-                .and_then(Value::as_str)
-        });
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str),
+        )
+        .collect();
 
     let mut depends: HashMap<&str, Vec<String>> = HashMap::new();
     for rel in relationships {
@@ -121,8 +167,13 @@ fn parse_v2(payload: &Map<String, Value>) -> SbomDocument {
             continue;
         };
         match text(rel, "relationshipType") {
-            Some("DEPENDS_ON") => depends.entry(a).or_default().push(b.to_string()),
-            Some("DEPENDENCY_OF") => depends.entry(b).or_default().push(a.to_string()),
+            Some("DEPENDS_ON" | "HAS_PREREQUISITE") => {
+                depends.entry(a).or_default().push(b.to_string())
+            }
+            // Also `DEV_DEPENDENCY_OF` and the other scopes; `npm sbom` writes all of these.
+            Some(t) if t.ends_with("DEPENDENCY_OF") || t == "PREREQUISITE_FOR" => {
+                depends.entry(b).or_default().push(a.to_string());
+            }
             _ => {}
         }
     }
@@ -135,16 +186,8 @@ fn parse_v2(payload: &Map<String, Value>) -> SbomDocument {
         let (Some(name), Some(id)) = (text(package, "name"), text(package, "SPDXID")) else {
             continue;
         };
-        let supplier = text(package, "supplier").and_then(entity_v2);
-        if Some(id) == root_id {
-            doc.metadata.name = Some(name.to_string());
-            doc.metadata.version = text(package, "versionInfo").map(ToString::to_string);
-            doc.metadata.supplier = supplier;
-            doc.root_dependencies = depends.remove(id).unwrap_or_default();
-            continue;
-        }
         let mut item = component(name, id, text(package, "versionInfo"));
-        item.supplier = supplier;
+        item.supplier = text(package, "supplier").and_then(entity_v2);
         item.purl = list(package, "externalRefs")
             .iter()
             .find(|r| text(r, "referenceType") == Some("purl"))
@@ -166,10 +209,11 @@ fn parse_v2(payload: &Map<String, Value>) -> SbomDocument {
         item.dependencies = depends.remove(id).unwrap_or_default();
         doc.components.push(item);
     }
-    doc
+    let root = split_root(&mut doc, &described);
+    (doc, root)
 }
 
-fn parse_v3(graph: &[Value]) -> SbomDocument {
+fn parse_v3(graph: &[Value]) -> (SbomDocument, Option<Component>) {
     let mut doc = SbomDocument {
         bom_format: "SPDX".to_string(),
         ..SbomDocument::default()
@@ -215,7 +259,8 @@ fn parse_v3(graph: &[Value]) -> SbomDocument {
 
     let mut depends: HashMap<&str, Vec<String>> = HashMap::new();
     let mut licenses: HashMap<&str, Vec<String>> = HashMap::new();
-    for rel in of_type("Relationship") {
+    // Dependencies with a scope, such as development ones, have a type of their own.
+    for rel in of_type("Relationship").chain(of_type("LifecycleScopedRelationship")) {
         let Some(from) = text(rel, "from") else {
             continue;
         };
@@ -236,25 +281,16 @@ fn parse_v3(graph: &[Value]) -> SbomDocument {
         }
     }
 
-    let root_id = of_type("SpdxDocument")
-        .next()
-        .and_then(|d| list(d, "rootElement").first())
-        .and_then(Value::as_str);
+    let described: Vec<&str> = of_type("SpdxDocument")
+        .flat_map(|d| list(d, "rootElement"))
+        .filter_map(Value::as_str)
+        .collect();
     for package in of_type("software_Package") {
         let (Some(name), Some(id)) = (text(package, "name"), text(package, "spdxId")) else {
             continue;
         };
-        let version = text(package, "software_packageVersion");
-        let supplier = text(package, "suppliedBy").and_then(agent);
-        if Some(id) == root_id {
-            doc.metadata.name = Some(name.to_string());
-            doc.metadata.version = version.map(ToString::to_string);
-            doc.metadata.supplier = supplier;
-            doc.root_dependencies = depends.remove(id).unwrap_or_default();
-            continue;
-        }
-        let mut item = component(name, id, version);
-        item.supplier = supplier;
+        let mut item = component(name, id, text(package, "software_packageVersion"));
+        item.supplier = text(package, "suppliedBy").and_then(agent);
         item.purl = text(package, "software_packageUrl").map(ToString::to_string);
         item.licenses = licenses.remove(id).unwrap_or_default();
         for hash in list(package, "verifiedUsing") {
@@ -265,7 +301,8 @@ fn parse_v3(graph: &[Value]) -> SbomDocument {
         item.dependencies = depends.remove(id).unwrap_or_default();
         doc.components.push(item);
     }
-    doc
+    let root = split_root(&mut doc, &described);
+    (doc, root)
 }
 
 #[cfg(test)]
@@ -320,6 +357,85 @@ mod tests {
             assert!(a.hashes.contains_key("SHA-512"));
             assert_eq!(a.dependencies.len(), 1);
             assert!(a.supplier.is_some());
+        }
+    }
+
+    /// Both SPDX versions of a document that describes the first `described` of its two packages.
+    fn flat(described: usize, first_purl: &str) -> [Value; 2] {
+        let purls = [first_purl, "pkg:npm/ms@2.0.0"];
+        let ids = &["SPDXRef-a", "SPDXRef-b"][..described];
+        let packages: Vec<Value> = [("SPDXRef-a", purls[0]), ("SPDXRef-b", purls[1])]
+            .iter()
+            .map(|(id, purl)| {
+                json!({ "SPDXID": id, "name": id, "externalRefs": [
+                    { "referenceType": "purl", "referenceLocator": purl }] })
+            })
+            .collect();
+        let describes: Vec<Value> = ids
+            .iter()
+            .map(|id| {
+                json!({ "spdxElementId": "SPDXRef-DOCUMENT", "relationshipType": "DESCRIBES",
+                    "relatedSpdxElement": id })
+            })
+            .collect();
+        [
+            json!({ "spdxVersion": "SPDX-2.3", "packages": packages,
+                "relationships": describes, "documentDescribes": ids }),
+            json!({ "@context": "https://spdx.org/rdf/3.0.1/spdx-context.jsonld", "@graph": [
+                { "type": "SpdxDocument", "rootElement": ids },
+                { "type": "software_Package", "spdxId": "SPDXRef-a", "name": "a",
+                    "software_packageUrl": purls[0] },
+                { "type": "software_Package", "spdxId": "SPDXRef-b", "name": "b",
+                    "software_packageUrl": purls[1] },
+            ] }),
+        ]
+    }
+
+    #[test]
+    fn a_single_described_package_is_the_root() {
+        let lodash = "pkg:npm/lodash@4.17.20";
+        for (described, components) in [(2, 2), (1, 1)] {
+            for doc in flat(described, lodash) {
+                let (document, root) =
+                    parse_spdx_target(doc.as_object().expect("object")).expect("spdx");
+                assert_eq!(document.components.len(), components, "{doc}");
+                let root = root.and_then(|r| r.purl);
+                assert_eq!(root.as_deref(), (described == 1).then_some(lodash), "{doc}");
+            }
+        }
+    }
+
+    #[test]
+    fn dependencies_of_every_scope_are_read() {
+        let [v2, v3] = flat(1, "pkg:npm/app@1.0.0");
+        let edges = [
+            ("SPDXRef-a", "DEPENDS_ON", "SPDXRef-b"),
+            ("SPDXRef-a", "HAS_PREREQUISITE", "SPDXRef-b"),
+            ("SPDXRef-b", "DEPENDENCY_OF", "SPDXRef-a"),
+            ("SPDXRef-b", "DEV_DEPENDENCY_OF", "SPDXRef-a"),
+            ("SPDXRef-b", "OPTIONAL_DEPENDENCY_OF", "SPDXRef-a"),
+            ("SPDXRef-b", "PREREQUISITE_FOR", "SPDXRef-a"),
+        ];
+        let mut docs: Vec<Value> = edges
+            .iter()
+            .map(|(from, kind, to)| {
+                let mut doc = v2.clone();
+                doc["relationships"] = json!([{ "spdxElementId": from, "relationshipType": kind,
+                    "relatedSpdxElement": to }]);
+                doc
+            })
+            .collect();
+        for kind in ["Relationship", "LifecycleScopedRelationship"] {
+            let mut doc = v3.clone();
+            doc["@graph"].as_array_mut().expect("graph").push(
+                json!({ "type": kind, "relationshipType": "dependsOn", "from": "SPDXRef-a",
+                    "to": ["SPDXRef-b"] }),
+            );
+            docs.push(doc);
+        }
+        for doc in docs {
+            let parsed = parse_spdx(doc.as_object().expect("object")).expect("spdx");
+            assert_eq!(parsed.root_dependencies, ["SPDXRef-b"], "{doc}");
         }
     }
 

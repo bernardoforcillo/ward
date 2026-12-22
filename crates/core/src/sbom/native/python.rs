@@ -1,14 +1,15 @@
 //! Pure-Rust parsers for Python `requirements.txt`, `poetry.lock`, and `uv.lock`
 //! with SHA-256 hash extraction and dependency graph resolution.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::models::{Component, SbomEntity};
 use crate::sbom::native::LockfileParser;
 use crate::sbom::native::util::{
-    VCS_URL_PROP, normalize_vcs_url, parse_author_entity, push_unique,
+    VCS_URL_PROP, make_skipped_component, normalize_vcs_url, parse_author_entity, public_vcs_url,
+    push_unique,
 };
 use crate::sbom::purl::normalize_purl;
 
@@ -44,7 +45,222 @@ pub(crate) fn make_pypi_component(name: &str, version: &str, sha256: Option<Stri
     }
 }
 
-/// Parses pinned `name==version` entries from `requirements.txt`.
+/// Marks the placeholder component of a `-r` include with the path as written in the file.
+const INCLUDE_PROP: &str = "pip:requirement-file";
+/// Largest requirements file read through an `-r` include.
+const MAX_INCLUDE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Join `\`-continued lines and drop comments, as pip does (`#` inside a URL is not a comment).
+fn logical_requirement_lines(content: &str) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    for raw in content.trim_start_matches('\u{feff}').lines() {
+        if raw.trim_start().starts_with('#') {
+            continue;
+        }
+        if let Some(head) = raw.trim_end().strip_suffix('\\') {
+            current.push_str(head);
+            continue;
+        }
+        current.push_str(raw);
+        lines.push(std::mem::take(&mut current));
+    }
+    lines.push(current);
+    for line in &mut lines {
+        let comment = line
+            .char_indices()
+            .zip(std::iter::once(' ').chain(line.chars()))
+            .find(|((_, c), previous)| *c == '#' && previous.is_whitespace())
+            .map(|((at, _), _)| at);
+        *line = line[..comment.unwrap_or(line.len())].trim().to_string();
+    }
+    lines.retain(|l| !l.is_empty());
+    lines
+}
+
+/// Value of a pip option written as `-r x`, `-rx`, `--requirement x` or `--requirement=x`.
+fn pip_option<'a>(line: &'a str, short: &str, long: &str) -> Option<&'a str> {
+    let rest = line
+        .strip_prefix(long)
+        .or_else(|| line.strip_prefix(short))?;
+    let value = rest.trim_start_matches([' ', '\t', '=']);
+    Some(value.trim().trim_matches(['"', '\'']))
+}
+
+/// A requirement given as a URL or path, named by its `#egg=` fragment or last path segment.
+fn direct_requirement(source: &str, name: Option<&str>) -> Component {
+    let egg = source.split_once("#egg=").map(|(_, egg)| egg);
+    let path = source.split(['#', '?']).next().unwrap_or(source);
+    let name = name
+        .or_else(|| egg.and_then(|e| e.split(['&', '[']).next()))
+        .or_else(|| path.trim_end_matches('/').rsplit('/').next())
+        .filter(|n| !n.is_empty())
+        .unwrap_or("unnamed requirement");
+    let mut comp = make_skipped_component(
+        "pypi",
+        &normalize_pypi_name(name),
+        None,
+        "installed from a path or URL, not from PyPI",
+    );
+    if source.starts_with("git+")
+        && let Some(url) = public_vcs_url(source)
+    {
+        comp.properties.insert(VCS_URL_PROP.to_string(), url);
+    }
+    comp
+}
+
+/// Exact version of a PEP 440 specifier list: the operand of `==` or `===`, unless it is a prefix
+/// match (`==1.4.*`) or not a version at all (`==${VERSION}`).
+fn pinned_version(specifiers: &str) -> Option<&str> {
+    specifiers.split(',').find_map(|clause| {
+        let version = clause.trim().strip_prefix("==")?;
+        let version = version.strip_prefix('=').unwrap_or(version).trim();
+        let valid = version.starts_with(|c: char| c.is_ascii_alphanumeric())
+            && version.bytes().all(|b| {
+                b.is_ascii_alphanumeric() || matches!(b, b'.' | b'+' | b'!' | b'-' | b'_')
+            });
+        valid.then_some(version)
+    })
+}
+
+fn parse_requirement(line: &str) -> Option<Component> {
+    if let Some(target) = pip_option(line, "-r", "--requirement") {
+        // The target is shown in the SBOM: leave out credentials of a remote file.
+        let target = match target.split_once("://") {
+            Some((scheme, rest)) => {
+                let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+                format!(
+                    "{scheme}://{}/{path}",
+                    host.rsplit('@').next().unwrap_or("")
+                )
+            }
+            None => target.to_string(),
+        };
+        let mut comp = make_skipped_component(
+            "pypi",
+            &format!("-r {target}"),
+            None,
+            "included requirements file was not read",
+        );
+        comp.properties.insert(INCLUDE_PROP.to_string(), target);
+        return Some(comp);
+    }
+    if let Some(source) = pip_option(line, "-e", "--editable") {
+        // `-e .` installs the scanned project itself.
+        let own_project = source
+            .split('[')
+            .next()
+            .is_some_and(|p| matches!(p, "." | "./"));
+        return (!own_project).then(|| direct_requirement(source, None));
+    }
+    if line.starts_with('-') {
+        return None;
+    }
+
+    // Per-requirement options such as `--hash=sha256:...` follow the specifier.
+    let line = line.split(" --").next().unwrap_or(line).trim();
+    let name_len = line
+        .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')))
+        .unwrap_or(line.len());
+    let (name, mut rest) = line.split_at(name_len);
+    rest = rest.trim_start();
+    if name.is_empty() || rest.starts_with([':', '/', '+']) || name.ends_with(".whl") {
+        let is_source = line.contains(['/', ':']) || name.ends_with(".whl");
+        return is_source.then(|| direct_requirement(line, None));
+    }
+    if let Some(extras) = rest.strip_prefix('[') {
+        rest = extras.split_once(']')?.1.trim_start();
+    }
+    if let Some(source) = rest.strip_prefix('@') {
+        return Some(direct_requirement(source.trim(), Some(name)));
+    }
+    let specifiers = rest.split(';').next().unwrap_or("").trim();
+    let specifiers = specifiers.trim_start_matches('(').trim_end_matches(')');
+    if let Some(version) = pinned_version(specifiers) {
+        return Some(make_pypi_component(name, version, None));
+    }
+    let reason = if specifiers.is_empty() {
+        "no version pinned in the requirements file".to_string()
+    } else if specifiers.starts_with(['=', '<', '>', '~', '!']) {
+        format!("version not pinned (`{specifiers}`)")
+    } else {
+        return None; // Prose, not a requirement.
+    };
+    Some(make_skipped_component(
+        "pypi",
+        &normalize_pypi_name(name),
+        None,
+        &reason,
+    ))
+}
+
+/// Read the target of an `-r` include, refusing anything outside `root`.
+fn read_requirement_include(
+    root: &Path,
+    dir: &Path,
+    target: &str,
+) -> Result<(PathBuf, String), &'static str> {
+    if target.contains("://") {
+        return Err("is remote and was not fetched");
+    }
+    let path = fs::canonicalize(dir.join(target)).map_err(|_| "was not found")?;
+    if !path.starts_with(root) {
+        return Err("is outside the scanned directory");
+    }
+    let readable = fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() <= MAX_INCLUDE_BYTES);
+    let text = readable.then(|| fs::read_to_string(&path).ok()).flatten();
+    text.map(|t| (path, t)).ok_or("could not be read")
+}
+
+/// Replace the `-r` placeholders that parsing `file` appended to `out` (from index `start`) with
+/// the requirements of the included files. Includes that cannot be read, or that lie outside
+/// `root`, stay in `out` as skipped components. The canonical paths of the files that were read
+/// are added to `read`.
+pub(crate) fn follow_requirement_includes(
+    root: &Path,
+    file: &Path,
+    start: usize,
+    out: &mut Vec<Component>,
+    read: &mut HashSet<PathBuf>,
+) {
+    if !out[start..]
+        .iter()
+        .any(|c| c.properties.contains_key(INCLUDE_PROP))
+    {
+        return;
+    }
+    let (Ok(root), Ok(file)) = (fs::canonicalize(root), fs::canonicalize(file)) else {
+        return;
+    };
+    let dir = file.parent().unwrap_or(&root).to_path_buf();
+    let mut queue: VecDeque<(PathBuf, Component)> =
+        out.drain(start..).map(|c| (dir.clone(), c)).collect();
+    let mut visited = HashSet::from([file]);
+    while let Some((dir, mut comp)) = queue.pop_front() {
+        let Some(target) = comp.properties.get(INCLUDE_PROP) else {
+            out.push(comp);
+            continue;
+        };
+        match read_requirement_include(&root, &dir, target) {
+            Ok((path, text)) => {
+                if visited.insert(path.clone()) {
+                    let dir = path.parent().unwrap_or(&root);
+                    let included = RequirementsTxtParser.parse(&text);
+                    queue.extend(included.into_iter().map(|c| (dir.to_path_buf(), c)));
+                }
+            }
+            Err(why) => {
+                comp.skipped_reason = Some(format!("included requirements file {why}"));
+                out.push(comp);
+            }
+        }
+    }
+    read.extend(visited);
+}
+
+/// Parses `requirements*.txt`. Requirements without an exact version, and those installed from a
+/// path or URL, become components with a `skipped_reason` instead of disappearing.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct RequirementsTxtParser;
 
@@ -63,26 +279,10 @@ impl LockfileParser for RequirementsTxtParser {
     }
 
     fn parse(&self, content: &str) -> Vec<Component> {
-        let mut out = Vec::new();
-        for raw_line in content.lines() {
-            let line = raw_line.split('#').next().unwrap_or("").trim();
-            if line.is_empty() || line.starts_with('-') {
-                continue;
-            }
-            let spec = line.split(';').next().unwrap_or("").trim();
-            if let Some((raw_name, raw_ver)) = spec.split_once("==") {
-                let name = raw_name.split('[').next().unwrap_or("").trim();
-                let ver = raw_ver
-                    .split_whitespace()
-                    .next()
-                    .unwrap_or("")
-                    .trim_end_matches('\\');
-                if !name.is_empty() && !ver.is_empty() {
-                    out.push(make_pypi_component(name, ver, None));
-                }
-            }
-        }
-        out
+        logical_requirement_lines(content)
+            .iter()
+            .filter_map(|line| parse_requirement(line))
+            .collect()
     }
 }
 
@@ -136,6 +336,44 @@ fn extract_uv_inline_dep_names(line: &str) -> Vec<String> {
     names
 }
 
+/// `(kind, location)` of a uv `source = { git = "https://..." }` line.
+fn parse_uv_source(line: &str) -> Option<(String, String)> {
+    let (_, table) = line.split_once('{')?;
+    let (kind, rest) = table.split_once('=')?;
+    let location = rest.split('"').nth(1).unwrap_or("");
+    Some((kind.trim().to_string(), location.to_string()))
+}
+
+/// Component for a locked package; `source` is where uv or Poetry says it was installed from.
+fn locked_python_component(
+    name: &str,
+    version: &str,
+    sha256: Option<String>,
+    source: Option<(String, String)>,
+) -> Component {
+    let (kind, location) = source.unwrap_or_default();
+    let reason = match kind.as_str() {
+        "git" => "installed from Git, not from PyPI",
+        "url" => "installed from a URL, not from PyPI",
+        "editable" | "virtual" | "directory" => "local package, not a PyPI release",
+        // A wheel or source archive on disk, not the scanned project itself.
+        "path" | "file" => "local archive, not a PyPI release",
+        // `registry` (uv), `legacy` (Poetry's private index) or no source at all.
+        _ => return make_pypi_component(name, version, sha256),
+    };
+    let name = normalize_pypi_name(name);
+    let mut comp = make_skipped_component("pypi", &name, Some(version), reason);
+    if let Some(hash) = sha256 {
+        comp.hashes.insert("SHA-256".to_string(), hash);
+    }
+    if kind == "git"
+        && let Some(url) = public_vcs_url(&location)
+    {
+        comp.properties.insert(VCS_URL_PROP.to_string(), url);
+    }
+    comp
+}
+
 impl LockfileParser for PythonTomlLockParser {
     fn ecosystem(&self) -> &'static str {
         "pypi"
@@ -158,16 +396,20 @@ impl LockfileParser for PythonTomlLockParser {
         let mut version: Option<String> = None;
         let mut sha256: Option<String> = None;
         let mut deps: Vec<String> = Vec::new();
+        let mut in_poetry_source = false;
+        let mut source: Option<(String, String)> = None;
 
         let flush = |parsed: &mut Vec<(Component, Vec<String>)>,
                      name_to_ref: &mut HashMap<String, String>,
                      name: &mut Option<String>,
                      version: &mut Option<String>,
                      sha256: &mut Option<String>,
-                     deps: &mut Vec<String>| {
+                     deps: &mut Vec<String>,
+                     source: &mut Option<(String, String)>| {
+            let source = source.take();
             if let (Some(n), Some(v)) = (name.take(), version.take()) {
-                let comp = make_pypi_component(&n, &v, sha256.take());
-                if let Some(ref p) = comp.purl {
+                let comp = locked_python_component(&n, &v, sha256.take(), source);
+                if let Some(ref p) = comp.bom_ref {
                     name_to_ref.insert(normalize_pypi_name(&n), p.clone());
                 }
                 parsed.push((comp, std::mem::take(deps)));
@@ -189,11 +431,17 @@ impl LockfileParser for PythonTomlLockParser {
                     &mut version,
                     &mut sha256,
                     &mut deps,
+                    &mut source,
                 );
                 in_package = true;
+                in_poetry_source = false;
                 in_poetry_deps = false;
                 in_uv_deps_array = false;
                 continue;
+            }
+            in_poetry_source &= !line.starts_with('[');
+            if line == "[package.source]" {
+                in_poetry_source = in_package;
             }
             if line == "[package.dependencies]" {
                 in_poetry_deps = in_package;
@@ -209,6 +457,7 @@ impl LockfileParser for PythonTomlLockParser {
                         &mut version,
                         &mut sha256,
                         &mut deps,
+                        &mut source,
                     );
                     in_package = false;
                 }
@@ -217,6 +466,17 @@ impl LockfileParser for PythonTomlLockParser {
                 continue;
             }
             if !in_package || line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if in_poetry_source {
+                if let Some(value) = parse_quoted_value(line) {
+                    let (kind, location) = source.get_or_insert_default();
+                    if line.starts_with("type") {
+                        *kind = value;
+                    } else if line.starts_with("url") {
+                        *location = value;
+                    }
+                }
                 continue;
             }
             if in_poetry_deps {
@@ -244,6 +504,8 @@ impl LockfileParser for PythonTomlLockParser {
                 if !line.contains(']') {
                     in_uv_deps_array = true;
                 }
+            } else if line.starts_with("source = {") && source.is_none() {
+                source = parse_uv_source(line);
             } else if line.starts_with("name") && name.is_none() {
                 name = parse_quoted_value(line);
             } else if line.starts_with("version") && version.is_none() {
@@ -259,6 +521,7 @@ impl LockfileParser for PythonTomlLockParser {
             &mut version,
             &mut sha256,
             &mut deps,
+            &mut source,
         );
 
         let mut out = Vec::with_capacity(parsed.len());
@@ -476,6 +739,147 @@ pub(crate) fn enrich_python_components_from_venv(root: &Path, components: &mut [
             comp.properties
                 .entry(VCS_URL_PROP.to_string())
                 .or_insert_with(|| vcs.clone());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_one(line: &str) -> Component {
+        let mut comps = RequirementsTxtParser.parse(line);
+        assert_eq!(comps.len(), 1, "{line}");
+        comps.remove(0)
+    }
+
+    #[test]
+    fn exact_pins_are_looked_up_with_a_valid_version() {
+        for (line, purl) in [
+            ("jinja2===2.0", "pkg:pypi/jinja2@2.0"),
+            ("numpy==1.19.0,<2", "pkg:pypi/numpy@1.19.0"),
+            ("numpy>=1,==1.19.0", "pkg:pypi/numpy@1.19.0"),
+            (
+                "Foo_Bar[a,b] == 1.0 ; python_version > '3'",
+                "pkg:pypi/foo-bar@1.0",
+            ),
+            ("django==3.0;python_version>\"3\"", "pkg:pypi/django@3.0"),
+            ("a (==1.0)", "pkg:pypi/a@1.0"),
+            ("\u{feff}a==1.0 # note", "pkg:pypi/a@1.0"),
+            ("a==1.0 \\\n  --hash=sha256:00", "pkg:pypi/a@1.0"),
+        ] {
+            let comp = parse_one(line);
+            assert_eq!(comp.purl.as_deref(), Some(purl), "{line}");
+        }
+    }
+
+    #[test]
+    fn requirements_without_an_exact_version_stay_visible() {
+        for (line, name) in [
+            ("flask", "flask"),
+            ("requests>=2.0", "requests"),
+            ("pyyaml~=5.1", "pyyaml"),
+            ("urllib3==1.26.*", "urllib3"),
+            ("a==${VERSION}", "a"),
+            ("pkg @ https://example.com/pkg-1.0.zip#sha256=00", "pkg"),
+            ("-e git+https://github.com/o/r.git#egg=thing", "thing"),
+            ("git+https://tok@github.com/o/r.git@main", "r.git@main"),
+            ("./vendor/local-lib", "local-lib"),
+        ] {
+            let comp = parse_one(line);
+            assert_eq!(comp.name, name, "{line}");
+            assert_eq!(comp.purl, None, "{line}");
+            assert_eq!(comp.version, None, "{line}");
+            assert!(comp.skipped_reason.is_some(), "{line}");
+        }
+        for ignored in [
+            "-e .",
+            "--index-url https://x/",
+            "-c constraints.txt",
+            "Some prose",
+        ] {
+            assert!(RequirementsTxtParser.parse(ignored).is_empty(), "{ignored}");
+        }
+    }
+
+    #[test]
+    fn includes_are_followed_only_inside_the_root() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("project");
+        fs::create_dir_all(root.join("reqs")).expect("mkdir");
+        fs::write(dir.path().join("outside.txt"), "secret==1.0\n").expect("write");
+        fs::write(
+            root.join("reqs/base.in"),
+            "django==3.0\n-r ../requirements.txt\n-r more.in\n",
+        )
+        .expect("write");
+        fs::write(root.join("reqs/more.in"), "flask\n").expect("write");
+        let main = root.join("requirements.txt");
+        let content = "-r reqs/base.in\n--requirement=../outside.txt\n-r missing.txt\n\
+                       -r https://user:tok@example.com/r.txt\n";
+        fs::write(&main, content).expect("write");
+
+        let mut comps = RequirementsTxtParser.parse(content);
+        let mut read = HashSet::new();
+        follow_requirement_includes(&root, &main, 0, &mut comps, &mut read);
+        let real = |name: &str| fs::canonicalize(root.join(name)).expect("canonicalize");
+        assert_eq!(
+            read,
+            ["requirements.txt", "reqs/base.in", "reqs/more.in"]
+                .map(real)
+                .into()
+        );
+        let mut seen: Vec<(&str, &str)> = comps
+            .iter()
+            .map(|c| (c.name.as_str(), c.skipped_reason.as_deref().unwrap_or("")))
+            .collect();
+        seen.sort_unstable();
+        let include = "included requirements file";
+        assert_eq!(
+            seen,
+            [
+                (
+                    "-r ../outside.txt",
+                    format!("{include} is outside the scanned directory").as_str()
+                ),
+                (
+                    "-r https://example.com/r.txt",
+                    format!("{include} is remote and was not fetched").as_str()
+                ),
+                (
+                    "-r missing.txt",
+                    format!("{include} was not found").as_str()
+                ),
+                ("django", ""),
+                ("flask", "no version pinned in the requirements file"),
+            ]
+        );
+    }
+
+    #[test]
+    fn local_and_git_packages_in_lockfiles_get_no_pypi_purl() {
+        let uv = PythonTomlLockParser.parse(
+            "[[package]]\nname = \"app\"\nversion = \"0.1.0\"\nsource = { editable = \".\" }\n\
+             dependencies = [\n    { name = \"fork\" },\n]\n\n[[package]]\nname = \"fork\"\n\
+             version = \"2.0\"\nsource = { git = \"https://github.com/o/fork?rev=x#abc\" }\n\n\
+             [[package]]\nname = \"idna\"\nversion = \"3.7\"\n\
+             source = { registry = \"https://pypi.org/simple\" }\n",
+        );
+        let poetry = PythonTomlLockParser.parse(
+            "[[package]]\nname = \"fork\"\nversion = \"2.0\"\n\n[package.source]\n\
+             type = \"git\"\nurl = \"https://github.com/o/fork.git\"\nreference = \"HEAD\"\n\n\
+             [[package]]\nname = \"idna\"\nversion = \"3.7\"\n\n[package.source]\n\
+             type = \"legacy\"\nurl = \"https://pypi.example.com/simple\"\n",
+        );
+        assert_eq!(uv[0].purl, None);
+        assert_eq!(uv[0].dependencies, ["pypi:fork@2.0"]);
+        for comps in [&uv[1..], &poetry] {
+            assert_eq!(comps[0].purl, None);
+            assert_eq!(
+                comps[0].properties[VCS_URL_PROP],
+                "https://github.com/o/fork"
+            );
+            assert_eq!(comps[1].purl.as_deref(), Some("pkg:pypi/idna@3.7"));
         }
     }
 }

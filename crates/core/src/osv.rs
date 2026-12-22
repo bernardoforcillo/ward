@@ -9,6 +9,7 @@ use crate::cache::Cache;
 use crate::error::Result;
 use crate::http::{self, HTTP_TIMEOUT};
 use crate::kev::extract_cves;
+use crate::sbom::purl::{is_os_package_without_release, os_source_package};
 
 /// OSV batch query endpoint.
 pub const OSV_QUERYBATCH: &str = "https://api.osv.dev/v1/querybatch";
@@ -19,9 +20,14 @@ pub const OSV_VULN: &str = "https://api.osv.dev/v1/vulns";
 /// Maximum number of PURLs queried per `querybatch` request.
 pub const BATCH_SIZE: usize = 100;
 
-const HYDRATE_KEYS: [&str; 5] = [
+/// Maximum number of result pages followed for one batch. OSV pages hold about 1,000 advisories,
+/// so reaching this means a broken answer rather than a large one.
+const MAX_PAGES: usize = 50;
+
+const HYDRATE_KEYS: [&str; 6] = [
     "affected",
     "aliases",
+    "upstream",
     "summary",
     "severity",
     "database_specific",
@@ -180,61 +186,119 @@ pub fn hydrate_vulns(vulns: &[Value], cache: &Cache) -> Result<(Vec<Value>, Vec<
     hydrate_from_cache(vulns, cache, &failed)
 }
 
-/// Result of one `querybatch` chunk request.
-enum ChunkOutcome {
-    Answered(Vec<(String, Vec<Value>)>, Vec<String>),
-    Failed(String, Vec<String>),
+/// Answer of one `querybatch` chunk.
+#[derive(Default)]
+struct ChunkOutcome {
+    /// PURLs whose advisory list is complete.
+    complete: Vec<(String, Vec<Value>)>,
+    /// PURLs without a complete list, with the advisories received so far.
+    incomplete: Vec<(String, Vec<Value>)>,
+    warnings: Vec<String>,
 }
 
-fn query_chunk(agent: &ureq::Agent, chunk: &[String]) -> ChunkOutcome {
-    let queries: Vec<Value> = chunk
-        .iter()
-        .map(|purl| json!({ "package": { "purl": purl } }))
-        .collect();
-    let payload = json!({ "queries": queries });
-    let fail = |msg: String| ChunkOutcome::Failed(msg, chunk.to_vec());
-
-    let mut response = match http::with_retry(|| agent.post(OSV_QUERYBATCH).send_json(&payload)) {
-        Ok(resp) => resp,
-        Err(err) => {
-            return fail(format!(
-                "OSV querybatch request failed for {} component(s): {err}",
-                chunk.len()
-            ));
-        }
-    };
-    let body: Value = match response.body_mut().read_json() {
-        Ok(v) => v,
-        Err(err) => {
-            return fail(format!(
-                "OSV querybatch returned unreadable JSON for {} component(s): {err}",
-                chunk.len()
-            ));
-        }
-    };
-    let Some(results_list) = body.get("results").and_then(Value::as_array) else {
-        return fail(format!(
-            "OSV querybatch response missing 'results' array for {} component(s).",
-            chunk.len()
-        ));
-    };
-
-    let mut answered = Vec::new();
-    let mut unverified = Vec::new();
-    for (idx, purl) in chunk.iter().enumerate() {
-        match results_list.get(idx) {
-            Some(item) => {
-                let vulns = item
-                    .get("vulns")
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default();
-                answered.push((purl.clone(), vulns));
-            }
-            None => unverified.push(purl.clone()),
-        }
+/// Build the OSV query for `purl`: by source package and release for OS packages, else by PURL.
+///
+/// The query depends on the PURL alone, so the PURL (with its `distro` and `upstream` qualifiers)
+/// is also a sufficient cache key.
+fn osv_query(purl: &str) -> Value {
+    match os_source_package(purl) {
+        Some(source) => json!({
+            "package": { "ecosystem": source.ecosystem, "name": source.name },
+            "version": source.version,
+        }),
+        None => json!({ "package": { "purl": purl } }),
     }
-    ChunkOutcome::Answered(answered, unverified)
+}
+
+/// Send one `querybatch` request and return its JSON body, or a description of the failure.
+fn post_querybatch(agent: &ureq::Agent, payload: &Value) -> std::result::Result<Value, String> {
+    http::with_retry(|| agent.post(OSV_QUERYBATCH).send_json(payload))
+        .map_err(|err| format!("request failed: {err}"))?
+        .body_mut()
+        .read_json()
+        .map_err(|err| format!("returned unreadable JSON: {err}"))
+}
+
+/// Query one chunk, following `next_page_token` until every advisory list is complete.
+fn query_chunk(
+    chunk: &[String],
+    post: impl Fn(&Value) -> std::result::Result<Value, String>,
+) -> ChunkOutcome {
+    let mut out = ChunkOutcome::default();
+    let mut found: Vec<Vec<Value>> = vec![Vec::new(); chunk.len()];
+    let mut pending: Vec<(usize, Value)> = chunk
+        .iter()
+        .enumerate()
+        .map(|(idx, purl)| (idx, osv_query(purl)))
+        .collect();
+    let mut incomplete: BTreeSet<usize> = BTreeSet::new();
+
+    for _ in 0..MAX_PAGES {
+        if pending.is_empty() {
+            break;
+        }
+        let queries: Vec<&Value> = pending.iter().map(|(_, query)| query).collect();
+        let answer = post(&json!({ "queries": queries })).and_then(|mut body| {
+            match body.get_mut("results").map(Value::take) {
+                Some(Value::Array(results)) => Ok(results),
+                _ => Err("response has no 'results' array".to_string()),
+            }
+        });
+        let results = match answer {
+            Ok(results) => results,
+            Err(reason) => {
+                out.warnings.push(format!(
+                    "OSV querybatch {reason} ({} component(s) affected).",
+                    pending.len()
+                ));
+                break;
+            }
+        };
+
+        let mut results = results.into_iter();
+        let mut next = Vec::new();
+        for (idx, mut query) in std::mem::take(&mut pending) {
+            let Some(Value::Object(mut item)) = results.next() else {
+                incomplete.insert(idx);
+                continue;
+            };
+            match item.remove("vulns") {
+                Some(Value::Array(vulns)) => found[idx].extend(vulns),
+                None | Some(Value::Null) => {}
+                Some(_) => {
+                    incomplete.insert(idx);
+                    continue;
+                }
+            }
+            match item.remove("next_page_token") {
+                None | Some(Value::Null) => {}
+                Some(Value::String(token)) if token.is_empty() => {}
+                Some(token) => {
+                    query["page_token"] = token;
+                    next.push((idx, query));
+                }
+            }
+        }
+        pending = next;
+    }
+
+    // What is still pending ran into an error or the page limit.
+    incomplete.extend(pending.into_iter().map(|(idx, _)| idx));
+    if !incomplete.is_empty() && out.warnings.is_empty() {
+        out.warnings.push(format!(
+            "OSV querybatch returned an incomplete answer for {} component(s).",
+            incomplete.len()
+        ));
+    }
+    for (idx, (purl, vulns)) in chunk.iter().zip(found).enumerate() {
+        let list = if incomplete.contains(&idx) {
+            &mut out.incomplete
+        } else {
+            &mut out.complete
+        };
+        list.push((purl.clone(), vulns));
+    }
+    out
 }
 
 /// Query OSV for a slice of validated PURLs, using the SQLite cache and 100-item batches.
@@ -244,6 +308,16 @@ fn query_chunk(agent: &ureq::Agent, chunk: &[String]) -> ChunkOutcome {
 /// failures are explicitly reported in [`OsvBatchResult::unverified_purls`] instead of being
 /// treated as clean.
 pub fn query_batch(purls: &[String], cache: &Cache) -> Result<OsvBatchResult> {
+    let agent = http::build_agent(HTTP_TIMEOUT);
+    query_batch_with(purls, cache, |payload| post_querybatch(&agent, payload))
+}
+
+/// [`query_batch`] with the `querybatch` request as a parameter.
+fn query_batch_with(
+    purls: &[String],
+    cache: &Cache,
+    post: impl Fn(&Value) -> std::result::Result<Value, String> + Sync,
+) -> Result<OsvBatchResult> {
     let mut advisories: HashMap<String, Vec<Value>> = HashMap::new();
     let mut missing: Vec<String> = Vec::new();
     let mut persist: HashSet<String> = HashSet::new();
@@ -260,23 +334,32 @@ pub fn query_batch(purls: &[String], cache: &Cache) -> Result<OsvBatchResult> {
     }
 
     if !missing.is_empty() {
-        let agent = http::build_agent(HTTP_TIMEOUT);
         let chunks: Vec<&[String]> = missing.chunks(BATCH_SIZE).collect();
-        for outcome in http::parallel_map(&chunks, |chunk| query_chunk(&agent, chunk)) {
-            match outcome {
-                ChunkOutcome::Answered(answered, unverified) => {
-                    for (purl, vulns) in answered {
-                        persist.insert(purl.clone());
-                        advisories.insert(purl, vulns);
-                    }
-                    unverified_set.extend(unverified);
-                }
-                ChunkOutcome::Failed(warning, failed_purls) => {
-                    warnings.push(warning);
-                    unverified_set.extend(failed_purls);
+        for outcome in http::parallel_map(&chunks, |chunk| query_chunk(chunk, &post)) {
+            warnings.extend(outcome.warnings);
+            for (purl, vulns) in outcome.complete {
+                persist.insert(purl.clone());
+                advisories.insert(purl, vulns);
+            }
+            // Report what was received, but neither trust nor cache it as the full list.
+            for (purl, vulns) in outcome.incomplete {
+                unverified_set.insert(purl.clone());
+                if !vulns.is_empty() {
+                    advisories.insert(purl, vulns);
                 }
             }
         }
+    }
+
+    let without_release: Vec<&String> = purls
+        .iter()
+        .filter(|purl| is_os_package_without_release(purl))
+        .collect();
+    if let Some(example) = without_release.first() {
+        warnings.push(format!(
+            "{} OS package(s) have an unknown or unsupported distribution release, e.g. {example}. They were looked up by binary package name, so advisories filed under the source package may be missing.",
+            without_release.len()
+        ));
     }
 
     // Fetch every missing advisory detail once, across all components, in parallel.
@@ -334,6 +417,149 @@ pub fn ping() -> bool {
         Ok(resp) => matches!(resp.status().as_u16(), 200 | 405 | 415),
         Err(ureq::Error::StatusCode(code)) => matches!(code, 200 | 405 | 415),
         Err(_) => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    fn open_cache() -> (tempfile::TempDir, Cache) {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path().join("cache.db")).unwrap();
+        (dir, cache)
+    }
+
+    fn ids(result: &OsvBatchResult, purl: &str) -> Vec<String> {
+        result.advisories[purl]
+            .iter()
+            .map(|v| vuln_id(v).to_string())
+            .collect()
+    }
+
+    /// Two PURLs, of which `big` has a second page.
+    fn first_page() -> Value {
+        json!({"results": [
+            {"vulns": [{"id": "CVE-2020-0001"}], "next_page_token": "p2"},
+            {"vulns": [{"id": "CVE-2020-0009"}]},
+        ]})
+    }
+
+    #[test]
+    fn further_result_pages_are_followed_and_cached() {
+        let (_dir, cache) = open_cache();
+        let purls = [
+            "pkg:npm/big@1.0.0".to_string(),
+            "pkg:npm/small@1.0.0".to_string(),
+        ];
+        let requests = Mutex::new(Vec::new());
+        let result = query_batch_with(&purls, &cache, |payload| {
+            requests.lock().unwrap().push(payload.clone());
+            if payload["queries"][0]["page_token"] == "p2" {
+                Ok(json!({"results": [{"vulns": [{"id": "CVE-2021-44228"}]}]}))
+            } else {
+                Ok(first_page())
+            }
+        })
+        .unwrap();
+        assert_eq!(ids(&result, &purls[0]), ["CVE-2020-0001", "CVE-2021-44228"]);
+        assert_eq!(ids(&result, &purls[1]), ["CVE-2020-0009"]);
+        assert!(result.unverified_purls.is_empty());
+        assert!(result.warnings.is_empty());
+        let requests = requests.into_inner().unwrap();
+        assert_eq!(requests.len(), 2);
+        // Only the query with a token is repeated.
+        assert_eq!(
+            requests[1]["queries"],
+            json!([{"package": {"purl": purls[0]}, "page_token": "p2"}])
+        );
+        assert_eq!(cache.get_osv(&purls[0]).unwrap().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn an_unfinished_page_chain_is_unverified_and_not_cached() {
+        let purls = [
+            "pkg:npm/big@1.0.0".to_string(),
+            "pkg:npm/small@1.0.0".to_string(),
+        ];
+        let failing = |payload: &Value| {
+            if payload["queries"][0]["page_token"].is_null() {
+                Ok(first_page())
+            } else {
+                Err("request failed: http status: 503".to_string())
+            }
+        };
+        let endless = |payload: &Value| {
+            let count = payload["queries"].as_array().map_or(0, Vec::len);
+            let mut page = first_page();
+            page["results"].as_array_mut().unwrap().truncate(count);
+            Ok(page)
+        };
+        let run = |post: &(dyn Fn(&Value) -> std::result::Result<Value, String> + Sync)| {
+            let (_dir, cache) = open_cache();
+            let result = query_batch_with(&purls, &cache, post).unwrap();
+            assert_eq!(result.unverified_purls, [purls[0].clone()]);
+            assert_eq!(result.warnings.len(), 1);
+            // The advisories already received are still reported.
+            assert_eq!(ids(&result, &purls[0])[0], "CVE-2020-0001");
+            assert!(cache.get_osv(&purls[0]).unwrap().is_none());
+            assert!(cache.get_osv(&purls[1]).unwrap().is_some());
+        };
+        run(&failing);
+        run(&endless);
+    }
+
+    #[test]
+    fn malformed_results_are_unverified() {
+        let purls = ["pkg:npm/a@1.0.0".to_string()];
+        for body in [
+            json!({"results": []}),
+            json!({"results": [null]}),
+            json!({"results": [{"vulns": "x"}]}),
+            json!({"code": 3}),
+        ] {
+            let (_dir, cache) = open_cache();
+            let result = query_batch_with(&purls, &cache, |_| Ok(body.clone())).unwrap();
+            assert_eq!(result.unverified_purls, purls, "{body}");
+            assert!(cache.get_osv(&purls[0]).unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn os_packages_are_queried_by_source_and_reported_by_binary_purl() {
+        let (_dir, cache) = open_cache();
+        let known = "pkg:deb/debian/libssl3@3.0.11-1?arch=amd64&distro=debian-12&upstream=openssl";
+        let unknown = "pkg:deb/debian/libssl3@3.0.11-1?arch=amd64";
+        let purls = [known.to_string(), unknown.to_string()];
+        let result = query_batch_with(&purls, &cache, |payload| {
+            assert_eq!(
+                payload["queries"],
+                json!([
+                    {"package": {"ecosystem": "Debian:12", "name": "openssl"},
+                        "version": "3.0.11-1"},
+                    {"package": {"purl": unknown}},
+                ])
+            );
+            Ok(json!({"results": [{"vulns": [{"id": "CVE-2023-5678"}]}, {}]}))
+        })
+        .unwrap();
+        assert_eq!(ids(&result, known), ["CVE-2023-5678"]);
+        assert!(result.advisories[unknown].is_empty());
+        assert_eq!(result.warnings.len(), 1, "{:?}", result.warnings);
+        assert!(result.warnings[0].starts_with("1 OS package(s)"));
+        // Both lookups are cached apart.
+        assert_eq!(cache.get_osv(known).unwrap().unwrap().len(), 1);
+        assert!(cache.get_osv(unknown).unwrap().unwrap().is_empty());
+    }
+
+    #[test]
+    fn hydration_keeps_upstream_cves() {
+        let merged = merge_detail(
+            &json!({"id": "DEBIAN-CVE-2021-44228"}),
+            &json!({"upstream": ["CVE-2021-44228"]}),
+        );
+        assert_eq!(merged["upstream"], json!(["CVE-2021-44228"]));
     }
 }
 

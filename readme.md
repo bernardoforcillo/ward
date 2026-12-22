@@ -103,6 +103,9 @@ executable**:
 - **Zero false negatives on errors**: OSV network failures and hydration errors
   are tracked in `unverified_components` and fail CI with exit code `2` unless
   `--allow-partial` is explicitly passed.
+- **Unread is not clean**: lockfiles that are damaged or cannot be read (invalid JSON, merge
+  conflicts, Git LFS pointers) and directories that cannot be listed are recorded in
+  `sbom.unread_inputs` and also exit with code `2` unless `--allow-partial` is passed.
 - **Fast local SQLite caching**: Bundled WAL-mode SQLite cache (`~/.ward/cache.db`)
   caches OSV advisories (12h TTL), CISA KEV (24h TTL), and ENISA EUVD (24h TTL).
 - **Parallel, resilient networking**: OSV batches, advisory lookups, EUVD lookups and
@@ -129,7 +132,7 @@ Source repository: [github.com/bernardoforcillo/ward](https://github.com/bernard
 | **Scan scope** | Docker-style context: `--dir`, `--exclude` / `.wardignore`, `--project` (see [Scope](#scope-context-exclusions-and-projects)) |
 | **Enrichment** | One `--enrich` list: `nvd`, `epss`, `euvd`, `licenses` (deps.dev), `hashes` (SHA-512 from registry archives) |
 | **Outputs** | Repeatable `-o` writes several files from one scan; `--bundle` writes a signed evidence bundle |
-| **Application ecosystems (25)** | Rust, JS/TS (npm/Yarn/pnpm), Python (pip/Poetry/uv), Go (+ `go.sum`), PHP, Java/Kotlin (Maven/Gradle), Ruby, .NET/NuGet, Dart/Flutter, Swift, Elixir, CocoaPods, R, Julia, Zig, Erlang, Crystal, Haskell, Perl, Terraform |
+| **Application ecosystems (25)** | Rust, JS/TS (npm/Yarn/pnpm/Bun), Python (pip/Poetry/uv), Go (+ `go.sum`), PHP, Java/Kotlin (Maven/Gradle), Ruby, .NET/NuGet, Dart/Flutter, Swift, Elixir, CocoaPods, R, Julia, Zig, Erlang, Crystal, Haskell, Perl, Terraform |
 | **C/C++ & Embedded / IoT (8)** | Conan, vcpkg, Arduino (`sketch.yaml`, `library.properties`), PlatformIO, ESP-IDF, Zephyr RTOS (`west.yml`), OpenWrt/Yocto (`opkg`) |
 | **OS & Container images** | `dpkg` (Debian/Ubuntu), `apk` (Alpine), `opkg`, installed Python (`*.dist-info`) and npm (`node_modules`) packages, Docker `save` tarballs, OCI Image Layouts (with `.wh.` whiteouts), remote OCI Distribution Spec v2 registries |
 | **Compiled binaries** | Go `BuildInfo` (modules, `replace` directives, standard library; streamed so large binaries are covered) and Rust `cargo-auditable` (runtime crates only) |
@@ -212,8 +215,7 @@ ward scan . --enrich licenses,hashes --license-deny 'GPL-*,AGPL-*' -o sbom.cdx.j
 ward scan . --enrich epss,euvd --fail-on high
 
 # Emit a signed SBOM and a matching VEX from the same scan, then verify
-ward scan . --output sbom.cdx.json --sign-key key.pem
-ward report --format vex --sign-key key.pem > vex.json
+ward scan . -o sbom.cdx.json -o vex=vex.json --sign-key key.pem
 ward sbom verify sbom.cdx.json --public-key pub.pem
 ```
 
@@ -251,7 +253,7 @@ verified scan even when a vulnerability gate returns exit code 1.
 
 ```sh
 ward scan . --save-check
-ward set-baseline .ward/checks/history/<chosen-report>.json
+ward set-baseline <CHECK_ID>        # printed by --save-check and listed by ward history
 ward review
 ward mcp
 ```
@@ -261,6 +263,13 @@ baseline in `.ward/checks/base/baseline.json`. Git ignores `.ward/`.
 Without a report argument, review and MCP load the latest check and use
 the stored baseline when present. Explicit report arguments work as before.
 Choose one store per project and keep the scan scope consistent with the baseline.
+
+`set-baseline` takes a check ID, which works for every backend including S3, or the path of a
+Ward JSON report. Ward loads only checks with a name it generated and a time that is not in the
+future; other JSON files in the history are ignored with a warning. The default store lies inside
+the repository, so a repository you do not trust can ship its own `.ward/` directory: compare the
+check ID, target and scan time shown by `ward review` and MCP with the check you saved, or set
+`WARD_CHECKS_DIR` to a directory outside the checkout.
 
 Set `WARD_CHECKS_DIR` to use another directory, including a mounted drive with
 file replacement support. For an S3 backend, install AWS CLI v2 and configure
@@ -308,7 +317,9 @@ Configure the second command as a stdio server with absolute paths. Omit
 `--baseline` for one scan. The server exposes `ward_summary`, searchable `ward_findings`,
 `ward_license_changes`, `ward_history` and `ward_compare_checks`. Snapshot tools load the selected
 reports at startup. History reads the configured store on demand and is also
-available through `ward history --limit 10`.
+available through `ward history --limit 10`. `ward_summary` and `ward_findings` name the loaded
+reports with their target and scan time. `newer_check_available` in `ward_summary` is `true` when
+a later check was stored since: restart the server to load it.
 
 MCP serves existing checks read-only. Use the CLI to scan, save checks and update baselines.
 
@@ -419,6 +430,8 @@ ward scan [TARGET]                         (flags are grouped like in `ward scan
     --format {table,json,cyclonedx,spdx,spdx3,vex,openvex,csaf-vex,sarif,markdown}   (stdout; default table)
     -o, --output [FORMAT=]PATH             (repeatable; format from the extension unless FORMAT= is given)
     --bundle DIR                           (evidence bundle: SBOM + VEX + manifest)
+    --save-check                           (store the verified scan in the check history; ID on stderr;
+                                            an incomplete scan is not stored and says so)
   Signing
     --sign-key PEM_FILE                    (or WARD_SBOM_SIGN_KEY = PEM contents)
     --spec-version {1.6,1.7}               (default: 1.6; cyclonedx and vex output)
@@ -438,7 +451,12 @@ ward scan [TARGET]                         (flags are grouped like in `ward scan
 
 ward doctor
 ward update                                (refresh the CISA KEV cache)
-ward report [--format ...] [--sign-key PEM_FILE] [--spec-version {1.6,1.7}]
+ward report [--format ...] [--sign-key PEM_FILE] [--spec-version {1.6,1.7}]   (the whole last scan)
+ward review [CURRENT] [--baseline REPORT] [--json] [--github-output FILE]     (default: stored checks)
+ward set-baseline CHECK_ID|REPORT
+ward compare-checks BASELINE_ID CURRENT_ID
+ward history [--limit N]                   (1 to 50, default 10)
+ward mcp [CURRENT] [--baseline REPORT]     (read-only MCP server on stdio)
 ward sbom verify FILE [--public-key PUBLIC_KEY_PEM]
 ward sbom lint FILE [--profile {cra,bsi,ntia,cisa,certin,acn}]... [--strict]
 
@@ -450,7 +468,9 @@ Global (every command): --quiet, --verbose
 `--dir PATH` is the context root, like a Docker build context: every scope rule is relative to it,
 and nothing outside it is read. `ward scan --dir ./repo` scans the directory, and a relative `TARGET`
 that exists inside it (`ward scan --dir ./repo backend`) is taken from there. Image references and
-absolute paths stay as given.
+absolute paths stay as given. A target that does not exist locally is read as a remote image only
+if it is a valid image reference and is not named like a file; Ward says so on `stderr` before
+pulling it. Write `./name` to mean a path only, or `oci://name` to force an image.
 
 - **`--exclude GLOB`** (repeatable) and a **`.wardignore`** file at the root (one pattern per line,
   `#` comments) skip directories. A leading `!` re-includes a directory an earlier pattern
@@ -487,9 +507,9 @@ than silently writing another format.
 
 | Code | Meaning |
 |---|---|
-| `0` | Clean scan or findings below `--fail-on` threshold |
-| `1` | `--fail-on` threshold met |
-| `2` | Configuration, target, cache, or partial/unverified scan error (override partial failure with `--allow-partial`) |
+| `0` | No findings at or above the `--fail-on` threshold. Read the warnings: dependencies without a supported lockfile are not checked |
+| `1` | `--fail-on` threshold met. A known malicious package (OSV `MAL-*`) meets every threshold except `none` |
+| `2` | Configuration, target or cache error, a file target Ward does not recognize, an image that cannot be read completely, or a partial scan: unverified components, files that could not be read, or a CISA KEV catalog over 7 days old that cannot be refreshed (override a partial scan with `--allow-partial`) |
 
 ### Environment variables
 
@@ -500,12 +520,21 @@ than silently writing another format.
 - **`WARD_SBOM_SIGN_KEY`**: Ed25519 PKCS#8 PEM private key (the PEM text itself, not a path) used to sign CycloneDX/VEX output.
 - **`WARD_HASH_MAX_BYTES`**: per-archive size cap for `--enrich hashes` (default 64 MiB).
 - **`WARD_CONCURRENCY`**: parallel network workers (default `8`, range `1`–`64`).
+- **`WARD_CHECKS_DIR`**: directory of the check store (default `.ward/checks`).
+- **`WARD_CHECKS_S3`**: `s3://bucket/prefix` of the check store; cannot be combined with `WARD_CHECKS_DIR`.
+- **`WARD_CHECK_BASELINE`**: name of the baseline (default `baseline`; letters, digits, `-` and `_`).
 - **`NVD_API_KEY`**: optional NVD 2.0 API key for `--enrich nvd` or `--enrich all`.
 
 ## Supported ecosystems and targets
 
-- **Application lockfiles & manifests:** `Cargo.lock`, `package-lock.json`,
-  `yarn.lock`, `pnpm-lock.yaml`, `requirements.txt`, `poetry.lock`, `uv.lock`,
+- **SBOM files:** CycloneDX, SPDX 2.3 and SPDX 3.0.1 JSON. When the document gives the
+  one package it describes dependencies, or states that it has none, that package is the product: it
+  is not looked up, and a warning names it. If the document says nothing about its dependencies, it
+  is checked like any other package, if it has a PURL. Several packages described by an SPDX document
+  are all checked. A single described package of type `github`, `bitbucket`, `oci`, `docker` or
+  `generic` is never looked up.
+- **Application lockfiles & manifests:** `Cargo.lock`, `package-lock.json`, `npm-shrinkwrap.json`,
+  `yarn.lock`, `pnpm-lock.yaml`, `bun.lock`, `requirements*.txt`, `poetry.lock`, `uv.lock`,
   `go.mod` (+ `go.sum`), `composer.lock`, `pom.xml`, `gradle.lockfile`,
   `Gemfile.lock`, `packages.lock.json`, `pubspec.lock`, `Package.resolved`,
   `mix.lock`, `Podfile.lock`, `renv.lock`, `Manifest.toml` (Julia),
@@ -515,7 +544,10 @@ than silently writing another format.
   `sketch.yaml`, `library.properties`, `platformio.ini`, `dependencies.lock`
   (ESP-IDF), `west.yml` (Zephyr RTOS), `opkg` (OpenWrt/Yocto).
 - **OS package databases:** `dpkg` (`/var/lib/dpkg/status`), `apk`
-  (`/lib/apk/db/installed`), `opkg` (`/usr/lib/opkg/status`).
+  (`/lib/apk/db/installed`), `opkg` (`/usr/lib/opkg/status`). In Debian, Ubuntu and
+  Alpine images Ward looks up advisories by source package and distribution release,
+  as OSV files them, and reports them on the installed binary package. The PURL
+  records both, e.g. `pkg:deb/debian/libssl3@3.0.11-1?arch=amd64&distro=debian-12&upstream=openssl`.
 - **Compiled binaries:**
   - *Go* (1.18+ inline `BuildInfo`): module dependencies, with `replace` directives
     resolved to the module that was actually compiled in, `(devel)` modules kept
@@ -525,12 +557,42 @@ than silently writing another format.
     crate are excluded, and git/local crates are listed without a crates.io PURL.
 - **Container images:** Docker `save` tarballs (`.tar`/`.tar.gz`), OCI Image
   Layouts (`oci-layout` + `index.json`), and remote OCI Distribution Spec v2
-  registries. Layers contribute OS packages, lockfiles, binaries, and installed
-  Python (`*.dist-info/METADATA`) and npm (`node_modules/**/package.json`) packages.
+  registries. Layers may be uncompressed, gzip or zstd, and contribute OS packages,
+  lockfiles, binaries, and installed Python (`*.dist-info/METADATA`) and npm
+  (`node_modules/**/package.json`) packages. Manifests and layers are checked against
+  their SHA-256/SHA-512 digests, and `docker save` layers against the image config. A
+  layer that is missing, corrupt, in an unsupported format or altered stops the scan
+  with exit code 2. A damaged lockfile, package database or
+  metadata file of an installed npm or Python package inside a layer is reported as not
+  read and makes the scan incomplete (exit code 2), as in a directory scan. Other damaged
+  files inside third-party packages (`node_modules`, `site-packages`, the Cargo and Go
+  module caches) or test data only give a warning, and lockfiles Ward skips there are named
+  in a warning. Hard links inside a layer are followed. In a multi-platform index Ward scans
+  `linux/amd64`, then any other Linux platform, then the first image, and a warning names
+  the scanned platform and counts the others. In an OCI layout, images whose manifest is
+  present are preferred and the missing platforms are named. A directory holding both an OCI layout and lockfiles reports both.
 
 ### Known limitations
 
-- **RPM** databases (RHEL, Amazon Linux, Fedora) are not read yet.
+- **RPM** databases (RHEL, Amazon Linux, Fedora, rpm-ostree images) and the package manifests of
+  distroless Azure Linux and Mariner images are not read yet. OS packages of such an image are not
+  checked. Ward prints a warning and does not call the scan clean in the table, Markdown and
+  `ward report`, but does not change the exit code. JSON lists the files in
+  `sbom.unread_rpm_databases`.
+- **Manifests without a lockfile** (`package.json`, `pyproject.toml`, `*.csproj` and similar) and
+  lockfiles in other formats (`Pipfile.lock`, `pdm.lock`, `deno.lock`, the binary `bun.lockb` and
+  similar) are not resolved. Ward names them in a warning and does not change the exit code. In container
+  images only the unsupported lockfiles are named, not manifests without a lockfile.
+- **Truncated YAML and plain-text lockfiles** cannot always be told apart from complete ones.
+- **Symbolic links** are not followed.
+- **OS packages of an unknown release** (Debian sid, Alpine edge, other distributions, or a root
+  filesystem scanned as a plain directory) are looked up by binary package name. Advisories filed
+  under the source package can be missed, and the scan prints a warning.
+- **Image limits:** an image may hold up to 64 GiB of decompressed data, 5 million files
+  and 1 GiB of package metadata, with lockfiles up to 64 MiB each. Larger images fail
+  with exit code 2 instead of being scanned partially.
+- **Image archives:** only one image of a `docker save` archive (the first) or of an OCI
+  layout, and only one platform of a multi-platform image, is scanned; Ward warns when there are others. An OCI layout packed in a tar without a Docker `manifest.json` must be extracted first.
 - **Scope:** after a single `--project` selection anchored `--exclude` patterns are relative to
   that project's folder.
 - **GitHub Action:** the Action image is Linux x86_64 only.
@@ -541,9 +603,25 @@ than silently writing another format.
   directories such as a local virtualenv.
 - Scoped npm packages are emitted as `pkg:npm/@scope/name@x.y.z` (not percent-encoded);
   OSV matches them, but other tools may expect `%40scope`.
-- Versions managed by a parent POM/BOM, and unresolvable `${property}` versions, stay in
-  the SBOM without a PURL, with the reason recorded; they are skipped for vulnerability
-  lookup, so they show up as gaps rather than as clean results.
+- Some dependencies cannot be matched to a published release from the file alone: versions
+  managed by a parent POM/BOM, unresolvable `${property}` values, Maven version ranges,
+  requirements without an exact `==` pin, and requirements installed from a path or URL.
+  They stay in the SBOM without a PURL, with the reason recorded, and are skipped for
+  vulnerability lookup, so they show up as gaps rather than as clean results. They do not
+  fail the scan by themselves.
+- **Local and Git packages** (workspace members, path and Git dependencies in `Cargo.lock`,
+  `package-lock.json`, `pnpm-lock.yaml`, `bun.lock`, `uv.lock`, `poetry.lock` and
+  `Gemfile.lock`) are listed the same way. Advisories for a registry package with the same
+  name would not describe them, so check forks of published packages separately. Workspace
+  members in `yarn.lock` and `bun.lock` are left out. Workspace members and path packages are code
+  of the scanned project, so they are not counted as skipped; this includes a vendored copy of a
+  published package that is used as a path dependency, so check such copies separately. Git, URL,
+  local archive and unpinned dependencies are counted, and a warning names them by cause. An npm
+  package pinned by a tarball URL of the public npm registry (`https://registry.npmjs.org/…` or
+  `https://registry.yarnpkg.com/…`) is looked up like any other release, if the URL agrees with the
+  package name and version in the lockfile.
+- **`-r` includes** in requirements files are followed only inside the scanned directory. An
+  include that is outside it, remote or missing is listed as a skipped entry.
 
 ## SBOM compliance profiles
 
@@ -610,7 +688,8 @@ Ward version, the target and the generation time. Because every file comes from 
 scan, the VEX links match the SBOM serial number. CycloneDX files are signed when a signing
 key is set. The bundle is a convenience for assembling the SBOM part of CRA technical
 documentation: Ward writes the files locally and does not store, send or archive them, and
-the manifest is not itself signed (store it with the files, or sign it with your own tooling).
+with a signing key set, the CSAF file and the manifest also get a detached `.sig` file.
+`ward sbom verify` on the manifest checks its signature, not the hashes of the listed files.
 
 ### CycloneDX 1.7
 
@@ -641,7 +720,8 @@ score (checks passed out of total) with the reason for each failure. It exits 0 
 pass `--strict`, which exits 1 when any evaluated check fails. The score counts checks, not
 components: a profile with 8 checks and 2 failures scores 75% however many components are
 affected. Ward's own scans typically fail the BSI SHA-512 check, because most lockfiles only
-carry SHA-256 or weaker hashes and Ward does not download packages to compute SHA-512.
+carry SHA-256 or weaker hashes and Ward does not download packages to compute SHA-512
+unless `--enrich hashes` is used.
 
 ## VEX and signatures
 
@@ -650,7 +730,8 @@ vulnerability findings (analysis state, severity, CVSS, KEV/EPSS properties). It
 to the SBOM through `externalReferences` (`urn:cdx:<serial>/<version>`), so the SBOM stays
 an immutable inventory of one software version, as BSI TR-03183-2 expects. Each scan
 produces its own serial number: render the SBOM and the VEX from the **same scan**
-(for example `ward scan … && ward report --format vex`) so the link matches.
+so the link matches: `ward scan . -o sbom.cdx.json -o vex=vex.json`, or `ward report --format vex`
+after the scan, which renders the whole last scan, including every project of a monorepo.
 
 **OpenVEX.** `--format openvex` (or an `.openvex.json` output path) writes an OpenVEX
 v0.2.0 document: one statement per vulnerability and status, with `under_investigation`,
@@ -674,6 +755,19 @@ VEX file and removes findings it marks `not_affected` (or CycloneDX `false_posit
 statements never suppress anything. Each suppression is added to the scan warnings and a
 count is printed on stderr, so `--fail-on` and every output reflect the VEX while the
 decision stays auditable. A statement for another version of the same package does not match.
+When several statements cover the same vulnerability and PURL, in one file or in several `--vex` files,
+the newest one decides, so a later `affected` reopens a finding. The time is the statement's
+`timestamp`, or that of its document (CycloneDX: `analysis.lastUpdated`, `analysis.firstIssued`, then
+`metadata.timestamp`). If the times are equal, missing or unreadable, `affected` and
+`under_investigation` win over `not_affected`, and Ward prints a warning. A statement on a PURL without
+a version can reopen a finding in every version, but never suppresses one. The order of the `--vex`
+arguments does not matter.
+A distribution advisory such as a DSA or USN can cover several CVEs. A `not_affected` statement on
+one of them does not suppress the finding: it is suppressed when statements cover all its CVEs, or
+name the advisory itself. Statements from several `--vex` files count together. Ward warns which
+CVEs are not covered. Only those decide whether the finding counts as exploited, so `--fail-on kev`
+passes when the exploited CVE is covered and the others are not exploited. Severity and scores stay
+those of the whole advisory.
 
 **Signing.** `--sign-key` signs `cyclonedx` and `vex` output with an Ed25519 key,
 using a JSF `signature` object over the RFC 8785 canonical form of the document. OpenVEX and CSAF
@@ -689,7 +783,8 @@ openssl pkey -in key.pem -pubout -out pub.pem
 `ward sbom verify FILE` uses `FILE.sig` when it exists and the embedded signature otherwise. It
 checks against the embedded key,
 which proves **integrity only**. Pass `--public-key pub.pem` to also confirm **who**
-signed it. Ward does not manage keys; protect `key.pem` or supply it through a secret.
+signed it. A CycloneDX document that repeats a JSON key is rejected, because parsers disagree on
+which value counts. Ward does not manage keys; protect `key.pem` or supply it through a secret.
 
 ## Frequently Asked Questions (FAQ)
 
@@ -698,7 +793,7 @@ Ward generates CycloneDX 1.6 SBOMs with `bom-ref` identifiers, top-level and
 transitive `dependencies`, and cryptographic hashes (`SHA-256`/`SHA-512`/`SHA-1`),
 and flags vulnerabilities listed in CISA KEV as EU CRA Article 14 candidates.
 For **BSI TR-03183-2 (Germany)**, write a CycloneDX 1.6 file (`--output sbom.cdx.json`), as
-TR-03183-2 requires CycloneDX >= 1.4 or SPDX >= 3.0.1.
+TR-03183-2 v2.1.0 requires CycloneDX >= 1.6 or SPDX >= 3.0.1.
 
 BSI TR-03183-2 field handling notes:
 - **Unknown licenses**: When a lockfile does not declare a license, Ward omits
@@ -721,7 +816,8 @@ checks and which fields Ward cannot yet express.
 ### How does Ward prevent false negatives when OSV is down?
 If an OSV `querybatch` or advisory hydration request fails, affected components
 are recorded in `unverified_components` and Ward exits with code `2` so CI
-releases do not pass silently (pass `--allow-partial` to override).
+releases do not pass silently (pass `--allow-partial` to override). The same applies when OSV
+splits a large answer into pages and a later page cannot be read.
 
 ### How does Ward handle ENISA EUVD, CISA KEV, and FIRST EPSS enrichment?
 By default, Ward matches OSV advisories against the local **CISA KEV** catalog.
@@ -729,7 +825,14 @@ Pass `--enrich euvd`, `--enrich epss`, `--enrich euvd,epss`, or `--enrich all` t
 identifiers/exploitation flags and **FIRST EPSS** probabilities. Both CISA KEV
 and ENISA EUVD exploited vulnerabilities are counted under `Exploited (KEV/EUVD)`
 and trigger `--fail-on kev`. EUVD lookups are persisted in the local SQLite cache
-(24h TTL, including negative hits).
+(24h TTL, including negative hits). If the KEV catalog cannot be refreshed, Ward uses the cached
+copy and prints a warning with its date. Once that copy is over 7 days old, the scan counts as
+partial and exits with code `2` unless `--allow-partial` is passed. Failed EUVD, EPSS and NVD
+lookups are reported as warnings. When an advisory covers several CVEs, the finding gets the highest
+CVSS and EPSS score among them, and the JSON finding lists the exploitation status of each in `cves`.
+A CVSS score found by enrichment raises the severity of the advisory when it is higher, and never
+lowers it. If one of them has no known score, the JSON finding carries
+`score_incomplete: true`, and `--fail-on critical` or `high` prints a warning.
 
 ### Does Ward require Syft, Docker, or external tools?
 No. Ward includes a pure-Rust SBOM engine (one module per language/ecosystem),

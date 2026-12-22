@@ -7,44 +7,468 @@
 //!
 //! Reconstructs relevant files across image layers with full `.wh.` whiteout semantics
 //! and runs all native lockfile, OS package (`dpkg`/`apk`), and binary (`Go`/`Rust`) analyzers.
+//!
+//! Images are untrusted input and are read fail-closed: a layer that is missing, corrupt, in an
+//! unsupported format, different from its digest, or beyond the limits below is an error, never an
+//! image with fewer components. Damaged dependency files inside a layer are reported as
+//! [`SbomDocument::unread_inputs`], as in a directory scan. Layers are streamed, so memory use does not depend on their size.
 
-use std::collections::{BTreeMap, HashMap};
+use std::cell::Cell;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
-use std::io::{Cursor, Read};
-use std::path::Path;
+use std::io::{self, BufReader, Read};
+use std::ops::Bound;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use flate2::read::GzDecoder;
+use flate2::read::MultiGzDecoder;
 use jiff::Timestamp;
+use ruzstd::decoding::{BlockDecodingStrategy, FrameDecoder};
 use serde_json::Value;
+use sha2::{Digest as _, Sha256, Sha512};
 
 use crate::error::{Result, WardError};
 use crate::http::{self, HTTP_TIMEOUT};
-use crate::models::{Component, SbomDocument, SbomMetadata, SbomTool};
-use crate::sbom::native::LockfileParser;
+use crate::models::{Component, SbomDocument, SbomMetadata, SbomTool, UnreadInput};
 use crate::sbom::native::binaries::{
     go_buildinfo_blob_from_reader, inspect_binary_bytes, is_executable_magic,
 };
-use crate::sbom::native::installed::{installed_kind, parse_installed};
-use crate::sbom::native::os_packages::{detect_os_distro, parse_apk_installed, parse_dpkg_status};
+use crate::sbom::native::coverage::{UNSUPPORTED_LOCKFILES, list_files};
+use crate::sbom::native::inputs::{check_input, find_undecodable};
+use crate::sbom::native::installed::{InstalledKind, installed_kind, parse_installed};
+use crate::sbom::native::os_packages::{
+    detect_os_distro, parse_apk_installed_for_release, parse_dpkg_status_for_release,
+};
+use crate::sbom::native::util::encode_hex;
+use crate::sbom::native::{LockfileParser, matching_parsers};
 
+/// Minimum time allowed to download one layer; [`layer_timeout`] adds more for large layers.
 const LAYER_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(60);
-const MAX_TEXT_FILE_BYTES: u64 = 16 * 1024 * 1024;
+/// Slowest average layer download accepted before the request times out.
+const MIN_LAYER_BYTES_PER_SEC: u64 = 1024 * 1024;
+/// Largest index, manifest or config document (registries usually stop at 4 MiB).
+const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
+/// Most bytes one image may hold after decompression, and the most one layer may hold before it.
+const MAX_IMAGE_BYTES: u64 = 64 * 1024 * 1024 * 1024;
+/// Most tar entries in one image.
+const MAX_IMAGE_ENTRIES: u64 = 5_000_000;
+/// Most layers in one image (Docker itself stops at 127).
+const MAX_LAYERS: usize = 4096;
+/// Most bytes of lockfiles, package metadata and paths kept in memory for one image.
+const MAX_RETAINED_BYTES: u64 = 1024 * 1024 * 1024;
+/// Largest lockfile or package database in a layer.
+const MAX_TEXT_FILE_BYTES: u64 = 64 * 1024 * 1024;
+/// Binaries above this size are streamed for Go `BuildInfo` only.
 const MAX_BINARY_FILE_BYTES: u64 = 32 * 1024 * 1024;
-/// Cap on installed-package metadata files kept per layer, bounding memory on huge `node_modules`.
-const MAX_INSTALLED_PACKAGES: usize = 50_000;
-/// Upper bound for streaming Go `BuildInfo` extraction from large binaries in image layers.
-const MAX_BINARY_STREAM_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// Most bytes of tar headers (long names, PAX records) allowed between two entries, because the
+/// tar reader keeps those in memory.
+const MAX_ENTRY_HEADER_BYTES: u64 = 4 * 1024 * 1024;
+/// Bookkeeping cost charged for each retained path.
+const RETAINED_ENTRY_OVERHEAD: u64 = 64;
+/// Most links followed from a layer name to the file holding it in a `docker save` archive.
+const MAX_LINK_HOPS: usize = 16;
 
-fn is_gzip(bytes: &[u8]) -> bool {
-    bytes.len() >= 2 && bytes[0] == 0x1F && bytes[1] == 0x8B
+/// Layer media types that hold a tar, optionally followed by a known compression suffix.
+const LAYER_MEDIA_TYPES: &[&str] = &[
+    "application/vnd.oci.image.layer.v1.tar",
+    "application/vnd.oci.image.layer.nondistributable.v1.tar",
+    "application/vnd.docker.image.rootfs.diff.tar",
+    "application/vnd.docker.image.rootfs.foreign.diff.tar",
+];
+
+/// Content digest limited to the algorithms Ward can verify, in canonical lowercase form.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct BlobDigest {
+    algorithm: &'static str,
+    hex: String,
 }
 
+impl BlobDigest {
+    fn parse(raw: &str) -> Result<Self> {
+        let parsed = raw.split_once(':').and_then(|(algorithm, hex)| {
+            let (algorithm, len) = match algorithm {
+                "sha256" => ("sha256", 64),
+                "sha512" => ("sha512", 128),
+                _ => return None,
+            };
+            let valid = hex.len() == len
+                && hex
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+            valid.then(|| Self {
+                algorithm,
+                hex: hex.to_string(),
+            })
+        });
+        parsed.ok_or_else(|| {
+            WardError::Config(format!(
+                "Invalid image digest {raw:?}: expected sha256:<64 hex> or sha512:<128 hex>"
+            ))
+        })
+    }
+}
+
+impl std::fmt::Display for BlobDigest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}:{}", self.algorithm, self.hex)
+    }
+}
+
+/// Digest and optional size of a blob, as declared by the document that references it.
+struct Descriptor {
+    digest: BlobDigest,
+    size: Option<u64>,
+}
+
+impl Descriptor {
+    fn from_json(value: &Value) -> Result<Self> {
+        let digest = value
+            .get("digest")
+            .and_then(Value::as_str)
+            .ok_or_else(|| WardError::Config("Image descriptor has no digest.".to_string()))?;
+        let digest = BlobDigest::parse(digest)?;
+        let size = match value.get("size") {
+            None => None,
+            Some(size) => Some(size.as_u64().ok_or_else(|| {
+                WardError::Config(format!("Invalid size {size} for image blob {digest}"))
+            })?),
+        };
+        Ok(Self { digest, size })
+    }
+}
+
+enum Hasher {
+    Sha256(Sha256),
+    Sha512(Sha512),
+}
+
+/// Reader that hashes a blob while it is consumed, so it never has to fit in memory.
+struct VerifyingReader<R> {
+    inner: R,
+    hasher: Hasher,
+    expected: Descriptor,
+    limit: u64,
+    read: u64,
+}
+
+impl<R: Read> VerifyingReader<R> {
+    fn new(inner: R, expected: Descriptor, max_bytes: u64) -> Self {
+        let hasher = if expected.digest.algorithm == "sha512" {
+            Hasher::Sha512(Sha512::new())
+        } else {
+            Hasher::Sha256(Sha256::new())
+        };
+        Self {
+            inner,
+            hasher,
+            limit: expected.size.unwrap_or(max_bytes).min(max_bytes),
+            expected,
+            read: 0,
+        }
+    }
+
+    /// Read what is left of the blob, then compare its size and digest with the descriptor.
+    fn verify(mut self) -> Result<()> {
+        let digest = self.expected.digest.clone();
+        io::copy(&mut self, &mut io::sink())
+            .map_err(|e| WardError::Config(format!("Cannot read image blob {digest}: {e}")))?;
+        if let Some(size) = self.expected.size
+            && size != self.read
+        {
+            return Err(WardError::Config(format!(
+                "Image blob {digest} has {} bytes instead of the declared {size}",
+                self.read
+            )));
+        }
+        let actual = match self.hasher {
+            Hasher::Sha256(h) => encode_hex(&h.finalize()),
+            Hasher::Sha512(h) => encode_hex(&h.finalize()),
+        };
+        if actual != digest.hex {
+            return Err(WardError::Config(format!(
+                "Image blob does not match its digest: expected {digest}, got {}:{actual}",
+                digest.algorithm
+            )));
+        }
+        Ok(())
+    }
+}
+
+impl<R: Read> Read for VerifyingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.read += n as u64;
+        if self.read > self.limit {
+            return Err(io::Error::other(format!(
+                "blob is longer than the {} bytes declared or allowed",
+                self.limit
+            )));
+        }
+        match &mut self.hasher {
+            Hasher::Sha256(h) => h.update(&buf[..n]),
+            Hasher::Sha512(h) => h.update(&buf[..n]),
+        }
+        Ok(n)
+    }
+}
+
+/// Read a small document, failing when it exceeds [`MAX_MANIFEST_BYTES`].
+fn read_document(reader: impl Read, what: &str) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    reader
+        .take(MAX_MANIFEST_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| WardError::Config(format!("Cannot read {what}: {e}")))?;
+    if bytes.len() as u64 > MAX_MANIFEST_BYTES {
+        return Err(WardError::Config(format!(
+            "{what} is larger than {MAX_MANIFEST_BYTES} bytes"
+        )));
+    }
+    Ok(bytes)
+}
+
+/// Resources one image may still use, shared by all its layers.
+struct Budget {
+    bytes: Cell<u64>,
+    entries: Cell<u64>,
+    retained: Cell<u64>,
+}
+
+impl Budget {
+    fn new() -> Self {
+        Self {
+            bytes: Cell::new(MAX_IMAGE_BYTES),
+            entries: Cell::new(MAX_IMAGE_ENTRIES),
+            retained: Cell::new(MAX_RETAINED_BYTES),
+        }
+    }
+
+    fn spend(counter: &Cell<u64>, amount: u64, limit: &str) -> io::Result<()> {
+        let left = counter
+            .get()
+            .checked_sub(amount)
+            .ok_or_else(|| io::Error::other(format!("image exceeds the scan limit of {limit}")))?;
+        counter.set(left);
+        Ok(())
+    }
+
+    /// Budget for reading layers a second time: their size counts anew, retained data does not.
+    fn for_second_pass(&self) -> Self {
+        Self {
+            retained: self.retained.clone(),
+            ..Self::new()
+        }
+    }
+
+    /// Account for a path and `len` bytes that stay in memory until the image is analyzed.
+    fn retain(&self, path: &str, len: u64) -> io::Result<()> {
+        let amount = len
+            .saturating_add(path.len() as u64)
+            .saturating_add(RETAINED_ENTRY_OVERHEAD);
+        Self::spend(&self.retained, amount, "1 GiB of package metadata")
+    }
+}
+
+/// Decompressed tar stream that enforces the image [`Budget`].
+struct TarStream<'a> {
+    inner: &'a mut dyn Read,
+    budget: &'a Budget,
+    pos: u64,
+    /// Position by which the next entry must have started.
+    header_limit: &'a Cell<u64>,
+    hasher: Option<Sha256>,
+}
+
+impl Read for TarStream<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        Budget::spend(&self.budget.bytes, n as u64, "64 GiB of decompressed data")?;
+        self.pos += n as u64;
+        if self.pos > self.header_limit.get() {
+            return Err(io::Error::other("tar entry header is too large"));
+        }
+        if let Some(hasher) = &mut self.hasher {
+            hasher.update(&buf[..n]);
+        }
+        Ok(n)
+    }
+}
+
+/// Zstandard reader for streams of several frames (`pzstd`, `zstd:chunked`), which also checks
+/// the optional frame checksums.
+struct ZstdReader<R> {
+    source: R,
+    decoder: FrameDecoder,
+    in_frame: bool,
+}
+
+impl<R: Read> ZstdReader<R> {
+    fn new(source: R) -> Self {
+        Self {
+            source,
+            decoder: FrameDecoder::new(),
+            in_frame: false,
+        }
+    }
+
+    /// Start the next data frame, skipping skippable ones. Returns `false` at the end of input.
+    fn next_frame(&mut self) -> io::Result<bool> {
+        loop {
+            let (magic, len) = read_magic(&mut self.source)?;
+            if len == 0 {
+                return Ok(false);
+            }
+            if len < magic.len() {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            if is_zstd_skippable(&magic) {
+                let mut size = [0u8; 4];
+                self.source.read_exact(&mut size)?;
+                let size = u64::from(u32::from_le_bytes(size));
+                if io::copy(&mut self.source.by_ref().take(size), &mut io::sink())? != size {
+                    return Err(io::ErrorKind::UnexpectedEof.into());
+                }
+                continue;
+            }
+            self.decoder
+                .init(magic.as_slice().chain(&mut self.source))
+                .map_err(io::Error::other)?;
+            self.in_frame = true;
+            return Ok(true);
+        }
+    }
+}
+
+impl<R: Read> Read for ZstdReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            if !self.in_frame && !self.next_frame()? {
+                return Ok(0);
+            }
+            if self.decoder.can_collect() > 0 {
+                return self.decoder.read(buf);
+            }
+            if self.decoder.is_finished() {
+                if let Some(expected) = self.decoder.get_checksum_from_data()
+                    && self.decoder.get_calculated_checksum() != Some(expected)
+                {
+                    return Err(io::Error::other("zstd frame checksum mismatch"));
+                }
+                self.in_frame = false;
+                continue;
+            }
+            self.decoder
+                .decode_blocks(&mut self.source, BlockDecodingStrategy::UptoBlocks(1))
+                .map_err(io::Error::other)?;
+        }
+    }
+}
+
+/// Read up to four bytes and return them with the number actually read.
+fn read_magic(reader: &mut impl Read) -> io::Result<([u8; 4], usize)> {
+    let mut magic = [0u8; 4];
+    let mut len = 0;
+    while len < magic.len() {
+        match reader.read(&mut magic[len..]) {
+            Ok(0) => break,
+            Ok(n) => len += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok((magic, len))
+}
+
+fn is_zstd_skippable(magic: &[u8; 4]) -> bool {
+    magic[0] & 0xF0 == 0x50 && magic[1..] == [0x2A, 0x4D, 0x18]
+}
+
+/// Decompress `reader` according to its magic bytes: gzip, zstd, or a plain tar.
+fn decompress<'a>(reader: &'a mut dyn Read) -> io::Result<Box<dyn Read + 'a>> {
+    let mut reader = BufReader::with_capacity(64 * 1024, reader);
+    let (magic, len) = read_magic(&mut reader)?;
+    let stream = io::Cursor::new(magic).take(len as u64).chain(reader);
+    Ok(if magic.starts_with(&[0x1F, 0x8B]) {
+        Box::new(MultiGzDecoder::new(stream))
+    } else if magic == [0x28, 0xB5, 0x2F, 0xFD] || is_zstd_skippable(&magic) {
+        Box::new(ZstdReader::new(stream))
+    } else {
+        Box::new(stream)
+    })
+}
+
+/// Call `visit` for every entry of a possibly compressed tar, with its normalized path.
+///
+/// The stream is read to its end, so a truncated or corrupt archive is always an error. Returns
+/// the SHA-256 of the uncompressed tar (the layer's `diff_id`) when `hash` is set.
+fn for_each_tar_entry(
+    reader: &mut dyn Read,
+    budget: &Budget,
+    hash: bool,
+    mut visit: impl FnMut(&str, &mut tar::Entry<'_, TarStream<'_>>) -> Result<()>,
+) -> Result<Option<String>> {
+    let unreadable = |e: io::Error| {
+        WardError::Config(format!(
+            "not a readable tar, tar+gzip or tar+zstd archive: {e}"
+        ))
+    };
+    let mut decompressed = decompress(reader).map_err(unreadable)?;
+    let header_limit = Cell::new(MAX_ENTRY_HEADER_BYTES);
+    let mut archive = tar::Archive::new(TarStream {
+        inner: &mut *decompressed,
+        budget,
+        pos: 0,
+        header_limit: &header_limit,
+        hasher: hash.then(Sha256::new),
+    });
+
+    for entry in archive.entries().map_err(unreadable)? {
+        let mut entry = entry.map_err(unreadable)?;
+        Budget::spend(&budget.entries, 1, "5000000 files").map_err(unreadable)?;
+        // The logical size of a sparse file is not what it occupies in the archive.
+        let stored = if entry.header().entry_type().is_gnu_sparse() {
+            entry.header().entry_size().map_err(unreadable)?
+        } else {
+            entry.size()
+        };
+        header_limit.set(
+            entry
+                .raw_file_position()
+                .saturating_add(stored)
+                .saturating_add(MAX_ENTRY_HEADER_BYTES),
+        );
+        let path = normalize_tar_path(&String::from_utf8_lossy(&entry.path_bytes()));
+        if !path.is_empty() {
+            visit(&path, &mut entry)?;
+        }
+    }
+
+    let mut stream = archive.into_inner();
+    header_limit.set(u64::MAX);
+    io::copy(&mut stream, &mut io::sink()).map_err(unreadable)?;
+    if stream.pos == 0 {
+        return Err(unreadable(io::Error::other("the archive is empty")));
+    }
+    Ok(stream.hasher.map(|h| encode_hex(&h.finalize())))
+}
+
+/// Forward slashes, no leading `/`, and `.`/`..` segments resolved inside the archive root.
 fn normalize_tar_path(raw: &str) -> String {
-    raw.replace('\\', "/")
-        .trim_start_matches("./")
-        .trim_start_matches('/')
-        .to_string()
+    let raw = raw.replace('\\', "/");
+    let mut parts: Vec<&str> = Vec::new();
+    for part in raw.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            _ => parts.push(part),
+        }
+    }
+    parts.join("/")
 }
 
 fn is_interesting_os_file(path: &str) -> bool {
@@ -63,105 +487,471 @@ fn is_candidate_binary_path(path: &str) -> bool {
         || path.starts_with("opt/")
 }
 
-fn apply_whiteouts(files: &mut BTreeMap<String, Vec<u8>>, norm_path: &str) -> bool {
-    let (dir, file_name) = match norm_path.rsplit_once('/') {
-        Some((d, f)) => (d, f),
-        None => ("", norm_path),
-    };
-
-    if file_name == ".wh..wh..opq" {
-        let prefix = if dir.is_empty() {
-            String::new()
-        } else {
-            format!("{dir}/")
-        };
-        files.retain(|k, _| !k.starts_with(&prefix));
-        return true;
-    }
-
-    if let Some(target_name) = file_name.strip_prefix(".wh.") {
-        let target = if dir.is_empty() {
-            target_name.to_string()
-        } else {
-            format!("{dir}/{target_name}")
-        };
-        let dir_prefix = format!("{target}/");
-        files.retain(|k, _| k != &target && !k.starts_with(&dir_prefix));
-        return true;
-    }
-
-    false
+/// RPM databases (SQLite, Berkeley DB and NDB) and the package lists that distroless Azure Linux
+/// images have instead. Ward cannot read any of them.
+fn is_rpm_database(path: &str) -> bool {
+    matches!(
+        path,
+        "var/lib/rpmmanifest/container-manifest-1" | "var/lib/rpmmanifest/container-manifest-2"
+    ) || ["var/lib/rpm/", "usr/lib/sysimage/rpm/", "usr/share/rpm/"]
+        .iter()
+        .filter_map(|dir| path.strip_prefix(dir))
+        .any(|name| matches!(name, "rpmdb.sqlite" | "Packages" | "Packages.db"))
 }
 
-fn apply_layer_tar(
-    layer_bytes: &[u8],
-    parsers: &[Box<dyn LockfileParser>],
-    files: &mut BTreeMap<String, Vec<u8>>,
-) -> Result<()> {
-    let reader: Box<dyn Read> = if is_gzip(layer_bytes) {
-        Box::new(GzDecoder::new(Cursor::new(layer_bytes)))
-    } else {
-        Box::new(Cursor::new(layer_bytes))
+/// Whether `path` belongs to an installed or downloaded third-party package. Lockfiles in there
+/// are often test data and say nothing about what the image runs.
+fn is_in_third_party_package(path: &str) -> bool {
+    let (dirs, _) = path.rsplit_once('/').unwrap_or_default();
+    dirs.split('/')
+        .any(|dir| matches!(dir, "node_modules" | "site-packages" | "dist-packages"))
+        || is_in_source_cache(path)
+}
+
+/// Whether `path` is inside a package unpacked by Cargo (`registry/src/<host>-<hash>/<crate>/`) or
+/// Go (`pkg/mod/<module>@v<version>/`). A project may use the outer folder names itself.
+fn is_in_source_cache(path: &str) -> bool {
+    let (dirs, _) = path.rsplit_once('/').unwrap_or_default();
+    let dirs: Vec<&str> = dirs.split('/').collect();
+    let is_registry = |dir: &str| {
+        dir.rsplit_once('-').is_some_and(|(host, hash)| {
+            !host.is_empty() && hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit())
+        })
     };
+    let is_module = |dir: &&str| {
+        dir.split_once("@v")
+            .is_some_and(|(_, version)| version.starts_with(|c: char| c.is_ascii_digit()))
+    };
+    let in_module = dirs
+        .windows(2)
+        .position(|pair| pair == ["pkg", "mod"])
+        .is_some_and(|i| dirs[i + 2..].iter().any(is_module));
+    in_module
+        || dirs
+            .windows(4)
+            .any(|w| w[..2] == ["registry", "src"] && is_registry(w[2]))
+}
 
-    let mut installed_seen = 0usize;
-    let mut archive = tar::Archive::new(reader);
-    let entries = archive
-        .entries()
-        .map_err(|e| WardError::Config(format!("Failed to read container layer tar: {e}")))?;
-
-    for entry in entries {
-        let Ok(mut entry) = entry else {
-            continue;
-        };
-        let Ok(raw_path) = entry.path() else {
-            continue;
-        };
-        let norm = normalize_tar_path(&raw_path.to_string_lossy());
-        if norm.is_empty() {
-            continue;
-        }
-        if apply_whiteouts(files, &norm) {
-            continue;
-        }
-        if !entry.header().entry_type().is_file() {
-            continue;
-        }
-        let size = entry.size();
-        let path_ref = Path::new(&norm);
-        let is_lockfile = parsers.iter().any(|p| p.matches(path_ref));
-        let is_os = is_interesting_os_file(&norm);
-        let is_installed =
-            installed_seen < MAX_INSTALLED_PACKAGES && installed_kind(&norm).is_some();
-        let is_bin = is_candidate_binary_path(&norm);
-
-        if (is_lockfile || is_os || is_installed) && size <= MAX_TEXT_FILE_BYTES {
-            let mut buf = Vec::new();
-            if entry.read_to_end(&mut buf).is_ok() {
-                if is_installed {
-                    installed_seen += 1;
-                }
-                files.insert(norm, buf);
+/// Whether installed-package metadata at `path` describes a package the image can load, and not
+/// test data of a project or another package. pnpm, Bun, Deno and Yarn keep packages one level deeper, in
+/// `node_modules/.pnpm/<id>/node_modules/<name>`.
+fn is_installed_package(kind: InstalledKind, path: &str) -> bool {
+    if is_in_source_cache(path) {
+        return false;
+    }
+    let dirs: Vec<&str> = parent_dir(path).split('/').collect();
+    let first = dirs.iter().position(|dir| *dir == "node_modules");
+    let mut rest = match (kind, first) {
+        (InstalledKind::PythonMetadata, first) => return first.is_none(),
+        (InstalledKind::NpmPackageJson, None) => return false,
+        (InstalledKind::NpmPackageJson, Some(first)) => {
+            // nvm, for example, ships an empty `test/.../node_modules/foo/package.json`.
+            let is_test_data = |dir: &&str| {
+                matches!(
+                    *dir,
+                    "test" | "tests" | "__tests__" | "fixtures" | "mocks" | "__mocks__"
+                )
+            };
+            if dirs[..first].iter().any(is_test_data) {
+                return false;
             }
-        } else if is_bin && size <= MAX_BINARY_FILE_BYTES {
-            let mut buf = Vec::new();
-            if entry.read_to_end(&mut buf).is_ok() && is_executable_magic(&buf) {
-                files.insert(norm, buf);
-            }
-        } else if is_bin && size > MAX_BINARY_FILE_BYTES && size <= MAX_BINARY_STREAM_BYTES {
-            // Large (typically Go) binaries: keep only a compact BuildInfo summary, and never
-            // stream through large files that do not start with executable magic.
-            let mut head = [0u8; 4];
-            if entry.read_exact(&mut head).is_ok()
-                && is_executable_magic(&head)
-                && let Ok(Some(blob)) =
-                    go_buildinfo_blob_from_reader(head.as_slice().chain(&mut entry))
+            &dirs[first..]
+        }
+    };
+    while let ["node_modules", name, tail @ ..] = rest {
+        rest = match tail {
+            [_, tail @ ..]
+                if name.starts_with('@')
+                    || matches!(*name, ".pnpm" | ".bun" | ".deno" | ".store") =>
             {
-                files.insert(norm, blob);
+                tail
             }
+            tail => tail,
+        };
+    }
+    rest.is_empty()
+}
+
+fn file_name(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+fn parent_dir(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |(dir, _)| dir)
+}
+
+/// Parsers for a lockfile in an image. The `npm-shrinkwrap.json` a package was published with is
+/// not one: its `node_modules` directory shows what is installed.
+fn image_parsers<'a>(
+    parsers: &'a [Box<dyn LockfileParser>],
+    path: &str,
+) -> Vec<&'a dyn LockfileParser> {
+    if file_name(path) == "npm-shrinkwrap.json" && is_in_third_party_package(path) {
+        return Vec::new();
+    }
+    matching_parsers(parsers, Path::new(path))
+}
+
+/// How a relevant file of a layer is read.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FileKind {
+    Text,
+    Binary,
+    Unsupported,
+}
+
+fn file_kind(path: &str, parsers: &[Box<dyn LockfileParser>]) -> Option<FileKind> {
+    if is_interesting_os_file(path)
+        || installed_kind(path).is_some()
+        || !image_parsers(parsers, path).is_empty()
+    {
+        return Some(FileKind::Text);
+    }
+    let name = file_name(path);
+    let unsupported = UNSUPPORTED_LOCKFILES
+        .iter()
+        .any(|(known, _)| *known == name);
+    if is_rpm_database(path) || unsupported || name == "npm-shrinkwrap.json" {
+        return Some(FileKind::Unsupported);
+    }
+    is_candidate_binary_path(path).then_some(FileKind::Binary)
+}
+
+/// A path removed from the lower layers.
+struct Whiteout {
+    path: String,
+    /// Keep `path` itself and remove only what it contains.
+    opaque: bool,
+}
+
+/// Parse a `.wh.` marker entry.
+fn parse_whiteout(path: &str) -> Option<Whiteout> {
+    let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
+    let target = name.strip_prefix(".wh.").filter(|t| !t.is_empty())?;
+    if target == ".wh..opq" {
+        return Some(Whiteout {
+            path: dir.to_string(),
+            opaque: true,
+        });
+    }
+    Some(Whiteout {
+        path: if dir.is_empty() {
+            target.to_string()
+        } else {
+            format!("{dir}/{target}")
+        },
+        opaque: false,
+    })
+}
+
+/// Content of a layer file that matters for the SBOM.
+enum LayerFile {
+    /// Lockfile, package database or installed package metadata.
+    Text(Vec<u8>),
+    /// Components found in an executable, which is not kept itself.
+    Binary(Vec<Component>),
+    /// Package data Ward does not read, because of its format or its place.
+    Unsupported,
+    /// Hard link to a file whose content was not kept when the link was read.
+    Link { target: String, kind: FileKind },
+}
+
+/// Changes one layer makes to the image filesystem.
+#[derive(Default)]
+struct LayerDelta {
+    whiteouts: Vec<Whiteout>,
+    /// `None` marks a path that replaces a file of a lower layer with irrelevant content.
+    files: BTreeMap<String, Option<LayerFile>>,
+}
+
+impl LayerDelta {
+    fn has_open_links(&self) -> bool {
+        self.files
+            .values()
+            .any(|file| matches!(file, Some(LayerFile::Link { .. })))
+    }
+
+    /// Read the layer again for the targets of hard links that were not kept the first time.
+    ///
+    /// Links whose target is not in front of them in this layer stay as they are.
+    fn resolve_links(&mut self, reader: &mut dyn Read, budget: &Budget) -> Result<()> {
+        // Whether a lockfile, and not only an executable, points to each target.
+        let mut wanted: HashMap<String, bool> = HashMap::new();
+        for file in self.files.values() {
+            if let Some(LayerFile::Link { target, kind }) = file {
+                *wanted.entry(target.clone()).or_default() |= *kind == FileKind::Text;
+            }
+        }
+        // `None` marks a symbolic link, device or pipe.
+        let mut targets: HashMap<String, Option<Option<LayerFile>>> = HashMap::new();
+        let mut inspected = Inspected::default();
+        for_each_tar_entry(reader, budget, false, |path, entry| {
+            if let Some(linked) = hard_link_target(entry) {
+                let Some(slot) = self.files.get_mut(path) else {
+                    return Ok(());
+                };
+                let kind = match slot {
+                    Some(LayerFile::Link { target, kind }) if *target == linked => *kind,
+                    _ => return Ok(()),
+                };
+                match targets.get(&linked) {
+                    Some(Some(content)) => {
+                        if let Some(content) =
+                            linked_content(&linked, content, kind, &mut inspected, budget)?
+                        {
+                            *slot = content;
+                        }
+                    }
+                    // Ignored like the first name of the same symbolic link, device or pipe.
+                    Some(None) => {
+                        self.files.remove(path);
+                    }
+                    None => {}
+                }
+            } else if let Some(&is_text) = wanted.get(path) {
+                let entry_type = entry.header().entry_type();
+                let content = if is_regular_file(entry_type) {
+                    Some(read_layer_file(path, entry, is_text, budget)?)
+                } else if entry_type.is_dir() {
+                    return Ok(());
+                } else {
+                    None
+                };
+                inspected.remove(path);
+                targets.insert(path.to_string(), content);
+            }
+            Ok(())
+        })?;
+        Ok(())
+    }
+}
+
+fn is_regular_file(kind: tar::EntryType) -> bool {
+    kind.is_file() || kind.is_contiguous() || kind.is_gnu_sparse()
+}
+
+fn hard_link_target(entry: &tar::Entry<'_, TarStream<'_>>) -> Option<String> {
+    if !entry.header().entry_type().is_hard_link() {
+        return None;
+    }
+    let target = entry.link_name_bytes()?;
+    Some(normalize_tar_path(&String::from_utf8_lossy(&target)))
+}
+
+/// Components of text files that executables are linked to, by path; `None` for no executable.
+type Inspected = HashMap<String, Option<Vec<Component>>>;
+
+/// What a hard link of `kind` to `target` with `content` holds; `None` when `content` was not read
+/// in a way that answers it.
+fn linked_content(
+    target: &str,
+    content: &Option<LayerFile>,
+    kind: FileKind,
+    inspected: &mut Inspected,
+    budget: &Budget,
+) -> io::Result<Option<Option<LayerFile>>> {
+    Ok(match (content, kind) {
+        (Some(LayerFile::Text(bytes)), FileKind::Text) => {
+            budget.retain("", bytes.len() as u64)?;
+            Some(Some(LayerFile::Text(bytes.clone())))
+        }
+        (Some(LayerFile::Text(bytes)), FileKind::Binary) => {
+            if !inspected.contains_key(target) {
+                let found = is_executable_magic(bytes).then(|| inspect_binary_bytes(bytes));
+                budget.retain(
+                    target,
+                    components_size(found.as_deref().unwrap_or_default()),
+                )?;
+                inspected.insert(target.to_string(), found);
+            }
+            let components = inspected.get(target).and_then(Option::as_ref);
+            budget.retain("", components.map_or(0, |c| components_size(c)))?;
+            Some(components.cloned().map(LayerFile::Binary))
+        }
+        (Some(LayerFile::Binary(components)), FileKind::Binary) => {
+            budget.retain("", components_size(components))?;
+            Some(Some(LayerFile::Binary(components.clone())))
+        }
+        (None, FileKind::Binary) => Some(None),
+        _ => None,
+    })
+}
+
+/// Approximate memory held by `components`, including their strings.
+fn components_size(components: &[Component]) -> u64 {
+    const ALLOCATION: usize = 16;
+    // A map allocates nodes with room for 11 entries, however few it holds.
+    const MAP_NODE: usize = 11 * 2 * size_of::<String>();
+    let text = |s: &String| s.len() + ALLOCATION;
+    let optional = |s: &Option<String>| s.as_ref().map_or(0, text);
+    let list = |l: &[String]| {
+        l.iter()
+            .map(|s| size_of::<String>() + text(s))
+            .sum::<usize>()
+    };
+    let map = |m: &BTreeMap<String, String>| {
+        m.len().div_ceil(11) * MAP_NODE + m.iter().map(|(k, v)| text(k) + text(v)).sum::<usize>()
+    };
+    let heap: usize = components
+        .iter()
+        .map(|c| {
+            text(&c.component_type)
+                + text(&c.name)
+                + [&c.bom_ref, &c.version, &c.purl, &c.skipped_reason]
+                    .into_iter()
+                    .map(optional)
+                    .sum::<usize>()
+                + list(&c.licenses)
+                + list(&c.dependencies)
+                + map(&c.hashes)
+                + map(&c.properties)
+        })
+        .sum();
+    (size_of_val(components) + heap) as u64
+}
+
+/// Read the relevant files of one layer from its (possibly compressed) tar.
+///
+/// Returns the layer with its uncompressed SHA-256 when `hash` is set.
+fn read_layer(
+    reader: &mut dyn Read,
+    parsers: &[Box<dyn LockfileParser>],
+    budget: &Budget,
+    hash: bool,
+) -> Result<(LayerDelta, Option<String>)> {
+    let mut layer = LayerDelta::default();
+    let mut inspected = Inspected::default();
+    let diff_id = for_each_tar_entry(reader, budget, hash, |path, entry| {
+        if let Some(whiteout) = parse_whiteout(path) {
+            budget.retain(path, 0)?;
+            layer.whiteouts.push(whiteout);
+            return Ok(());
+        }
+        let link = hard_link_target(entry);
+        if link.is_none() && !is_regular_file(entry.header().entry_type()) {
+            return Ok(());
+        }
+        let Some(kind) = file_kind(path, parsers) else {
+            return Ok(());
+        };
+        let content = if kind == FileKind::Unsupported {
+            (link.is_some() || entry.size() > 0).then_some(LayerFile::Unsupported)
+        } else if let Some(target) = link {
+            let known = match layer.files.get(&target) {
+                Some(content) => linked_content(&target, content, kind, &mut inspected, budget)?,
+                None => None,
+            };
+            known.unwrap_or(Some(LayerFile::Link { target, kind }))
+        } else {
+            let is_text = kind == FileKind::Text;
+            read_layer_file(path, entry, is_text, budget).map_err(|e| match e {
+                WardError::Io(e) => WardError::Config(format!("cannot read {path}: {e}")),
+                other => other,
+            })?
+        };
+        budget.retain(path, 0)?;
+        inspected.remove(path);
+        layer.files.insert(path.to_string(), content);
+        Ok(())
+    })?;
+    Ok((layer, diff_id))
+}
+
+fn read_layer_file(
+    path: &str,
+    entry: &mut tar::Entry<'_, TarStream<'_>>,
+    is_text: bool,
+    budget: &Budget,
+) -> Result<Option<LayerFile>> {
+    let size = entry.size();
+    if is_text {
+        if size > MAX_TEXT_FILE_BYTES {
+            return Err(WardError::Config(format!(
+                "{path} is larger than {MAX_TEXT_FILE_BYTES} bytes"
+            )));
+        }
+        budget.retain("", size)?;
+        let mut bytes = Vec::new();
+        entry.read_to_end(&mut bytes)?;
+        return Ok(Some(LayerFile::Text(bytes)));
+    }
+
+    let (head, len) = read_magic(entry)?;
+    if len < head.len() || !is_executable_magic(&head) {
+        return Ok(None);
+    }
+    if size > MAX_IMAGE_BYTES {
+        return Err(WardError::Config(format!(
+            "{path} is larger than {MAX_IMAGE_BYTES} bytes"
+        )));
+    }
+    let mut reader = head.as_slice().chain(entry);
+    // Large (typically Go) binaries are streamed for a compact BuildInfo summary.
+    let bytes = if size <= MAX_BINARY_FILE_BYTES {
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes)?;
+        Some(bytes)
+    } else {
+        go_buildinfo_blob_from_reader(reader)?
+    };
+    let components = bytes.map_or_else(Vec::new, |b| inspect_binary_bytes(&b));
+    budget.retain("", components_size(&components))?;
+    Ok(Some(LayerFile::Binary(components)))
+}
+
+/// Stack layers from the lowest to the highest and return the visible files.
+///
+/// The content of a lower file is analyzed again for each link to it, so each one counts against
+/// `budget`.
+fn merge_layers<'a>(
+    layers: impl IntoIterator<Item = &'a LayerDelta>,
+    budget: &Budget,
+) -> io::Result<BTreeMap<&'a str, &'a LayerFile>> {
+    let mut files: BTreeMap<&str, &LayerFile> = BTreeMap::new();
+    for layer in layers {
+        for whiteout in &layer.whiteouts {
+            let prefix = if whiteout.path.is_empty() {
+                String::new()
+            } else {
+                format!("{}/", whiteout.path)
+            };
+            let hidden: Vec<&str> = files
+                .range::<str, _>((Bound::Included(prefix.as_str()), Bound::Unbounded))
+                .map(|(path, _)| *path)
+                .take_while(|path| path.starts_with(&prefix))
+                .collect();
+            for path in hidden {
+                files.remove(path);
+            }
+            if !whiteout.opaque {
+                files.remove(whiteout.path.as_str());
+            }
+        }
+        for (path, file) in &layer.files {
+            let file = match file {
+                Some(LayerFile::Link { target, kind }) => {
+                    // The target may come from a lower layer.
+                    match (files.get(target.as_str()).copied(), kind) {
+                        (Some(lower @ LayerFile::Text(bytes)), FileKind::Text) => {
+                            budget.retain("", bytes.len() as u64)?;
+                            Some(lower)
+                        }
+                        (Some(lower @ LayerFile::Binary(components)), FileKind::Binary) => {
+                            budget.retain("", components_size(components))?;
+                            Some(lower)
+                        }
+                        _ => file.as_ref(),
+                    }
+                }
+                other => other.as_ref(),
+            };
+            match file {
+                Some(file) => files.insert(path, file),
+                None => files.remove(path.as_str()),
+            };
         }
     }
-    Ok(())
+    Ok(files)
 }
 
 fn detect_os_version(os_release: &str) -> Option<String> {
@@ -205,14 +995,21 @@ pub fn split_image_name_version(raw: &str) -> (String, Option<String>) {
 fn analyze_layer_files(
     image_name: &str,
     image_version: Option<&str>,
-    files: &BTreeMap<String, Vec<u8>>,
+    files: &BTreeMap<&str, &LayerFile>,
     parsers: &[Box<dyn LockfileParser>],
 ) -> SbomDocument {
-    let os_release_text = files
-        .get("etc/os-release")
-        .or_else(|| files.get("usr/lib/os-release"))
-        .and_then(|b| std::str::from_utf8(b).ok());
+    let os_release_text = ["etc/os-release", "usr/lib/os-release"]
+        .iter()
+        .find_map(|path| match files.get(path) {
+            Some(LayerFile::Text(bytes)) => std::str::from_utf8(bytes).ok(),
+            _ => None,
+        });
     let distro = os_release_text.and_then(detect_os_distro);
+    // A release only means something for a named distribution.
+    let release = distro
+        .as_ref()
+        .and(os_release_text)
+        .and_then(detect_os_version);
     let resolved_version = image_version
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -220,49 +1017,128 @@ fn analyze_layer_files(
         .or_else(|| os_release_text.and_then(detect_os_version));
 
     let mut raw_components: Vec<Component> = Vec::new();
+    let mut unread_inputs: Vec<UnreadInput> = Vec::new();
+    let mut unsupported: Vec<&str> = Vec::new();
+    let mut rpm_databases: Vec<String> = Vec::new();
+    let mut damaged_packages: Vec<String> = Vec::new();
+    // Ecosystems locked by a file directly inside each directory.
+    let mut locked: HashSet<(&str, &str)> = HashSet::new();
 
-    for (path, bytes) in files {
-        if path == "var/lib/dpkg/status" || path.starts_with("var/lib/dpkg/status.d/") {
-            if let Ok(text) = std::str::from_utf8(bytes) {
-                raw_components.extend(parse_dpkg_status(
-                    text,
-                    distro.as_deref().unwrap_or("debian"),
-                ));
+    for (path, file) in files {
+        let bytes = match file {
+            LayerFile::Binary(components) => {
+                raw_components.extend(components.iter().cloned());
+                continue;
             }
-            continue;
-        }
-        if path == "lib/apk/db/installed" {
-            if let Ok(text) = std::str::from_utf8(bytes) {
-                raw_components.extend(parse_apk_installed(
-                    text,
-                    distro.as_deref().unwrap_or("alpine"),
-                ));
+            LayerFile::Unsupported if is_rpm_database(path) => {
+                rpm_databases.push((*path).to_string());
+                continue;
             }
-            continue;
-        }
-
+            LayerFile::Unsupported => {
+                unsupported.push(path);
+                continue;
+            }
+            LayerFile::Link { target, .. } => {
+                let reason = format!("hard link to {target}, which is missing from its layer");
+                unread_inputs.push(UnreadInput::new(path, &reason));
+                continue;
+            }
+            LayerFile::Text(bytes) => bytes,
+        };
+        // Package metadata is not always valid UTF-8, and one bad byte must not hide it.
+        let input = check_input(file_name(path), bytes);
         if let Some(kind) = installed_kind(path) {
-            if let Ok(text) = std::str::from_utf8(bytes)
-                && let Some(comp) = parse_installed(kind, text)
-            {
-                raw_components.push(comp);
+            let installed = parse_installed(kind, &input.text);
+            // Not every such file is a package, so only damaged ones are worth a word.
+            let problem = match &installed {
+                Some(component) => find_undecodable(std::slice::from_ref(component)),
+                None => input.problem,
+            };
+            match problem {
+                Some(reason) if is_installed_package(kind, path) => {
+                    unread_inputs.push(UnreadInput::new(path, &reason));
+                }
+                Some(_) => damaged_packages.push((*path).to_string()),
+                None => {}
             }
+            raw_components.extend(installed);
             continue;
         }
 
-        let path_ref = Path::new(path);
-        let mut matched_parser = false;
-        for parser in parsers {
-            if parser.matches(path_ref) {
-                matched_parser = true;
-                if let Ok(text) = std::str::from_utf8(bytes) {
-                    raw_components.extend(parser.parse(text));
-                }
+        let start = raw_components.len();
+        if *path == "var/lib/dpkg/status" || path.starts_with("var/lib/dpkg/status.d/") {
+            raw_components.extend(parse_dpkg_status_for_release(
+                &input.text,
+                distro.as_deref().unwrap_or("debian"),
+                release.as_deref(),
+            ));
+        } else if *path == "lib/apk/db/installed" {
+            raw_components.extend(parse_apk_installed_for_release(
+                &input.text,
+                distro.as_deref().unwrap_or("alpine"),
+                release.as_deref(),
+            ));
+        } else {
+            let matching = image_parsers(parsers, path);
+            if matching.is_empty() {
+                continue;
+            }
+            for parser in matching {
+                locked.insert((parent_dir(path), parser.ecosystem()));
+                raw_components.extend(parser.parse(&input.text));
             }
         }
+        if let Some(reason) = input
+            .problem
+            .or_else(|| find_undecodable(&raw_components[start..]))
+        {
+            if is_in_third_party_package(path) {
+                damaged_packages.push((*path).to_string());
+            } else {
+                unread_inputs.push(UnreadInput::new(path, &reason));
+            }
+        }
+    }
 
-        if !matched_parser && is_executable_magic(bytes) {
-            raw_components.extend(inspect_binary_bytes(bytes));
+    let (ignored, unsupported): (Vec<String>, Vec<String>) = unsupported
+        .into_iter()
+        // Next to a supported lockfile it is only a second copy of the same tree.
+        .filter(|path| {
+            !UNSUPPORTED_LOCKFILES.iter().any(|(name, ecosystem)| {
+                *name == file_name(path) && locked.contains(&(parent_dir(path), *ecosystem))
+            })
+        })
+        .map(ToString::to_string)
+        .partition(|path| is_in_third_party_package(path));
+    // The `node_modules` next to a lockfile shows what is installed.
+    let ignored: Vec<String> = ignored
+        .into_iter()
+        .filter(|path| {
+            let modules = format!("{}/node_modules/", parent_dir(path));
+            files
+                .range::<str, _>((Bound::Included(modules.as_str()), Bound::Unbounded))
+                .next()
+                .is_none_or(|(next, _)| !next.starts_with(&modules))
+        })
+        .collect();
+    let mut warnings = Vec::new();
+    for (files, what) in [
+        (
+            &rpm_databases,
+            "RPM packages not checked, Ward cannot read the RPM database or manifest",
+        ),
+        (
+            &unsupported,
+            "Dependencies not checked, lockfile format not supported",
+        ),
+        (&ignored, "Lockfiles inside third-party packages not read"),
+        (
+            &damaged_packages,
+            "Damaged files inside third-party packages not read",
+        ),
+    ] {
+        if !files.is_empty() {
+            warnings.push(format!("{what}: {}.", list_files(files)));
         }
     }
 
@@ -284,6 +1160,9 @@ fn analyze_layer_files(
             lifecycle: Some("post-build".to_string()),
         },
         components,
+        unread_inputs,
+        unread_rpm_databases: rpm_databases,
+        warnings,
         ..SbomDocument::default()
     }
 }
@@ -302,44 +1181,139 @@ pub fn is_oci_layout_dir(path: &Path) -> bool {
     path.is_dir() && path.join("oci-layout").is_file() && path.join("index.json").is_file()
 }
 
-/// Scan a Docker `save` archive (`.tar` / `.tar.gz`) into an [`SbomDocument`].
-pub fn scan_docker_tar(path: &Path, parsers: &[Box<dyn LockfileParser>]) -> Result<SbomDocument> {
-    let raw_bytes = fs::read(path)?;
-    let reader: Box<dyn Read> = if is_gzip(&raw_bytes) {
-        Box::new(GzDecoder::new(Cursor::new(&raw_bytes)))
-    } else {
-        Box::new(Cursor::new(&raw_bytes))
-    };
+/// What the first pass over a `docker save` archive finds.
+#[derive(Default)]
+struct DockerArchiveIndex {
+    manifest: Option<Vec<u8>>,
+    /// Link entries, with the path they point to. Docker and Podman link repeated layers.
+    links: HashMap<String, String>,
+    has_oci_layout: bool,
+    has_oci_index: bool,
+}
 
-    let mut outer = tar::Archive::new(reader);
-    let mut entries_map: HashMap<String, Vec<u8>> = HashMap::new();
-    for entry in outer
-        .entries()
-        .map_err(|e| WardError::Config(format!("Failed to read image archive: {e}")))?
-    {
-        let Ok(mut entry) = entry else {
-            continue;
-        };
-        if !entry.header().entry_type().is_file() {
-            continue;
-        }
-        let Ok(p) = entry.path() else {
-            continue;
-        };
-        let norm = normalize_tar_path(&p.to_string_lossy());
-        let mut buf = Vec::new();
-        if entry.read_to_end(&mut buf).is_ok() {
-            entries_map.insert(norm, buf);
-        }
+impl DockerArchiveIndex {
+    fn read(path: &Path) -> Result<Self> {
+        let budget = Budget::new();
+        let mut index = Self::default();
+        for_each_tar_entry(&mut fs::File::open(path)?, &budget, false, |path, entry| {
+            let kind = entry.header().entry_type();
+            if kind.is_file() {
+                index.links.remove(path);
+                match path {
+                    "manifest.json" => {
+                        index.manifest = Some(read_document(entry, "manifest.json")?);
+                    }
+                    "oci-layout" => index.has_oci_layout = true,
+                    "index.json" => index.has_oci_index = true,
+                    _ => {}
+                }
+            } else if (kind.is_symlink() || kind.is_hard_link())
+                && let Some(target) = entry.link_name_bytes()
+            {
+                let target = String::from_utf8_lossy(&target);
+                let target = match path.rsplit_once('/') {
+                    Some((dir, _)) if kind.is_symlink() && !target.starts_with('/') => {
+                        normalize_tar_path(&format!("{dir}/{target}"))
+                    }
+                    _ => normalize_tar_path(&target),
+                };
+                budget.retain(path, target.len() as u64)?;
+                index.links.insert(path.to_string(), target);
+            }
+            Ok(())
+        })?;
+        Ok(index)
     }
 
-    let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    /// Path of the regular file that `name`, as written in `manifest.json`, refers to.
+    fn resolve(&self, name: &str) -> Result<String> {
+        let mut path = normalize_tar_path(name);
+        for _ in 0..MAX_LINK_HOPS {
+            match self.links.get(&path) {
+                Some(target) => path.clone_from(target),
+                None => return Ok(path),
+            }
+        }
+        Err(WardError::Config(format!(
+            "Image archive has too many links behind {name}"
+        )))
+    }
+}
+
+/// Check the uncompressed layers of a `docker save` archive against the `diff_ids` of its config.
+fn verify_diff_ids(config: &[u8], names: &[&str], actual: &[Option<&str>]) -> Result<()> {
+    let config: Value = serde_json::from_slice(config)?;
+    let expected = config
+        .get("rootfs")
+        .and_then(|r| r.get("diff_ids"))
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    if expected.len() != names.len() {
+        return Err(WardError::Config(format!(
+            "Image archive lists {} layers but its config declares {}",
+            names.len(),
+            expected.len()
+        )));
+    }
+    for ((name, expected), actual) in names.iter().zip(expected).zip(actual) {
+        let expected = BlobDigest::parse(expected.as_str().unwrap_or_default())?;
+        if expected.algorithm != "sha256" || Some(expected.hex.as_str()) != *actual {
+            return Err(WardError::Config(format!(
+                "Container layer {name} does not match the digest {expected} in the image config"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn layer_error(name: &dyn std::fmt::Display, err: &WardError) -> WardError {
+    WardError::Config(format!("Cannot read container layer {name}: {err}"))
+}
+
+/// Scan a Docker `save` archive (`.tar` / `.tar.gz`) into an [`SbomDocument`].
+///
+/// A tar without a Docker `manifest.json` is scanned as a single root filesystem. The archive is
+/// streamed twice, first for the manifest and then for the layers it names; anything else in it is
+/// skipped. When the manifest names an image config, layers must match its `diff_ids`.
+///
+/// # Errors
+///
+/// Returns an error when the archive or any layer is missing, corrupt, in an unsupported format,
+/// or larger than the scan limits (64 GiB decompressed, 5 million files, 1 GiB of package
+/// metadata).
+pub fn scan_docker_tar(path: &Path, parsers: &[Box<dyn LockfileParser>]) -> Result<SbomDocument> {
+    let archive_error = |e: WardError| {
+        WardError::Config(format!("Cannot read image archive {}: {e}", path.display()))
+    };
+    let index = DockerArchiveIndex::read(path).map_err(archive_error)?;
+    let manifest: Option<Value> = index
+        .manifest
+        .as_deref()
+        .map(serde_json::from_slice)
+        .transpose()?
+        // Any project may have a `manifest.json`; Docker's is an array.
+        .filter(Value::is_array);
+
+    let budget = Budget::new();
+    let mut layers: Vec<LayerDelta> = Vec::new();
+    let mut order: Vec<usize> = Vec::new();
     let mut image_name: Option<String> = None;
     let mut image_version: Option<String> = None;
+    let mut warnings: Vec<String> = Vec::new();
 
-    if let Some(manifest_bytes) = entries_map.get("manifest.json") {
-        let manifest: Value = serde_json::from_slice(manifest_bytes)?;
-        let first = manifest.as_array().and_then(|arr| arr.first());
+    if let Some(manifest) = &manifest {
+        let first = manifest.get(0);
+        let content = |item: &Value| (item.get("Config").cloned(), item.get("Layers").cloned());
+        let images = manifest.as_array().map_or(&[][..], Vec::as_slice);
+        let others = images
+            .iter()
+            .filter(|item| first.is_some_and(|f| content(f) != content(item)))
+            .count();
+        if others > 0 {
+            warnings.push(format!(
+                "The archive holds several images: only the first was scanned, {others} other(s) were not."
+            ));
+        }
         if let Some(repo_tag) = first
             .and_then(|item| item.get("RepoTags"))
             .and_then(Value::as_array)
@@ -371,23 +1345,111 @@ pub fn scan_docker_tar(path: &Path, parsers: &[Box<dyn LockfileParser>]) -> Resu
                 });
             }
         }
-        let layers = first
-            .and_then(|item| item.get("Layers"))
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
+        let names: Vec<&str> = match first.and_then(|item| item.get("Layers")) {
+            // Docker writes `null` for an image without layers.
+            Some(Value::Null) => Some(Vec::new()),
+            Some(Value::Array(names)) => names.iter().map(Value::as_str).collect(),
+            _ => None,
+        }
+        .filter(|names| names.len() <= MAX_LAYERS)
+        .ok_or_else(|| {
+            WardError::Config("Image archive manifest.json has no valid layer list.".to_string())
+        })?;
+        let config_name = first
+            .and_then(|item| item.get("Config"))
+            .and_then(Value::as_str)
+            .filter(|name| !name.is_empty());
 
-        for layer_val in layers {
-            if let Some(layer_path) = layer_val.as_str() {
-                let norm = normalize_tar_path(layer_path);
-                if let Some(layer_bytes) = entries_map.get(&norm) {
-                    apply_layer_tar(layer_bytes, parsers, &mut files)?;
+        let paths = names
+            .iter()
+            .map(|name| index.resolve(name))
+            .collect::<Result<Vec<_>>>()?;
+        let wanted: HashSet<&str> = paths.iter().map(String::as_str).collect();
+        let config_path = config_name.map(|name| index.resolve(name)).transpose()?;
+        let mut config: Option<Vec<u8>> = None;
+        let mut found: HashMap<String, (LayerDelta, Option<String>)> = HashMap::new();
+        for_each_tar_entry(
+            &mut fs::File::open(path)?,
+            &Budget::new(),
+            false,
+            |path, entry| {
+                if !entry.header().entry_type().is_file() {
+                    return Ok(());
                 }
+                if config_path.as_deref() == Some(path) {
+                    config = Some(read_document(&mut *entry, "the image config")?);
+                } else if wanted.contains(path) {
+                    let layer = read_layer(entry, parsers, &budget, config_path.is_some())
+                        .map_err(|e| layer_error(&path, &e))?;
+                    found.insert(path.to_string(), layer);
+                }
+                Ok(())
+            },
+        )
+        .map_err(archive_error)?;
+
+        if found.values().any(|(layer, _)| layer.has_open_links()) {
+            let budget = budget.for_second_pass();
+            for_each_tar_entry(
+                &mut fs::File::open(path)?,
+                &Budget::new(),
+                false,
+                |path, entry| {
+                    if entry.header().entry_type().is_file()
+                        && let Some((layer, _)) = found.get_mut(path)
+                        && layer.has_open_links()
+                    {
+                        layer
+                            .resolve_links(entry, &budget)
+                            .map_err(|e| layer_error(&path, &e))?;
+                    }
+                    Ok(())
+                },
+            )
+            .map_err(archive_error)?;
+        }
+
+        for (name, path) in names.iter().zip(&paths) {
+            if !found.contains_key(path) {
+                return Err(WardError::Config(format!(
+                    "Container layer {name} is listed in manifest.json but {path} is missing from the archive"
+                )));
             }
         }
+        if let Some(name) = config_name {
+            let config = config.ok_or_else(|| {
+                WardError::Config(format!("Image config {name} is missing from the archive"))
+            })?;
+            let diff_ids: Vec<Option<&str>> = paths
+                .iter()
+                .map(|p| found.get(p).and_then(|(_, id)| id.as_deref()))
+                .collect();
+            verify_diff_ids(&config, &names, &diff_ids)?;
+        }
+        let mut positions: HashMap<&str, usize> = HashMap::new();
+        for path in &paths {
+            if let Some((layer, _)) = found.remove(path) {
+                positions.insert(path, layers.len());
+                layers.push(layer);
+            }
+            order.extend(positions.get(path.as_str()));
+        }
+    } else if index.has_oci_layout && index.has_oci_index {
+        return Err(WardError::Config(format!(
+            "{} is an archived OCI image layout: extract it and scan the directory",
+            path.display()
+        )));
     } else {
         // Fallback: treat the tarball itself as a single rootfs layer.
-        apply_layer_tar(&raw_bytes, parsers, &mut files)?;
+        let (mut layer, _) = read_layer(&mut fs::File::open(path)?, parsers, &budget, false)
+            .map_err(archive_error)?;
+        if layer.has_open_links() {
+            layer
+                .resolve_links(&mut fs::File::open(path)?, &budget.for_second_pass())
+                .map_err(archive_error)?;
+        }
+        layers.push(layer);
+        order.push(0);
     }
 
     let fallback_name = path
@@ -396,67 +1458,328 @@ pub fn scan_docker_tar(path: &Path, parsers: &[Box<dyn LockfileParser>]) -> Resu
         .unwrap_or("container.tar")
         .to_string();
     let final_name = image_name.unwrap_or(fallback_name);
-    Ok(analyze_layer_files(
+    let mut document = analyze_layer_files(
         &final_name,
         image_version.as_deref(),
-        &files,
+        &merge_layers(order.iter().map(|&i| &layers[i]), &budget)?,
+        parsers,
+    );
+    document.warnings.extend(warnings);
+    Ok(document)
+}
+
+/// Where the documents and layers of an OCI image are read from.
+trait BlobSource {
+    /// Open an index or manifest by digest or, in a registry, by tag.
+    fn open_manifest(&mut self, reference: &str) -> Result<Box<dyn Read>>;
+    /// Whether the index or manifest is there. Only a local copy may lack one its index lists.
+    fn has_manifest(&self, _digest: &str) -> bool {
+        true
+    }
+    /// Open a layer blob.
+    fn open_layer(&mut self, layer: &Descriptor) -> Result<Box<dyn Read>>;
+}
+
+/// Blobs of an OCI Image Layout directory.
+struct LayoutBlobs<'a> {
+    dir: &'a Path,
+}
+
+impl LayoutBlobs<'_> {
+    fn path(&self, digest: &BlobDigest) -> PathBuf {
+        self.dir
+            .join("blobs")
+            .join(digest.algorithm)
+            .join(&digest.hex)
+    }
+
+    fn open(&self, digest: &BlobDigest) -> Result<Box<dyn Read>> {
+        open_regular_file(self.path(digest))
+    }
+}
+
+impl BlobSource for LayoutBlobs<'_> {
+    fn open_manifest(&mut self, reference: &str) -> Result<Box<dyn Read>> {
+        self.open(&BlobDigest::parse(reference)?)
+    }
+
+    fn has_manifest(&self, digest: &str) -> bool {
+        // Anything but a missing file is left to `open_manifest`, which says what is wrong.
+        BlobDigest::parse(digest).map_or(true, |d| self.path(&d).try_exists().unwrap_or(true))
+    }
+
+    fn open_layer(&mut self, layer: &Descriptor) -> Result<Box<dyn Read>> {
+        self.open(&layer.digest)
+    }
+}
+
+/// Open a file, refusing devices and pipes that could block or never end.
+fn open_regular_file(path: PathBuf) -> Result<Box<dyn Read>> {
+    let open = || {
+        if !fs::metadata(&path)?.is_file() {
+            return Err(io::Error::other("not a regular file"));
+        }
+        fs::File::open(&path)
+    };
+    match open() {
+        Ok(file) => Ok(Box::new(file)),
+        Err(e) => Err(WardError::Config(format!(
+            "Cannot read {}: {e}",
+            path.display()
+        ))),
+    }
+}
+
+/// Fetch an index or manifest, checking it against `reference` when that is a digest.
+fn load_manifest(source: &mut dyn BlobSource, reference: &str, size: Option<u64>) -> Result<Value> {
+    // Tags cannot contain `:`.
+    let digest = reference
+        .contains(':')
+        .then(|| BlobDigest::parse(reference))
+        .transpose()?;
+    let mut raw = source.open_manifest(reference)?;
+    let what = format!("image manifest {reference}");
+    let bytes = match digest {
+        Some(digest) => {
+            let expected = Descriptor { digest, size };
+            let mut blob = VerifyingReader::new(raw, expected, MAX_MANIFEST_BYTES);
+            let bytes = read_document(&mut blob, &what)?;
+            blob.verify()?;
+            bytes
+        }
+        None => read_document(&mut raw, &what)?,
+    };
+    serde_json::from_slice(&bytes)
+        .map_err(|e| WardError::Config(format!("Invalid JSON in {what}: {e}")))
+}
+
+/// Load the manifest behind `reference`, following one nested index. Returns it with its own
+/// reference and a warning about other platforms in that index.
+fn resolve_manifest(
+    source: &mut dyn BlobSource,
+    reference: &str,
+    size: Option<u64>,
+) -> Result<(String, Value, Option<String>)> {
+    let manifest = load_manifest(source, reference, size)?;
+    if manifest.get("layers").is_none()
+        && let Some(entry) = select_manifest_entry(&manifest, source)
+    {
+        let warning = left_out_warning("The image has several platforms", &manifest, entry, source);
+        let nested = Descriptor::from_json(entry)?;
+        let reference = nested.digest.to_string();
+        let manifest = load_manifest(source, &reference, nested.size)?;
+        return Ok((reference, manifest, warning));
+    }
+    if manifest.get("layers").is_none() && manifest.get("manifests").is_some() {
+        return Err(WardError::Config(format!(
+            "Image index {reference} lists no image manifest."
+        )));
+    }
+    Ok((reference.to_string(), manifest, None))
+}
+
+fn check_layer_media_type(layer: &Value) -> Result<()> {
+    let Some(media_type) = layer.get("mediaType").filter(|m| !m.is_null()) else {
+        return Ok(());
+    };
+    let supported = media_type.as_str().is_some_and(|media_type| {
+        LAYER_MEDIA_TYPES.iter().any(|base| {
+            matches!(
+                media_type.strip_prefix(base),
+                Some("" | "+gzip" | "+zstd" | ".gzip" | ".zstd")
+            )
+        })
+    });
+    if supported {
+        Ok(())
+    } else {
+        Err(WardError::Config(format!(
+            "Unsupported container layer media type {media_type}"
+        )))
+    }
+}
+
+/// Read and verify every layer of `manifest`, then analyze the resulting filesystem.
+fn scan_manifest_layers(
+    source: &mut dyn BlobSource,
+    manifest: &Value,
+    image_name: &str,
+    image_version: Option<&str>,
+    parsers: &[Box<dyn LockfileParser>],
+) -> Result<SbomDocument> {
+    let descriptors = manifest
+        .get("layers")
+        .and_then(Value::as_array)
+        .ok_or_else(|| WardError::Config("OCI manifest contains no layers.".to_string()))?;
+    if descriptors.len() > MAX_LAYERS {
+        return Err(WardError::Config(format!(
+            "OCI manifest lists more than {MAX_LAYERS} layers."
+        )));
+    }
+
+    let budget = Budget::new();
+    let mut layers: Vec<LayerDelta> = Vec::new();
+    let mut order: Vec<usize> = Vec::new();
+    let mut open_links: Vec<(usize, &Value)> = Vec::new();
+    let mut positions: HashMap<BlobDigest, usize> = HashMap::new();
+    for value in descriptors {
+        check_layer_media_type(value)?;
+        let descriptor = Descriptor::from_json(value)?;
+        let digest = descriptor.digest.clone();
+        if let Some(&position) = positions.get(&digest) {
+            order.push(position);
+            continue;
+        }
+        let raw = source.open_layer(&descriptor)?;
+        let mut blob = VerifyingReader::new(raw, descriptor, MAX_IMAGE_BYTES);
+        let (layer, _) =
+            read_layer(&mut blob, parsers, &budget, false).map_err(|e| layer_error(&digest, &e))?;
+        blob.verify()?;
+        positions.insert(digest, layers.len());
+        order.push(layers.len());
+        if layer.has_open_links() {
+            open_links.push((layers.len(), value));
+        }
+        layers.push(layer);
+    }
+    let budget = budget.for_second_pass();
+    for (position, value) in open_links {
+        let descriptor = Descriptor::from_json(value)?;
+        let digest = descriptor.digest.clone();
+        let raw = source.open_layer(&descriptor)?;
+        let mut blob = VerifyingReader::new(raw, descriptor, MAX_IMAGE_BYTES);
+        layers[position]
+            .resolve_links(&mut blob, &budget)
+            .map_err(|e| layer_error(&digest, &e))?;
+        blob.verify()?;
+    }
+    Ok(analyze_layer_files(
+        image_name,
+        image_version,
+        &merge_layers(order.iter().map(|&i| &layers[i]), &budget)?,
         parsers,
     ))
 }
 
-fn read_oci_blob(layout_dir: &Path, digest: &str) -> Result<Vec<u8>> {
-    let (alg, hex) = digest
-        .split_once(':')
-        .ok_or_else(|| WardError::Config(format!("Invalid OCI digest: {digest}")))?;
-    let blob_path = layout_dir.join("blobs").join(alg).join(hex);
-    Ok(fs::read(blob_path)?)
+/// Entries of an index that describe images, not `BuildKit` attestations about them.
+fn image_entries(index: &Value) -> Vec<&Value> {
+    let entries = index.get("manifests").and_then(Value::as_array);
+    entries
+        .map_or(&[][..], Vec::as_slice)
+        .iter()
+        .filter(|entry| {
+            let is = |pointer, value| entry.pointer(pointer).and_then(Value::as_str) == Some(value);
+            !is(
+                "/annotations/vnd.docker.reference.type",
+                "attestation-manifest",
+            ) && !is("/platform/os", "unknown")
+        })
+        .collect()
 }
 
-fn select_manifest_entry(index: &Value) -> Option<&Value> {
-    let manifests = index.get("manifests").and_then(Value::as_array)?;
-    // Prefer linux/amd64 when multiple architectures exist.
-    for item in manifests {
-        let os = item
-            .get("platform")
-            .and_then(|p| p.get("os"))
-            .and_then(Value::as_str);
-        let arch = item
-            .get("platform")
-            .and_then(|p| p.get("architecture"))
-            .and_then(Value::as_str);
-        if os == Some("linux")
-            && arch == Some("amd64")
-            && item.get("digest").and_then(Value::as_str).is_some()
-        {
-            return Some(item);
-        }
+fn is_present(entry: &Value, source: &dyn BlobSource) -> bool {
+    entry_digest(entry).is_none_or(|digest| source.has_manifest(digest))
+}
+
+/// Pick the image to scan: linux/amd64, then any other Linux platform, then the first one. Images
+/// that `source` does not have are only picked when it has none.
+fn select_manifest_entry<'a>(index: &'a Value, source: &dyn BlobSource) -> Option<&'a Value> {
+    let mut entries = image_entries(index);
+    if entries.iter().any(|entry| is_present(entry, source)) {
+        entries.retain(|entry| is_present(entry, source));
     }
-    manifests
-        .first()
-        .filter(|item| item.get("digest").and_then(Value::as_str).is_some())
+    let is = |entry: &Value, pointer, value| {
+        entry.pointer(pointer).and_then(Value::as_str) == Some(value)
+    };
+    let linux = |entry: &&&Value| is(entry, "/platform/os", "linux");
+    entries
+        .iter()
+        .find(|e| linux(e) && is(e, "/platform/architecture", "amd64"))
+        .or_else(|| entries.iter().find(linux))
+        .or_else(|| entries.first())
+        .copied()
 }
 
-fn select_manifest_digest(index: &Value) -> Option<String> {
-    select_manifest_entry(index)
-        .and_then(|item| item.get("digest"))
-        .and_then(Value::as_str)
-        .map(ToString::to_string)
+/// Digest of an index entry.
+fn entry_digest(entry: &Value) -> Option<&str> {
+    entry.get("digest").and_then(Value::as_str)
+}
+
+/// `os/architecture[/variant]` of an index entry, or its digest without a platform.
+fn entry_label(entry: &Value) -> String {
+    let platform: Vec<&str> = ["os", "architecture", "variant"]
+        .iter()
+        .filter_map(|key| entry.get("platform")?.get(key)?.as_str())
+        .collect();
+    if platform.is_empty() {
+        return entry_digest(entry)
+            .unwrap_or("an image without a digest")
+            .to_string();
+    }
+    platform.join("/")
+}
+
+/// Warning that `index` lists images other than the `selected` one.
+fn left_out_warning(
+    what: &str,
+    index: &Value,
+    selected: &Value,
+    source: &dyn BlobSource,
+) -> Option<String> {
+    // Several tags of one image share its digest.
+    let mut seen = HashSet::from([entry_digest(selected)]);
+    let others: Vec<&Value> = image_entries(index)
+        .into_iter()
+        .filter(|entry| seen.insert(entry_digest(entry)))
+        .collect();
+    if others.is_empty() {
+        return None;
+    }
+    let mut scanned = entry_label(selected);
+    if let Some(digest) = entry_digest(selected).filter(|digest| *digest != scanned) {
+        scanned = format!("{scanned} ({digest})");
+    }
+    let mut warning = format!(
+        "{what}: only {scanned} was scanned, {} other(s) were not.",
+        others.len()
+    );
+    let missing: Vec<String> = others
+        .into_iter()
+        .filter(|entry| !is_present(entry, source))
+        .map(entry_label)
+        .collect();
+    if !missing.is_empty() {
+        warning.push_str(&format!(
+            " Listed but not in the layout: {}.",
+            list_files(&missing)
+        ));
+    }
+    Some(warning)
 }
 
 /// Scan an OCI Image Layout directory (`oci-layout` + `index.json` + `blobs/`).
+///
+/// # Errors
+///
+/// Returns an error when a referenced blob is missing, is not a regular file, does not match its
+/// digest or size, is not a supported layer, or exceeds the scan limits of [`scan_docker_tar`].
 pub fn scan_oci_layout(
     layout_dir: &Path,
     parsers: &[Box<dyn LockfileParser>],
 ) -> Result<SbomDocument> {
-    let index_bytes = fs::read(layout_dir.join("index.json"))?;
+    let index_file = open_regular_file(layout_dir.join("index.json"))?;
+    let index_bytes = read_document(index_file, "OCI index.json")?;
     let index: Value = serde_json::from_slice(&index_bytes)?;
-    let selected_entry = select_manifest_entry(&index)
-        .ok_or_else(|| WardError::Config("OCI index.json contains no manifests.".to_string()))?;
-    let mut manifest_digest = selected_entry
-        .get("digest")
-        .and_then(Value::as_str)
-        .ok_or_else(|| WardError::Config("OCI index.json manifest missing digest.".to_string()))?
-        .to_string();
+    let mut source = LayoutBlobs { dir: layout_dir };
+    let selected_entry = select_manifest_entry(&index, &source)
+        .ok_or_else(|| WardError::Config("OCI index.json lists no image manifest.".to_string()))?;
+    let selected = Descriptor::from_json(selected_entry)?;
+    let others = left_out_warning(
+        "The OCI layout holds several images",
+        &index,
+        selected_entry,
+        &source,
+    );
 
     let mut image_name: Option<String> = None;
     let mut image_version: Option<String> = selected_entry
@@ -484,15 +1807,8 @@ pub fn scan_oci_layout(
         }
     }
 
-    let mut manifest: Value =
-        serde_json::from_slice(&read_oci_blob(layout_dir, &manifest_digest)?)?;
-    // Follow nested image index if present.
-    if manifest.get("layers").is_none()
-        && let Some(nested) = select_manifest_digest(&manifest)
-    {
-        manifest_digest = nested;
-        manifest = serde_json::from_slice(&read_oci_blob(layout_dir, &manifest_digest)?)?;
-    }
+    let (manifest_digest, manifest, platforms) =
+        resolve_manifest(&mut source, &selected.digest.to_string(), selected.size)?;
 
     if image_version.is_none() {
         image_version = manifest
@@ -501,20 +1817,7 @@ pub fn scan_oci_layout(
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
             .map(ToString::to_string)
-            .or_else(|| Some(manifest_digest.clone()));
-    }
-
-    let layers = manifest
-        .get("layers")
-        .and_then(Value::as_array)
-        .ok_or_else(|| WardError::Config("OCI manifest contains no layers.".to_string()))?;
-
-    let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-    for layer in layers {
-        if let Some(digest) = layer.get("digest").and_then(Value::as_str) {
-            let blob = read_oci_blob(layout_dir, digest)?;
-            apply_layer_tar(&blob, parsers, &mut files)?;
-        }
+            .or(Some(manifest_digest));
     }
 
     let fallback_name = layout_dir
@@ -523,12 +1826,17 @@ pub fn scan_oci_layout(
         .unwrap_or("oci-image")
         .to_string();
     let final_name = image_name.unwrap_or(fallback_name);
-    Ok(analyze_layer_files(
+    let mut document = scan_manifest_layers(
+        &mut source,
+        &manifest,
         &final_name,
         image_version.as_deref(),
-        &files,
         parsers,
-    ))
+    )?;
+    document
+        .warnings
+        .extend(others.into_iter().chain(platforms));
+    Ok(document)
 }
 
 /// Parsed OCI image reference `(registry, repository, reference)`.
@@ -542,25 +1850,78 @@ pub struct ImageReference {
     pub reference: String,
 }
 
+/// Whether `name` is a repository path of the OCI distribution spec: `/`-separated components of
+/// lowercase alphanumeric runs joined by `.`, `_`, `__` or dashes.
+fn is_repository_name(name: &str) -> bool {
+    let alnum = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit();
+    name.split('/').all(|component| {
+        component.starts_with(alnum)
+            && component.ends_with(alnum)
+            && component
+                .split(alnum)
+                .all(|sep| matches!(sep, "" | "." | "_" | "__") || sep.chars().all(|c| c == '-'))
+    })
+}
+
+/// Whether `registry` is a hostname with an optional port (not `.`, `..` or an empty string).
+fn is_registry_host(registry: &str) -> bool {
+    let (host, port) = registry
+        .split_once(':')
+        .map_or((registry, None), |(host, port)| (host, Some(port)));
+    host.split('.').all(|label| {
+        !label.is_empty()
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+    }) && port.is_none_or(|p| p.parse::<u16>().is_ok())
+}
+
+fn is_tag(tag: &str) -> bool {
+    tag.len() <= 128
+        && tag.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+        && tag
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+}
+
+fn is_digest(digest: &str) -> bool {
+    digest.split_once(':').is_some_and(|(algorithm, hex)| {
+        !algorithm.is_empty()
+            && !hex.is_empty()
+            && algorithm.chars().all(|c| c.is_ascii_alphanumeric())
+            && hex.chars().all(|c| c.is_ascii_alphanumeric())
+    })
+}
+
 /// Parse an OCI image reference such as `alpine:3.20`, `oci://ghcr.io/org/app:v1`, or `ubuntu`.
+///
+/// Returns `None` for anything outside the OCI reference grammar, such as filesystem paths
+/// (`./app`, `../app`, `/srv/app`, `~/app`) or names with uppercase letters.
 pub fn parse_image_reference(raw: &str) -> Option<ImageReference> {
     let trimmed = raw
         .trim()
         .strip_prefix("oci://")
         .or_else(|| raw.trim().strip_prefix("docker://"))
         .unwrap_or(raw.trim());
-    if trimmed.is_empty() || trimmed.contains(char::is_whitespace) {
-        return None;
-    }
 
     let (name_part, reference) = if let Some((n, d)) = trimmed.split_once('@') {
-        (n, d.to_string())
+        if !is_digest(d) {
+            return None;
+        }
+        // With a digest, the tag of `name:tag@digest` is only informative.
+        let name = match n.rsplit_once(':') {
+            Some((name, tag)) if is_tag(tag) => name,
+            _ => n,
+        };
+        (name, d.to_string())
     } else if let Some((n, tag)) = trimmed.rsplit_once(':') {
         // Ensure ':' is a tag separator and not a registry port like `localhost:5000/app`.
-        if !tag.contains('/') {
+        if tag.contains('/') {
+            (trimmed, "latest".to_string())
+        } else if is_tag(tag) {
             (n, tag.to_string())
         } else {
-            (trimmed, "latest".to_string())
+            return None;
         }
     } else {
         (trimmed, "latest".to_string())
@@ -579,7 +1940,7 @@ pub fn parse_image_reference(raw: &str) -> Option<ImageReference> {
         ),
     };
 
-    if repository.is_empty() || reference.is_empty() {
+    if !is_registry_host(&registry) || !is_repository_name(&repository) {
         return None;
     }
 
@@ -643,6 +2004,7 @@ fn oci_get_with_auth(
     agent: &ureq::Agent,
     url: &str,
     accept: Option<&str>,
+    timeout: Duration,
     token: &mut Option<String>,
 ) -> Result<ureq::http::Response<ureq::Body>> {
     let send = |tok: Option<&str>, status_as_error: bool| {
@@ -650,6 +2012,7 @@ fn oci_get_with_auth(
             .get(url)
             .config()
             .http_status_as_error(status_as_error)
+            .timeout_recv_body(Some(timeout))
             .build();
         if let Some(a) = accept {
             req = req.header("Accept", a);
@@ -688,7 +2051,59 @@ fn oci_get_with_auth(
     Ok(resp)
 }
 
+/// Time allowed to download a layer of `size` bytes.
+fn layer_timeout(size: Option<u64>) -> Duration {
+    let size = size.unwrap_or(MAX_IMAGE_BYTES).min(MAX_IMAGE_BYTES);
+    LAYER_DOWNLOAD_TIMEOUT + Duration::from_secs(size / MIN_LAYER_BYTES_PER_SEC)
+}
+
+/// Blobs of a repository in a remote OCI registry.
+struct RegistryBlobs {
+    agent: ureq::Agent,
+    image: ImageReference,
+    token: Option<String>,
+}
+
+impl RegistryBlobs {
+    fn open(
+        &mut self,
+        kind: &str,
+        reference: &str,
+        accept: Option<&str>,
+        timeout: Duration,
+    ) -> Result<Box<dyn Read>> {
+        let url = format!(
+            "https://{}/v2/{}/{kind}/{reference}",
+            self.image.registry, self.image.repository
+        );
+        let response = oci_get_with_auth(&self.agent, &url, accept, timeout, &mut self.token)?;
+        Ok(Box::new(response.into_body().into_reader()))
+    }
+}
+
+impl BlobSource for RegistryBlobs {
+    fn open_manifest(&mut self, reference: &str) -> Result<Box<dyn Read>> {
+        let accept = "application/vnd.oci.image.index.v1+json, \
+                      application/vnd.docker.distribution.manifest.list.v2+json, \
+                      application/vnd.oci.image.manifest.v1+json, \
+                      application/vnd.docker.distribution.manifest.v2+json";
+        self.open("manifests", reference, Some(accept), HTTP_TIMEOUT)
+    }
+
+    fn open_layer(&mut self, layer: &Descriptor) -> Result<Box<dyn Read>> {
+        let timeout = layer_timeout(layer.size);
+        self.open("blobs", &layer.digest.to_string(), None, timeout)
+    }
+}
+
 /// Pull and scan a remote container image directly via the OCI Distribution Spec v2 HTTP API.
+///
+/// Manifests requested by digest and all layers are verified while they are downloaded.
+///
+/// # Errors
+///
+/// Returns an error when a request fails, content does not match its digest or size, a layer is not
+/// supported, or the image exceeds the scan limits of [`scan_docker_tar`].
 pub fn scan_remote_oci_image(
     raw_ref: &str,
     parsers: &[Box<dyn LockfileParser>],
@@ -696,68 +2111,990 @@ pub fn scan_remote_oci_image(
     let img = parse_image_reference(raw_ref).ok_or_else(|| {
         WardError::Config(format!("Invalid container image reference: {raw_ref}"))
     })?;
+    let reference = img.reference.clone();
+    let mut source = RegistryBlobs {
+        agent: http::build_agent(HTTP_TIMEOUT),
+        image: img,
+        token: None,
+    };
+    let (_, manifest, platforms) = resolve_manifest(&mut source, &reference, None)?;
 
-    let accept = "application/vnd.oci.image.index.v1+json, \
-                  application/vnd.docker.distribution.manifest.list.v2+json, \
-                  application/vnd.oci.image.manifest.v1+json, \
-                  application/vnd.docker.distribution.manifest.v2+json";
+    let (image_name, parsed_ver) = split_image_name_version(raw_ref);
+    let image_version = parsed_ver.unwrap_or(reference);
+    let mut document = scan_manifest_layers(
+        &mut source,
+        &manifest,
+        &image_name,
+        Some(&image_version),
+        parsers,
+    )?;
+    document.warnings.extend(platforms);
+    Ok(document)
+}
 
-    let api_agent = http::build_agent(HTTP_TIMEOUT);
-    let dl_agent = http::build_agent(LAYER_DOWNLOAD_TIMEOUT);
-    let mut token: Option<String> = None;
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sbom::NativeSbomScanner;
+    use serde_json::json;
+    use std::io::Write;
 
-    let manifest_url = format!(
-        "https://{}/v2/{}/manifests/{}",
-        img.registry, img.repository, img.reference
-    );
-    let mut manifest: Value =
-        oci_get_with_auth(&api_agent, &manifest_url, Some(accept), &mut token)?
-            .body_mut()
-            .read_json()
-            .map_err(|e| WardError::Http(format!("Invalid OCI manifest JSON: {e}")))?;
+    const LOCK: &[u8] = b"[[package]]\nname = \"ring\"\nversion = \"0.17.8\"\n\
+        source = \"registry+https://github.com/rust-lang/crates.io-index\"\n";
+    const RING: &str = "pkg:cargo/ring@0.17.8";
 
-    if manifest.get("layers").is_none() {
-        let digest = select_manifest_digest(&manifest).ok_or_else(|| {
-            WardError::Http("OCI manifest list contained no usable manifest.".to_string())
-        })?;
-        let sub_url = format!(
-            "https://{}/v2/{}/manifests/{}",
-            img.registry, img.repository, digest
-        );
-        manifest = oci_get_with_auth(&api_agent, &sub_url, Some(accept), &mut token)?
-            .body_mut()
-            .read_json()
-            .map_err(|e| WardError::Http(format!("Invalid nested OCI manifest JSON: {e}")))?;
+    fn tar_of(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut builder = tar::Builder::new(Vec::new());
+        for (path, data) in entries {
+            append(&mut builder, path, data);
+        }
+        builder.into_inner().expect("tar")
     }
 
-    let layers = manifest
-        .get("layers")
-        .and_then(Value::as_array)
-        .ok_or_else(|| WardError::Http("OCI manifest contained no layers.".to_string()))?;
+    fn append(builder: &mut tar::Builder<Vec<u8>>, path: &str, data: &[u8]) {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(data.len() as u64);
+        header.set_mode(0o644);
+        builder.append_data(&mut header, path, data).expect("entry");
+    }
 
-    let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-    for layer in layers {
-        if let Some(digest) = layer.get("digest").and_then(Value::as_str) {
-            let blob_url = format!(
-                "https://{}/v2/{}/blobs/{}",
-                img.registry, img.repository, digest
-            );
-            let resp = oci_get_with_auth(&dl_agent, &blob_url, None, &mut token)?;
-            let mut blob = Vec::new();
-            resp.into_body()
-                .into_reader()
-                .read_to_end(&mut blob)
-                .map_err(|e| WardError::Http(format!("Failed to read layer blob: {e}")))?;
-            apply_layer_tar(&blob, parsers, &mut files)?;
+    fn append_symlink(builder: &mut tar::Builder<Vec<u8>>, path: &str, target: &str) {
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Symlink);
+        header.set_size(0);
+        builder
+            .append_link(&mut header, path, target)
+            .expect("link");
+    }
+
+    fn append_hard_link(builder: &mut tar::Builder<Vec<u8>>, path: &str, target: &str) {
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Link);
+        header.set_size(0);
+        builder
+            .append_link(&mut header, path, target)
+            .expect("link");
+    }
+
+    /// Docker archive with one layer.
+    fn docker_archive_of(layer: &[u8]) -> Vec<u8> {
+        tar_of(&[
+            ("l.tar", layer),
+            ("manifest.json", br#"[{"Layers":["l.tar"]}]"#),
+        ])
+    }
+
+    fn unread(doc: &SbomDocument) -> Vec<&str> {
+        doc.unread_inputs.iter().map(|u| u.path.as_str()).collect()
+    }
+
+    fn gzip(data: &[u8]) -> Vec<u8> {
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        enc.write_all(data).expect("gzip");
+        enc.finish().expect("gzip")
+    }
+
+    fn zstd(data: &[u8]) -> Vec<u8> {
+        ruzstd::encoding::compress_to_vec(data, ruzstd::encoding::CompressionLevel::Fastest)
+    }
+
+    fn sha256(data: &[u8]) -> String {
+        format!("sha256:{}", encode_hex(&Sha256::digest(data)))
+    }
+
+    /// In-memory registry that returns whatever it was given, like a hostile mirror would.
+    #[derive(Default)]
+    struct FakeRegistry(HashMap<String, Vec<u8>>);
+
+    impl FakeRegistry {
+        fn put(&mut self, data: Vec<u8>) -> Value {
+            let descriptor = json!({ "digest": sha256(&data), "size": data.len() });
+            self.0.insert(sha256(&data), data);
+            descriptor
+        }
+
+        fn get(&self, reference: &str) -> Result<Box<dyn Read>> {
+            let data = self.0.get(reference).cloned();
+            data.map(|d| Box::new(io::Cursor::new(d)) as Box<dyn Read>)
+                .ok_or_else(|| WardError::Http(format!("404 for {reference}")))
+        }
+
+        fn scan(&mut self, reference: &str) -> Result<SbomDocument> {
+            let scanner = NativeSbomScanner::with_default_parsers();
+            let (_, manifest, platforms) = resolve_manifest(self, reference, None)?;
+            let mut doc = scan_manifest_layers(self, &manifest, "app", None, scanner.parsers())?;
+            doc.warnings.extend(platforms);
+            Ok(doc)
+        }
+
+        /// Scan an image with a single layer and optional media type.
+        fn scan_layer(&mut self, layer: Vec<u8>, media_type: Option<&str>) -> Result<SbomDocument> {
+            let mut layer = self.put(layer);
+            if let Some(media_type) = media_type {
+                layer["mediaType"] = media_type.into();
+            }
+            let manifest = self.put(json!({ "layers": [layer] }).to_string().into_bytes());
+            self.scan(manifest["digest"].as_str().expect("digest"))
         }
     }
 
-    let (image_name, parsed_ver) = split_image_name_version(raw_ref);
-    let image_version = parsed_ver.unwrap_or(img.reference);
-    Ok(analyze_layer_files(
-        &image_name,
-        Some(&image_version),
-        &files,
-        parsers,
-    ))
+    impl BlobSource for FakeRegistry {
+        fn open_manifest(&mut self, reference: &str) -> Result<Box<dyn Read>> {
+            self.get(reference)
+        }
+
+        fn open_layer(&mut self, layer: &Descriptor) -> Result<Box<dyn Read>> {
+            self.get(&layer.digest.to_string())
+        }
+    }
+
+    fn purls(doc: &SbomDocument) -> Vec<&str> {
+        doc.components
+            .iter()
+            .filter_map(|c| c.purl.as_deref())
+            .collect()
+    }
+
+    fn message(result: Result<SbomDocument>) -> String {
+        match result {
+            Ok(doc) => panic!("expected an error, got {:?}", purls(&doc)),
+            Err(e) => e.to_string(),
+        }
+    }
+
+    fn write_layout(dir: &Path, manifest_digest: &str, blobs: &[(&str, &[u8])]) {
+        fs::create_dir_all(dir.join("blobs/sha256")).expect("mkdir");
+        fs::write(dir.join("oci-layout"), "{}").expect("oci-layout");
+        let index = json!({ "manifests": [{ "digest": manifest_digest }] });
+        fs::write(dir.join("index.json"), index.to_string()).expect("index.json");
+        for (digest, data) in blobs {
+            let hex = digest.trim_start_matches("sha256:");
+            fs::write(dir.join("blobs/sha256").join(hex), data).expect("blob");
+        }
+    }
+
+    fn scan_docker(archive: &[u8]) -> Result<SbomDocument> {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("image.tar");
+        fs::write(&path, archive).expect("write");
+        NativeSbomScanner::with_default_parsers().scan_path(&path)
+    }
+
+    #[test]
+    fn reads_plain_gzip_and_zstd_layers() {
+        let tar = tar_of(&[("app/Cargo.lock", LOCK)]);
+        let (first, second) = tar.split_at(700);
+        // Skippable frame, as written by `zstd:chunked`, between two data frames.
+        let mut frames = zstd(first);
+        frames.extend([0x50, 0x2A, 0x4D, 0x18, 3, 0, 0, 0, 1, 2, 3]);
+        frames.extend(zstd(second));
+        // eStargz layers are one gzip member per chunk.
+        let members = [gzip(first), gzip(second)].concat();
+
+        let oci = "application/vnd.oci.image.layer.v1.tar";
+        let docker = "application/vnd.docker.image.rootfs.diff.tar";
+        for (layer, media_type) in [
+            (tar.clone(), None),
+            (tar.clone(), Some(oci.to_string())),
+            (gzip(&tar), Some(format!("{docker}.gzip"))),
+            (members, Some(format!("{oci}+gzip"))),
+            (zstd(&tar), Some(format!("{oci}+zstd"))),
+            (frames, Some(format!("{oci}+zstd"))),
+        ] {
+            let doc = FakeRegistry::default()
+                .scan_layer(layer, media_type.as_deref())
+                .unwrap_or_else(|e| panic!("{media_type:?}: {e}"));
+            assert_eq!(purls(&doc), [RING], "{media_type:?}");
+        }
+    }
+
+    #[test]
+    fn unreadable_layers_are_errors() {
+        // Random-looking padding keeps the lockfile out of the part that survives truncation.
+        let noise: Vec<u8> = (0..200_000u32)
+            .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+            .collect();
+        let tar = tar_of(&[("data/noise", &noise), ("app/Cargo.lock", LOCK)]);
+        let cut = |data: Vec<u8>| data[..data.len() / 3].to_vec();
+        let mut bad_crc = gzip(&tar);
+        let crc = bad_crc.len() - 8;
+        bad_crc[crc] ^= 0xFF;
+        for (name, layer) in [
+            ("truncated tar", cut(tar.clone())),
+            ("truncated gzip", cut(gzip(&tar))),
+            ("truncated zstd", cut(zstd(&tar))),
+            ("gzip checksum", bad_crc),
+            ("bzip2", b"BZh91AY&SY".repeat(200)),
+            ("empty", Vec::new()),
+        ] {
+            let err = message(FakeRegistry::default().scan_layer(layer, None));
+            assert!(err.contains("Cannot read container layer"), "{name}: {err}");
+        }
+
+        for media_type in [
+            "application/vnd.oci.image.layer.v1.tar+gzip+encrypted",
+            "application/vnd.cncf.helm.chart.content.v1.tar+gzip",
+        ] {
+            let layer = tar_of(&[("app/Cargo.lock", LOCK)]);
+            let err = message(FakeRegistry::default().scan_layer(layer, Some(media_type)));
+            assert!(err.contains("Unsupported"), "{err}");
+        }
+    }
+
+    #[test]
+    fn corrupt_zstd_checksum_is_an_error() {
+        let mut data = zstd(LOCK);
+        *data.last_mut().expect("data") ^= 0xFF;
+        let mut out = Vec::new();
+        let err = ZstdReader::new(data.as_slice())
+            .read_to_end(&mut out)
+            .expect_err("checksum");
+        assert!(err.to_string().contains("checksum"), "{err}");
+    }
+
+    #[test]
+    fn remote_content_must_match_its_digest() {
+        let mut registry = FakeRegistry::default();
+        let layer = registry.put(tar_of(&[("app/Cargo.lock", LOCK)]));
+        let manifest = registry.put(json!({ "layers": [layer] }).to_string().into_bytes());
+        let pinned = manifest["digest"].as_str().expect("digest").to_string();
+        assert_eq!(purls(&registry.scan(&pinned).expect("valid")), [RING]);
+
+        // Manifest reached through a tag and an index.
+        let index = json!({ "manifests": [manifest] }).to_string().into_bytes();
+        registry.0.insert("latest".to_string(), index);
+        assert_eq!(purls(&registry.scan("latest").expect("tag")), [RING]);
+
+        let clean = tar_of(&[("etc/hostname", b"x")]);
+        let digest = layer["digest"].as_str().expect("digest").to_string();
+        registry.0.insert(digest.clone(), clean.clone());
+        message(registry.scan(&pinned));
+
+        // Same size, different bytes.
+        let mut same_size = tar_of(&[("app/Cargo.lock", LOCK)]);
+        same_size[600] ^= 1;
+        registry.0.insert(digest, same_size);
+        assert!(message(registry.scan(&pinned)).contains("does not match its digest"));
+
+        // Unrelated manifest served for a pinned digest.
+        let layer = registry.put(clean);
+        let other = json!({ "layers": [layer] }).to_string().into_bytes();
+        let zero = format!("sha256:{}", "0".repeat(64));
+        registry.0.insert(zero.clone(), other);
+        assert!(message(registry.scan(&zero)).contains("does not match its digest"));
+    }
+
+    #[test]
+    fn declared_size_is_enforced() {
+        for delta in [-1i64, 1] {
+            let mut registry = FakeRegistry::default();
+            let mut layer = registry.put(tar_of(&[("app/Cargo.lock", LOCK)]));
+            layer["size"] = (layer["size"].as_i64().expect("size") + delta).into();
+            let manifest = registry.put(json!({ "layers": [layer] }).to_string().into_bytes());
+            message(registry.scan(manifest["digest"].as_str().expect("digest")));
+        }
+    }
+
+    #[test]
+    fn digests_are_validated() {
+        let hex = "a".repeat(64);
+        assert!(BlobDigest::parse(&format!("sha256:{hex}")).is_ok());
+        assert!(BlobDigest::parse(&format!("sha512:{hex}{hex}")).is_ok());
+        for bad in [
+            "/dev:zero".to_string(),
+            "sha256:../../../etc/passwd".to_string(),
+            "sha256".to_string(),
+            format!("sha512:{hex}"),
+            format!("md5:{hex}"),
+            format!("sha256:{}", "A".repeat(64)),
+            format!("x:{hex}"),
+        ] {
+            assert!(BlobDigest::parse(&bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn layout_blobs_cannot_escape_or_be_forged() {
+        let scanner = NativeSbomScanner::with_default_parsers();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let layer = tar_of(&[("app/Cargo.lock", LOCK)]);
+        let outside = dir.path().join("outside.tar");
+        fs::write(&outside, &layer).expect("outside");
+
+        let escape = json!({ "layers": [{ "digest": format!("x:{}", outside.display()) }] });
+        let escape = escape.to_string().into_bytes();
+        let layout = dir.path().join("escape");
+        write_layout(&layout, &sha256(&escape), &[(&sha256(&escape), &escape)]);
+        assert!(message(scanner.scan_path(&layout)).contains("Invalid image digest"));
+
+        let layout = dir.path().join("device");
+        write_layout(&layout, "/dev:zero", &[]);
+        assert!(message(scanner.scan_path(&layout)).contains("Invalid image digest"));
+
+        let manifest = json!({ "layers": [{ "digest": sha256(&layer) }] });
+        let manifest = manifest.to_string().into_bytes();
+        let forged = tar_of(&[("etc/hostname", b"x")]);
+        let layout = dir.path().join("forged");
+        write_layout(
+            &layout,
+            &sha256(&manifest),
+            &[(&sha256(&manifest), &manifest), (&sha256(&layer), &forged)],
+        );
+        assert!(message(scanner.scan_path(&layout)).contains("does not match its digest"));
+
+        let layout = dir.path().join("directory-blob");
+        write_layout(
+            &layout,
+            &sha256(&manifest),
+            &[(&sha256(&manifest), &manifest)],
+        );
+        fs::create_dir(layout.join("blobs/sha256").join(&sha256(&layer)[7..])).expect("mkdir");
+        assert!(message(scanner.scan_path(&layout)).contains("not a regular file"));
+    }
+
+    #[test]
+    fn layout_files_do_not_hide_lockfiles() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let layer = tar_of(&[("lib/apk/db/installed", b"P:musl\nV:1.2.5-r0\n\n")]);
+        let manifest = json!({ "layers": [{ "digest": sha256(&layer) }] });
+        let manifest = manifest.to_string().into_bytes();
+        write_layout(
+            dir.path(),
+            &sha256(&manifest),
+            &[(&sha256(&manifest), &manifest), (&sha256(&layer), &layer)],
+        );
+        let scanner = NativeSbomScanner::with_default_parsers();
+        let image = scanner.scan_path(dir.path()).expect("image");
+        assert_eq!(image.metadata.component_type, "container");
+
+        fs::write(dir.path().join("Cargo.lock"), LOCK).expect("lockfile");
+        let both = scanner.scan_path(dir.path()).expect("both");
+        assert_eq!(both.metadata.component_type, "application");
+        assert_eq!(purls(&both).len(), 2, "{:?}", purls(&both));
+        assert!(purls(&both).contains(&RING));
+        assert_eq!(
+            both.sources.get(RING).map(String::as_str),
+            Some("Cargo.lock")
+        );
+    }
+
+    #[test]
+    fn docker_archive_follows_linked_and_repeated_layers() {
+        let base = tar_of(&[("app/Cargo.lock", LOCK)]);
+        let top = tar_of(&[("app/requirements.txt", b"flask==3.0.0\n")]);
+        let ids = [&base, &top, &base].map(|l| sha256(l));
+        let config = json!({ "rootfs": { "diff_ids": ids } }).to_string();
+        let manifest = json!([{
+            "Config": "config.json",
+            "Layers": ["a/layer.tar", "b/layer.tar", "c/layer.tar"]
+        }]);
+        let mut archive = tar::Builder::new(Vec::new());
+        append_symlink(&mut archive, "a/layer.tar", "../blobs/base");
+        append(&mut archive, "b/layer.tar", &gzip(&top));
+        append_symlink(&mut archive, "c/layer.tar", "../a/layer.tar");
+        append(&mut archive, "blobs/base", &base);
+        append(&mut archive, "config.json", config.as_bytes());
+        append(
+            &mut archive,
+            "manifest.json",
+            manifest.to_string().as_bytes(),
+        );
+        let archive = archive.into_inner().expect("archive");
+
+        for archive in [archive.clone(), gzip(&archive)] {
+            let doc = scan_docker(&archive).expect("scan");
+            assert_eq!(purls(&doc), [RING, "pkg:pypi/flask@3.0.0"]);
+        }
+        message(scan_docker(&gzip(&archive)[..200]));
+    }
+
+    #[test]
+    fn docker_archive_problems_are_errors() {
+        let layer = tar_of(&[("app/Cargo.lock", LOCK)]);
+        let wrong = json!({ "rootfs": { "diff_ids": [sha256(b"other")] } }).to_string();
+        let none = json!({ "rootfs": { "diff_ids": [] } }).to_string();
+        let item = r#"[{"Config":"c.json","Layers":["l.tar"]}]"#;
+        let mut looped = tar::Builder::new(Vec::new());
+        append_symlink(&mut looped, "l.tar", "l.tar");
+        append(&mut looped, "manifest.json", br#"[{"Layers":["l.tar"]}]"#);
+
+        for (archive, expected) in [
+            (
+                tar_of(&[("manifest.json", br#"[{"Layers":["l.tar"]}]"#)]),
+                "missing",
+            ),
+            (tar_of(&[("manifest.json", b"[{}]")]), "no valid layer list"),
+            (tar_of(&[("manifest.json", b"[]")]), "no valid layer list"),
+            (
+                tar_of(&[("manifest.json", item.as_bytes()), ("l.tar", &layer)]),
+                "missing",
+            ),
+            (
+                tar_of(&[
+                    ("manifest.json", item.as_bytes()),
+                    ("l.tar", &layer),
+                    ("c.json", wrong.as_bytes()),
+                ]),
+                "does not match",
+            ),
+            (
+                tar_of(&[
+                    ("manifest.json", item.as_bytes()),
+                    ("l.tar", &layer),
+                    ("c.json", none.as_bytes()),
+                ]),
+                "declares 0",
+            ),
+            (looped.into_inner().expect("tar"), "too many links"),
+            (
+                tar_of(&[("oci-layout", b"{}"), ("index.json", b"{}")]),
+                "extract it",
+            ),
+        ] {
+            let err = message(scan_docker(&archive));
+            assert!(err.contains(expected), "{expected}: {err}");
+        }
+
+        // A project's own manifest.json is not Docker's, and the tar is still a root filesystem.
+        let archive = tar_of(&[("manifest.json", b"{}"), ("Cargo.lock", LOCK)]);
+        assert_eq!(purls(&scan_docker(&archive).expect("rootfs")), [RING]);
+    }
+
+    #[test]
+    fn budgets_stop_oversized_images() {
+        let scanner = NativeSbomScanner::with_default_parsers();
+        let layer = gzip(&tar_of(&[
+            ("junk.bin", &vec![0; 1024 * 1024]),
+            ("app/Cargo.lock", LOCK),
+        ]));
+        let scan = |budget: &Budget| {
+            read_layer(&mut layer.as_slice(), scanner.parsers(), budget, false)
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!(scan(&Budget::new()), Ok(()));
+        for (field, value, expected) in [
+            (0, 512 * 1024, "decompressed data"),
+            (1, 1, "files"),
+            (2, 64, "package metadata"),
+        ] {
+            let budget = Budget::new();
+            [&budget.bytes, &budget.entries, &budget.retained][field].set(value);
+            let err = scan(&budget).expect_err(expected);
+            assert!(err.contains(expected), "{err}");
+        }
+
+        // A multi-megabyte entry name would be held in memory by the tar reader.
+        let name = vec![b'a'; MAX_ENTRY_HEADER_BYTES as usize + 1024];
+        let mut builder = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::GNULongName);
+        header.set_size(name.len() as u64);
+        header.set_cksum();
+        builder.append(&header, name.as_slice()).expect("long name");
+        append(&mut builder, "x", b"");
+        let tar = builder.into_inner().expect("tar");
+        let result = read_layer(&mut tar.as_slice(), &[], &Budget::new(), false);
+        let err = result.map(|_| ()).expect_err("long name").to_string();
+        assert!(err.contains("header is too large"), "{err}");
+    }
+
+    #[test]
+    fn whiteouts_only_affect_lower_layers() {
+        let mut registry = FakeRegistry::default();
+        let requirements: &[u8] = b"flask==3.0.0\n";
+        let layers = [
+            tar_of(&[
+                ("app/requirements.txt", requirements),
+                ("srv/Cargo.lock", LOCK),
+            ]),
+            // The opaque marker may follow the files its own layer adds.
+            tar_of(&[("app/Cargo.lock", LOCK), ("app/.wh..wh..opq", b"")]),
+            tar_of(&[(".wh.srv", b""), (".wh.", b"")]),
+        ]
+        .map(|l| registry.put(l));
+        let manifest = registry.put(json!({ "layers": layers }).to_string().into_bytes());
+        let doc = registry
+            .scan(manifest["digest"].as_str().expect("digest"))
+            .expect("scan");
+        assert_eq!(purls(&doc), [RING]);
+    }
+
+    #[test]
+    fn large_layers_get_more_time_to_download() {
+        assert_eq!(layer_timeout(Some(0)), LAYER_DOWNLOAD_TIMEOUT);
+        assert!(layer_timeout(Some(4 << 30)) > Duration::from_secs(3600));
+    }
+
+    const NPM_LOCK: &[u8] = br#"{"lockfileVersion":3,"packages":{"node_modules/lodash":
+        {"version":"4.17.20"}}}"#;
+    const LODASH: &str = "pkg:npm/lodash@4.17.20";
+
+    #[test]
+    fn damaged_lockfiles_in_layers_are_unread() {
+        let doc = scan_docker(&tar_of(&[
+            ("a/package-lock.json", &NPM_LOCK[..60]),
+            (
+                "b/yarn.lock",
+                b"version https://git-lfs.github.com/spec/v1\noid sha256:0\n",
+            ),
+            ("c/gradle.lockfile", b"org.a:caf\xE9:1=compile\n"),
+            ("d/Cargo.lock", LOCK),
+            ("var/lib/dpkg/status", &[0; 600]),
+        ]))
+        .expect("scan");
+        assert!(purls(&doc).contains(&RING));
+        let expected = [
+            "a/package-lock.json",
+            "b/yarn.lock",
+            "c/gradle.lockfile",
+            "var/lib/dpkg/status",
+        ];
+        assert_eq!(unread(&doc), expected);
+        assert!(doc.unread_inputs[0].reason.contains("invalid JSON"));
+    }
+
+    #[test]
+    fn layers_support_byte_order_marks_and_shrinkwrap() {
+        let bom = [b"\xEF\xBB\xBF", NPM_LOCK].concat();
+        for (path, data) in [
+            ("app/package-lock.json", bom.as_slice()),
+            ("srv/npm-shrinkwrap.json", NPM_LOCK),
+        ] {
+            let doc = scan_docker(&tar_of(&[(path, data)])).expect("scan");
+            assert_eq!(purls(&doc), [LODASH], "{path}");
+            assert!(doc.unread_inputs.is_empty(), "{path}");
+        }
+    }
+
+    #[test]
+    fn damaged_files_of_third_party_packages_are_only_warnings() {
+        let doc = scan_docker(&tar_of(&[
+            ("app/Cargo.lock", LOCK),
+            ("app/node_modules/a/test/node_modules/x/package.json", b"{"),
+            ("app/node_modules/b/package.json", b"{\"type\":\"module\"}"),
+            ("app/node_modules/c/test/package-lock.json", b"{"),
+            ("app/node_modules/c/npm-shrinkwrap.json", NPM_LOCK),
+            ("app/node_modules/c/node_modules/d/package.json", b"{}"),
+            ("app/node_modules/e/bun.lockb", b"x"),
+        ]))
+        .expect("scan");
+        assert_eq!(purls(&doc), [RING]);
+        assert!(doc.unread_inputs.is_empty(), "{:?}", doc.unread_inputs);
+        // `c/node_modules` shows what the shrinkwrap of `c` installed.
+        assert_eq!(
+            doc.warnings,
+            [
+                "Lockfiles inside third-party packages not read: app/node_modules/e/bun.lockb.",
+                "Damaged files inside third-party packages not read: \
+                 app/node_modules/a/test/node_modules/x/package.json, \
+                 app/node_modules/c/test/package-lock.json.",
+            ]
+        );
+    }
+
+    #[test]
+    fn damaged_metadata_of_installed_packages_is_unread() {
+        let cut: &[u8] = b"{\"name\":\"lodash\",\"version\":\"4.17.20\",";
+        let damaged: [(&str, &[u8]); 8] = [
+            (
+                "app/node_modules/.deno/d@1/node_modules/d/package.json",
+                cut,
+            ),
+            (
+                "app/node_modules/.pnpm/e@1/node_modules/e/package.json",
+                cut,
+            ),
+            ("app/node_modules/@s/b/node_modules/c/package.json", cut),
+            ("app/node_modules/lodash/package.json", cut),
+            (
+                "app/node_modules/f/package.json",
+                b"{\"name\":\"caf\xE9\",\"version\":\"1\"}",
+            ),
+            (
+                "usr/lib/python3/dist-packages/b.egg-info/PKG-INFO",
+                b"Name: b\n",
+            ),
+            ("usr/lib/python3/site-packages/a-1.dist-info/METADATA", b""),
+            (
+                "usr/lib/python3/site-packages/node/lib/node_modules/npm/package.json",
+                b"",
+            ),
+        ];
+        let healthy: [(&str, &[u8]); 4] = [
+            ("app/Cargo.lock", LOCK),
+            ("app/node_modules/g/package.json", b"{\"type\":\"module\"}"),
+            (
+                "usr/lib/python3/site-packages/UNKNOWN-0.0.0.dist-info/METADATA",
+                b"Name: UNKNOWN\nVersion: 0.0.0\n",
+            ),
+            (
+                "root/go/pkg/mod/example.com/m@v1.0.0/node_modules/x/package.json",
+                b"{\"name\":\"x\",\"version\":\"1\"}",
+            ),
+        ];
+        let doc = scan_docker(&tar_of(&[&damaged[..], &healthy[..]].concat())).expect("scan");
+        let mut expected = damaged.map(|(path, _)| path);
+        expected.sort_unstable();
+        assert_eq!(unread(&doc), expected);
+        assert!(doc.warnings.is_empty(), "{:?}", doc.warnings);
+
+        let doc = scan_docker(&tar_of(&healthy)).expect("scan");
+        assert!(doc.unread_inputs.is_empty(), "{:?}", doc.unread_inputs);
+
+        // Part of every nvm checkout.
+        let nvm = "root/.nvm/test/fast/Unit tests/mocks/project_dirs/inside-n_m-nested-pkg/\
+            node_modules/foo/package.json";
+        let doc = scan_docker(&tar_of(&[("app/Cargo.lock", LOCK), (nvm, b"")])).expect("scan");
+        assert!(doc.unread_inputs.is_empty(), "{:?}", doc.unread_inputs);
+        assert_eq!(doc.warnings.len(), 1, "{:?}", doc.warnings);
+    }
+
+    #[test]
+    fn links_to_a_lower_layer_count_against_the_limit() {
+        let deps: String = (0..200)
+            .map(|i| format!("dep\texample.com/m{i}\tv1.0.0\n"))
+            .collect();
+        let binary = [
+            b"\x7fELF".as_slice(),
+            b"path\texample.com/app\n",
+            deps.as_bytes(),
+        ]
+        .concat();
+        let mut upper = tar::Builder::new(Vec::new());
+        for i in 0..20 {
+            append_hard_link(&mut upper, &format!("app/x{i}"), "app/a.bin");
+        }
+        let upper = upper.into_inner().expect("tar");
+        let read = |tar: &[u8]| {
+            let (mut delta, _) = read_layer(&mut &tar[..], &[], &Budget::new(), false)?;
+            delta.resolve_links(&mut &tar[..], &Budget::new())?;
+            Ok::<_, WardError>(delta)
+        };
+        let layers = [
+            read(&tar_of(&[("app/a.bin", binary.as_slice())])).expect("lower"),
+            read(&upper).expect("upper"),
+        ];
+        let needed = 20 * components_size(&inspect_binary_bytes(&binary));
+        let merge = |limit: u64| {
+            let budget = Budget::new();
+            budget.retained.set(limit);
+            merge_layers(&layers, &budget).map(|files| files.len())
+        };
+        assert!(merge(needed).is_err());
+        assert_eq!(merge(2 * needed).expect("merge"), 21);
+    }
+
+    #[test]
+    fn project_folders_named_like_a_package_cache_are_read() {
+        for dir in [
+            "app/registry/src",
+            "app/pkg/mod",
+            "app/registry/src/web/api",
+        ] {
+            let path = |name: &str| format!("{dir}/{name}");
+            let doc = scan_docker(&tar_of(&[
+                (&path("npm-shrinkwrap.json"), NPM_LOCK),
+                (&path("package-lock.json"), &NPM_LOCK[..60]),
+                (&path("a/bun.lockb"), b"x"),
+            ]))
+            .expect("scan");
+            assert_eq!(purls(&doc), [LODASH], "{dir}");
+            assert_eq!(unread(&doc), [path("package-lock.json")], "{dir}");
+            assert_eq!(doc.warnings.len(), 1, "{:?}", doc.warnings);
+            assert!(doc.warnings[0].contains(&path("a/bun.lockb")));
+        }
+        for path in [
+            "root/.cargo/registry/src/index.crates.io-6f17d22bba15001f/a-1.0.0/x/package-lock.json",
+            "go/pkg/mod/github.com/a/b@v1.2.3/x/package-lock.json",
+        ] {
+            let doc = scan_docker(&tar_of(&[(path, b"{")])).expect("scan");
+            assert!(doc.unread_inputs.is_empty(), "{path}");
+            assert_eq!(doc.warnings.len(), 1, "{path}: {:?}", doc.warnings);
+        }
+    }
+
+    #[test]
+    fn unsupported_package_data_in_images_is_named() {
+        for path in [
+            "var/lib/rpm/rpmdb.sqlite",
+            "var/lib/rpm/Packages",
+            "usr/lib/sysimage/rpm/Packages.db",
+            "usr/share/rpm/rpmdb.sqlite",
+            "var/lib/rpmmanifest/container-manifest-1",
+            "var/lib/rpmmanifest/container-manifest-2",
+            "app/Pipfile.lock",
+        ] {
+            let image = tar_of(&[(path, b"data"), ("srv/Cargo.lock", LOCK)]);
+            let doc = scan_docker(&image).expect("scan");
+            assert_eq!(doc.warnings.len(), 1, "{path}: {:?}", doc.warnings);
+            assert!(doc.warnings[0].contains(path), "{:?}", doc.warnings);
+            let rpm = path != "app/Pipfile.lock";
+            assert_eq!(doc.unread_rpm_databases == [path], rpm, "{path}");
+        }
+        let doc = scan_docker(&tar_of(&[
+            ("var/lib/rpm/Packages", b""),
+            ("app/Pipfile.lock", b"{}"),
+            ("app/requirements.txt", b"flask==3.0.0\n"),
+        ]))
+        .expect("scan");
+        assert!(doc.warnings.is_empty(), "{:?}", doc.warnings);
+        assert!(doc.unread_rpm_databases.is_empty());
+    }
+
+    #[test]
+    fn hard_links_to_symlinks_are_ignored_like_symlinks() {
+        let mut layer = tar::Builder::new(Vec::new());
+        append(&mut layer, "app/requirements.txt", b"flask==3.0.0\n");
+        append_symlink(&mut layer, "opt/app-prev/bin/start", "run");
+        append_hard_link(&mut layer, "opt/app/bin/start", "./opt/app-prev/bin/start");
+        append_symlink(&mut layer, "srv/yarn.lock", "../yarn.lock");
+        append_hard_link(&mut layer, "app/yarn.lock", "srv/yarn.lock");
+        let layer = layer.into_inner().expect("tar");
+        for archive in [docker_archive_of(&layer), layer] {
+            let doc = scan_docker(&archive).expect("scan");
+            assert_eq!(purls(&doc), ["pkg:pypi/flask@3.0.0"]);
+            assert!(doc.unread_inputs.is_empty(), "{:?}", doc.unread_inputs);
+        }
+    }
+
+    #[test]
+    fn components_read_through_links_to_a_lockfile_count_against_the_limit() {
+        let deps: String = (0..200)
+            .map(|i| format!("dep\texample.com/m{i}\tv1.0.0\n"))
+            .collect();
+        let binary = [
+            b"\x7fELF".as_slice(),
+            b"path\texample.com/app\n",
+            deps.as_bytes(),
+        ]
+        .concat();
+        let found = inspect_binary_bytes(&binary);
+        assert!(found.len() >= 200, "{}", found.len());
+        // Strings count too, not only the structs that hold them.
+        assert!(components_size(&found) > size_of_val(found.as_slice()) as u64 + 200 * 100);
+
+        // The executable is read through links in the first pass, and in the second one.
+        for target in ["app/package-lock.json", "root/data"] {
+            let mut layer = tar::Builder::new(Vec::new());
+            append(&mut layer, target, &binary);
+            append_hard_link(&mut layer, "app/yarn.lock", target);
+            for i in 0..20 {
+                append_hard_link(&mut layer, &format!("app/x{i}"), target);
+            }
+            let layer = layer.into_inner().expect("tar");
+            let scanner = NativeSbomScanner::with_default_parsers();
+            let scan = |limit: u64| {
+                let budget = Budget::new();
+                budget.retained.set(limit);
+                let (mut delta, _) =
+                    read_layer(&mut layer.as_slice(), scanner.parsers(), &budget, false)?;
+                delta.resolve_links(&mut layer.as_slice(), &budget.for_second_pass())?;
+                Ok::<_, WardError>(delta)
+            };
+            let needed = 20 * components_size(&found);
+            let err = scan(needed).map(|_| ()).expect_err(target).to_string();
+            assert!(err.contains("package metadata"), "{err}");
+            let delta = scan(2 * needed).expect(target);
+            let read = |file: &Option<LayerFile>| matches!(file, Some(LayerFile::Binary(c)) if c.len() == found.len());
+            assert!(delta.files.get("app/x19").is_some_and(read), "{target}");
+        }
+    }
+
+    #[test]
+    fn hard_links_in_layers_are_followed() {
+        let mut layer = tar::Builder::new(Vec::new());
+        // Not kept in the first pass: an unrelated path, and one only inspected as an executable.
+        append(&mut layer, "root/store/1", NPM_LOCK);
+        append(&mut layer, "app/a-store", LOCK);
+        append(&mut layer, "app/requirements.txt", b"flask==3.0.0\n");
+        append(&mut layer, "root/tool", b"#!/bin/sh\n");
+        append_hard_link(&mut layer, "app/package-lock.json", "root/store/1");
+        append_hard_link(&mut layer, "app/Cargo.lock", "./app/a-store");
+        append_hard_link(&mut layer, "srv/requirements.txt", "app/requirements.txt");
+        append_hard_link(&mut layer, "usr/bin/tool", "root/tool");
+        let layer = layer.into_inner().expect("tar");
+
+        let expected = [RING, LODASH, "pkg:pypi/flask@3.0.0"];
+        for doc in [
+            FakeRegistry::default().scan_layer(gzip(&layer), None),
+            scan_docker(&docker_archive_of(&layer)),
+            scan_docker(&layer),
+        ] {
+            let doc = doc.expect("scan");
+            assert_eq!(purls(&doc), expected);
+            assert!(doc.unread_inputs.is_empty(), "{:?}", doc.unread_inputs);
+        }
+    }
+
+    #[test]
+    fn hard_links_out_of_their_layer_are_resolved_or_unread() {
+        let mut top = tar::Builder::new(Vec::new());
+        append_hard_link(&mut top, "srv/Cargo.lock", "app/Cargo.lock");
+        append_hard_link(&mut top, "srv/yarn.lock", "gone");
+        let mut registry = FakeRegistry::default();
+        let layers = [
+            tar_of(&[("app/Cargo.lock", LOCK)]),
+            tar_of(&[("app/.wh.Cargo.lock", b"")]),
+        ];
+        let [base, whiteout] = layers.map(|l| registry.put(l));
+        let top = registry.put(top.into_inner().expect("tar"));
+        let mut scan = |layers: &[&Value]| {
+            let manifest = json!({ "layers": layers }).to_string().into_bytes();
+            let manifest = registry.put(manifest);
+            registry
+                .scan(manifest["digest"].as_str().expect("digest"))
+                .expect("scan")
+        };
+        let doc = scan(&[&base, &top, &whiteout]);
+        assert_eq!(purls(&doc), [RING]);
+        assert_eq!(unread(&doc), ["srv/yarn.lock"]);
+
+        let doc = scan(&[&base, &whiteout, &top]);
+        assert!(purls(&doc).is_empty());
+        assert_eq!(unread(&doc), ["srv/Cargo.lock", "srv/yarn.lock"]);
+    }
+
+    #[test]
+    fn attestations_in_an_index_are_not_images() {
+        let mut registry = FakeRegistry::default();
+        let layer = registry.put(tar_of(&[("app/Cargo.lock", LOCK)]));
+        let image = registry.put(json!({ "layers": [layer] }).to_string().into_bytes());
+        let mut attestation = registry.put(b"{\"layers\":[{}]}".to_vec());
+        let mut arm = image.clone();
+        arm["platform"] = json!({ "os": "linux", "architecture": "arm64" });
+        let mut unknown = attestation.clone();
+        unknown["platform"] = json!({ "os": "unknown", "architecture": "unknown" });
+        attestation["annotations"] = json!({ "vnd.docker.reference.type": "attestation-manifest" });
+
+        for (entries, found) in [
+            (json!([unknown, arm]), true),
+            (json!([attestation, image]), true),
+            (json!([unknown, attestation]), false),
+        ] {
+            let index = json!({ "manifests": entries }).to_string().into_bytes();
+            registry.0.insert("latest".to_string(), index);
+            let result = registry.scan("latest");
+            if found {
+                assert_eq!(purls(&result.expect("scan")), [RING]);
+            } else {
+                assert!(message(result).contains("lists no image manifest"));
+            }
+        }
+    }
+
+    #[test]
+    fn images_left_out_of_the_scan_are_named() {
+        let layer = tar_of(&[("app/Cargo.lock", LOCK)]);
+        let archive = |manifest: &str| {
+            let files: [(&str, &[u8]); 2] =
+                [("l.tar", &layer), ("manifest.json", manifest.as_bytes())];
+            scan_docker(&tar_of(&files)).expect("scan").warnings
+        };
+        let warnings = archive(r#"[{"Layers":["l.tar"]},{"Layers":["other.tar"]}]"#);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("only the first was scanned, 1 other(s)"));
+        assert!(archive(r#"[{"Layers":["l.tar"]},{"Layers":["l.tar"]}]"#).is_empty());
+
+        let manifest = json!({ "layers": [{ "digest": sha256(&layer) }] });
+        let manifest = manifest.to_string().into_bytes();
+        let id = sha256(&manifest);
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_layout(
+            dir.path(),
+            &id,
+            &[(&id, &manifest), (&sha256(&layer), &layer)],
+        );
+        let scan = |digests: &[&str]| {
+            let entries: Vec<Value> = digests.iter().map(|d| json!({ "digest": d })).collect();
+            let index = json!({ "manifests": entries }).to_string();
+            fs::write(dir.path().join("index.json"), index).expect("index.json");
+            let scanner = NativeSbomScanner::with_default_parsers();
+            scanner.scan_path(dir.path()).expect("scan").warnings
+        };
+        let several = |warnings: &[String]| warnings.iter().any(|w| w.contains("several images"));
+        assert!(several(&scan(&[&id, &sha256(b"other")])));
+        assert!(!several(&scan(&[&id, &id])));
+    }
+
+    #[test]
+    fn platforms_left_out_of_the_scan_are_named() {
+        let mut registry = FakeRegistry::default();
+        let mut platform = |arch: &str, file: &str, data: &[u8]| {
+            let layer = registry.put(tar_of(&[(file, data)]));
+            let mut image = registry.put(json!({ "layers": [layer] }).to_string().into_bytes());
+            image["platform"] = json!({ "os": "linux", "architecture": arch });
+            image
+        };
+        let amd = platform("amd64", "app/requirements.txt", b"flask==3.0.0\n");
+        let arm = platform("arm64", "app/Cargo.lock", LOCK);
+        let digest = |entry: &Value| entry["digest"].as_str().expect("digest").to_string();
+
+        // Remote image, by tag.
+        for (entries, warnings) in [(json!([arm, amd]), 1), (json!([amd]), 0)] {
+            let index = json!({ "manifests": entries }).to_string().into_bytes();
+            registry.0.insert("latest".to_string(), index);
+            let doc = registry.scan("latest").expect("scan");
+            assert_eq!(purls(&doc), ["pkg:pypi/flask@3.0.0"]);
+            assert_eq!(doc.warnings.len(), warnings, "{:?}", doc.warnings);
+            assert!(doc.warnings.iter().all(|w| w.contains("only linux/amd64")));
+        }
+
+        // Layout with the nested index buildx writes, complete or without the amd64 manifest.
+        let nested = registry.put(json!({ "manifests": [amd, arm] }).to_string().into_bytes());
+        for (missing, found, warning) in [
+            (vec![], Some("pkg:pypi/flask@3.0.0"), "only linux/amd64"),
+            (
+                vec![digest(&amd)],
+                Some(RING),
+                "1 other(s) were not. Listed but not in the layout: linux/amd64.",
+            ),
+            (vec![digest(&amd), digest(&arm)], None, "Cannot read"),
+        ] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let blobs: Vec<(&str, &[u8])> = registry
+                .0
+                .iter()
+                .filter(|(id, _)| id.starts_with("sha256:") && !missing.contains(id))
+                .map(|(id, data)| (id.as_str(), data.as_slice()))
+                .collect();
+            write_layout(dir.path(), &digest(&nested), &blobs);
+            let result = NativeSbomScanner::with_default_parsers().scan_path(dir.path());
+            let Some(found) = found else {
+                assert!(message(result).contains(warning));
+                continue;
+            };
+            let doc = result.expect("scan");
+            assert_eq!(purls(&doc), [found]);
+            let warned = doc.warnings.iter().any(|w| w.contains(warning));
+            assert!(warned, "{warning}: {:?}", doc.warnings);
+        }
+    }
+
+    #[test]
+    fn problems_of_an_image_survive_next_to_lockfiles() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let layer = tar_of(&[
+            ("app/package-lock.json", b"{"),
+            ("var/lib/rpm/rpmdb.sqlite", b"data"),
+        ]);
+        let manifest = json!({ "layers": [{ "digest": sha256(&layer) }] });
+        let manifest = manifest.to_string().into_bytes();
+        write_layout(
+            dir.path(),
+            &sha256(&manifest),
+            &[(&sha256(&manifest), &manifest), (&sha256(&layer), &layer)],
+        );
+        let scanner = NativeSbomScanner::with_default_parsers();
+        for with_lockfile in [false, true] {
+            if with_lockfile {
+                fs::write(dir.path().join("Cargo.lock"), LOCK).expect("lockfile");
+            }
+            let doc = scanner.scan_path(dir.path()).expect("scan");
+            assert_eq!(unread(&doc), ["app/package-lock.json"], "{with_lockfile}");
+            let warned = doc.warnings.iter().any(|w| w.contains("rpmdb.sqlite"));
+            assert!(warned, "{with_lockfile}: {:?}", doc.warnings);
+            assert_eq!(doc.unread_rpm_databases, ["var/lib/rpm/rpmdb.sqlite"]);
+        }
+    }
 }

@@ -8,6 +8,7 @@ use std::{
 use serde_json::{Value, json};
 use ward_core::review::{Review, review};
 
+use super::checks::Reports;
 use crate::cli::McpArgs;
 
 const PROTOCOLS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26"];
@@ -25,7 +26,7 @@ fn tools() -> Value {
         }),
         json!({
             "name": "ward_summary",
-            "description": "Summarize the selected Ward snapshot, including verification gaps.",
+            "description": "Summarize the selected Ward snapshot: source report, target, scan time, counts and verification gaps. newer_check_available is true when a later check was stored after this server started (restart to load it), and null for explicit report files or when the store cannot be read.",
             "inputSchema": {"type": "object", "additionalProperties": false}
         }),
         json!({
@@ -58,7 +59,12 @@ fn tools() -> Value {
     json!({"tools": list})
 }
 
-fn call(report: &Review<'_>, current: &Review<'_>, params: &Value) -> Result<Value, &'static str> {
+fn call(
+    reports: &Reports,
+    report: &Review<'_>,
+    current: &Review<'_>,
+    params: &Value,
+) -> Result<Value, &'static str> {
     let name = params["name"].as_str().ok_or("Expected a tool name")?;
     let args = match params.get("arguments") {
         Some(args) => args
@@ -70,7 +76,12 @@ fn call(report: &Review<'_>, current: &Review<'_>, params: &Value) -> Result<Val
 
     let result = match name {
         "ward_summary" if args.is_empty() => {
-            let result = json!({
+            let newer = reports.newer_check_available().unwrap_or_else(|error| {
+                eprintln!("warn: cannot look for newer checks: {error}");
+                None
+            });
+            let mut result = json!({
+                "newer_check_available": newer,
                 "components": report.components,
                 "findings": report.findings,
                 "exploited": report.exploited,
@@ -86,6 +97,7 @@ fn call(report: &Review<'_>, current: &Review<'_>, params: &Value) -> Result<Val
                 "removed": report.removed.len(),
                 "added_licenses": report.added_licenses.len()
             });
+            reports.identify(&mut result);
             result
         }
         "ward_license_changes" if args.keys().all(|key| key == "offset" || key == "limit") => {
@@ -184,7 +196,9 @@ fn call(report: &Review<'_>, current: &Review<'_>, params: &Value) -> Result<Val
                     })
                 })
                 .collect();
-            json!({"total": filtered.len(), "items": items})
+            let mut result = json!({"total": filtered.len(), "items": items});
+            reports.identify(&mut result);
+            result
         }
         "ward_summary" | "ward_findings" | "ward_history" | "ward_license_changes" => {
             return Err("Unexpected arguments");
@@ -252,7 +266,12 @@ fn stored_comparison(params: &Value) -> Result<Value, &'static str> {
     )))
 }
 
-fn reply(line: &str, report: &Review<'_>, current: &Review<'_>) -> Option<Value> {
+fn reply(
+    line: &str,
+    reports: &Reports,
+    report: &Review<'_>,
+    current: &Review<'_>,
+) -> Option<Value> {
     let Ok(request) = serde_json::from_str::<Value>(line) else {
         return Some(error(&Value::Null, -32700, "Parse error"));
     };
@@ -289,7 +308,7 @@ fn reply(line: &str, report: &Review<'_>, current: &Review<'_>) -> Option<Value>
                 Ok(result) => result,
                 Err(message) => return Some(error(id, -32602, message)),
             },
-            _ => match call(report, current, params) {
+            _ => match call(reports, report, current, params) {
                 Ok(result) => result,
                 Err(message) => return Some(error(id, -32602, message)),
             },
@@ -300,13 +319,12 @@ fn reply(line: &str, report: &Review<'_>, current: &Review<'_>) -> Option<Value>
 }
 
 fn serve(args: McpArgs) -> io::Result<()> {
-    let (current, baseline) =
-        super::checks::reports(args.current.as_deref(), args.baseline.as_deref())?;
-    let report = review(&current, baseline.as_ref());
-    let inventory = review(&current, None);
+    let reports = super::checks::reports(args.current.as_deref(), args.baseline.as_deref())?;
+    let report = reports.review();
+    let inventory = review(&reports.current.report, None);
     let mut output = io::stdout().lock();
     for line in io::stdin().lock().lines() {
-        if let Some(response) = reply(&line?, &report, &inventory) {
+        if let Some(response) = reply(&line?, &reports, &report, &inventory) {
             serde_json::to_writer(&mut output, &response)?;
             writeln!(output)?;
             output.flush()?;

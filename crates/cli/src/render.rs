@@ -3,8 +3,9 @@
 use std::env;
 use std::io::{self, IsTerminal, Write};
 
-use ward_core::models::{ScanResult, VulnMatch};
+use ward_core::models::{ScanResult, UnreadInput, VulnMatch};
 use ward_core::report::DISCLAIMER;
+use ward_core::sanitize::terminal;
 use ward_core::workspace::WorkspaceScanResult;
 
 /// Return `true` when ANSI styling should be emitted for `is_tty`.
@@ -133,7 +134,9 @@ fn exploited_tag(m: &VulnMatch) -> Option<&'static str> {
 
 fn clean_summary(raw: Option<&str>) -> Option<String> {
     let text = raw.map(str::trim).filter(|s| !s.is_empty())?;
-    Some(text.split_whitespace().collect::<Vec<_>>().join(" "))
+    Some(terminal(
+        &text.split_whitespace().collect::<Vec<_>>().join(" "),
+    ))
 }
 
 fn write_finding_card(
@@ -144,9 +147,10 @@ fn write_finding_card(
     color: bool,
 ) {
     let (badge, bar) = severity_badge_and_bar(m.severity.as_deref(), color);
-    let ident = m.cve_id.as_deref().or(m.osv_id.as_deref()).unwrap_or("—");
-    let pkg = m.component_name.as_deref().unwrap_or(&m.purl);
-    let ver = m.component_version.as_deref().unwrap_or("");
+    let ident = terminal(m.cve_id.as_deref().or(m.osv_id.as_deref()).unwrap_or("—"));
+    let pkg = &terminal(m.component_name.as_deref().unwrap_or(&m.purl));
+    let ver = &terminal(m.component_version.as_deref().unwrap_or(""));
+    let project_prefix = project_prefix.map(terminal);
 
     let mut meta_tags: Vec<String> = Vec::new();
     if let Some(score) = m.cvss_v3 {
@@ -172,7 +176,7 @@ fn write_finding_card(
         meta_tags.push(dim(&format!("[EPSS {:.1}%]", epss * 100.0), color));
     }
     if let Some(euvd) = m.euvd_id.as_deref() {
-        meta_tags.push(cyan(&format!("[{euvd}]"), color));
+        meta_tags.push(cyan(&format!("[{}]", terminal(euvd)), color));
     }
     if let Some(exp) = exploited_tag(m) {
         meta_tags.push(red_bold(&format!("[{exp}]"), color));
@@ -218,8 +222,83 @@ fn write_finding_card(
     let _ = writeln!(out);
 }
 
+/// Shown instead of "clean" when there was nothing to look up.
+const NOTHING_CHECKED: &str =
+    "Nothing was checked: no supported dependency files were found, or they list no packages.";
+
+/// What a scan did not cover.
+struct Gaps {
+    unverified: usize,
+    unread: usize,
+    /// An image has RPM packages Ward could not read.
+    rpm: bool,
+    kev_outdated: bool,
+}
+
+/// Verdict of a scan without matches. Only a scan that checked something, read everything
+/// and had a current KEV catalog is called clean.
+fn write_no_matches(
+    out: &mut impl Write,
+    clean: &str,
+    components: usize,
+    missing: &Gaps,
+    color: bool,
+) {
+    let &Gaps {
+        unverified,
+        unread,
+        rpm,
+        kev_outdated,
+    } = missing;
+    let mut gaps = Vec::new();
+    if unverified > 0 {
+        gaps.push(format!("{unverified} component(s) could not be verified"));
+    }
+    if unread > 0 {
+        gaps.push(format!("{unread} input(s) could not be read"));
+    }
+    if rpm {
+        gaps.push("the RPM packages of the image were not checked".to_string());
+    }
+    if kev_outdated {
+        gaps.push("the CISA KEV catalog is outdated".to_string());
+    }
+    let _ = if !gaps.is_empty() {
+        writeln!(
+            out,
+            "  {} No vulnerability matches{}; {}.",
+            yellow("▲", color),
+            if unverified > 0 || unread > 0 || rpm {
+                " among verified components"
+            } else {
+                ""
+            },
+            gaps.join(" and ")
+        )
+    } else if components == 0 {
+        writeln!(out, "  {} {NOTHING_CHECKED}", yellow("▲", color))
+    } else {
+        writeln!(out, "  {} {clean}", green("✓", color))
+    };
+}
+
+fn write_unread(out: &mut impl Write, unread: &[UnreadInput], color: bool) {
+    for input in unread {
+        let _ = writeln!(
+            out,
+            "  {} {}: {}",
+            red("▲ not read:", color),
+            terminal(&input.path),
+            terminal(&input.reason)
+        );
+    }
+}
+
 /// Format the one-line completion summary for a single-target scan.
 pub fn format_completion_banner(result: &ScanResult) -> String {
+    if result.sbom.components.is_empty() && result.matches.is_empty() {
+        return "[!] Scan complete: no components were checked.".to_string();
+    }
     let total = result.matches.len();
     let match_word = if total == 1 { "match" } else { "matches" };
     let critical = result
@@ -265,7 +344,12 @@ pub fn print_completion_banner(result: &ScanResult, to_stderr: bool) {
         .count();
     let styled = if !result.kev_hits().is_empty() || critical > 0 {
         red_bold(&line, color)
-    } else if !result.matches.is_empty() {
+    } else if !result.matches.is_empty()
+        || result.sbom.components.is_empty()
+        || result.has_unverified()
+        || !result.sbom.unread_rpm_databases.is_empty()
+        || result.kev_outdated()
+    {
         yellow(&line, color)
     } else {
         green(&line, color)
@@ -289,7 +373,7 @@ pub fn print_table(result: &ScanResult) {
         cyan_bold("◆ ward", color),
         dim(&format!("v{version}"), color),
         dim("·", color),
-        bold(&result.target, color)
+        bold(&terminal(&result.target), color)
     );
     let _ = writeln!(
         out,
@@ -344,25 +428,24 @@ pub fn print_table(result: &ScanResult) {
     }
 
     for warning in &result.warnings {
-        let _ = writeln!(out, "  {} {warning}", yellow("▲ warn:", color));
+        let _ = writeln!(out, "  {} {}", yellow("▲ warn:", color), terminal(warning));
     }
+    write_unread(&mut out, &result.sbom.unread_inputs, color);
     let _ = writeln!(out);
 
     if result.matches.is_empty() {
-        if result.unverified_components.is_empty() {
-            let _ = writeln!(
-                out,
-                "  {} Clean scan — no known vulnerability matches found.",
-                green("✓", color)
-            );
-        } else {
-            let _ = writeln!(
-                out,
-                "  {} No vulnerability matches among verified components; {} component(s) could not be verified.",
-                yellow("▲", color),
-                result.unverified_components.len()
-            );
-        }
+        write_no_matches(
+            &mut out,
+            "Clean scan — no known vulnerability matches found.",
+            comp_count,
+            &Gaps {
+                unverified: unverified_count,
+                unread: result.sbom.unread_inputs.len(),
+                rpm: !result.sbom.unread_rpm_databases.is_empty(),
+                kev_outdated: result.kev_outdated(),
+            },
+            color,
+        );
         let _ = writeln!(out, "\n  {}\n", dim(&format!("ⓘ {DISCLAIMER}"), color));
         return;
     }
@@ -415,6 +498,11 @@ pub fn format_workspace_completion_banner(result: &WorkspaceScanResult) -> Strin
     let critical = result.total_critical();
     let exploited_count = result.summary.total_kev_hits;
     let projects = result.summary.project_count;
+    if result.summary.total_components == 0 && total == 0 {
+        return format!(
+            "[!] Workspace scan complete ({projects} projects): no components were checked."
+        );
+    }
     if exploited_count > 0 {
         format!(
             "[+] Workspace scan complete ({projects} projects): {total} {match_word}, {critical} critical ({exploited_count} exploited KEV/EUVD)."
@@ -437,7 +525,12 @@ pub fn print_workspace_completion_banner(result: &WorkspaceScanResult, to_stderr
     let color = use_color(is_tty);
     let styled = if result.summary.total_kev_hits > 0 || result.total_critical() > 0 {
         red_bold(&line, color)
-    } else if result.summary.total_matches > 0 {
+    } else if result.summary.total_matches > 0
+        || result.summary.total_components == 0
+        || result.has_unverified()
+        || result.has_unread_rpm()
+        || result.kev_outdated()
+    {
         yellow(&line, color)
     } else {
         green(&line, color)
@@ -462,7 +555,7 @@ pub fn print_workspace_table(result: &WorkspaceScanResult) {
         dim(&format!("v{version}"), color),
         dim("·", color),
         dim("workspace", color),
-        bold(&result.root, color)
+        bold(&terminal(&result.root), color)
     );
     let _ = writeln!(
         out,
@@ -521,12 +614,18 @@ pub fn print_workspace_table(result: &WorkspaceScanResult) {
         for warning in &p.result.warnings {
             let _ = writeln!(
                 out,
-                "  {} [{}] {warning}",
+                "  {} [{}] {}",
                 yellow("▲ warn:", color),
-                p.relative_path
+                terminal(&p.relative_path),
+                terminal(warning)
             );
         }
     }
+    for warning in &result.warnings {
+        let _ = writeln!(out, "  {} {}", yellow("▲ warn:", color), terminal(warning));
+    }
+    let unread = result.all_unread_inputs();
+    write_unread(&mut out, &unread, color);
     let _ = writeln!(out);
 
     let name_w = result
@@ -553,14 +652,19 @@ pub fn print_workspace_table(result: &WorkspaceScanResult) {
             red_bold("●", color)
         } else if m_cnt > 0 {
             yellow("●", color)
+        } else if p.result.has_unverified()
+            || !p.result.sbom.unread_rpm_databases.is_empty()
+            || p.result.kev_outdated()
+        {
+            yellow("▲", color)
         } else {
             green("✓", color)
         };
         let _ = writeln!(
             out,
             "  {icon} {}  {}  {}  ({} components, {} matches{})",
-            bold(&format!("{:<name_w$}", p.name), color),
-            dim(&format!("{:<path_w$}", p.relative_path), color),
+            bold(&format!("{:<name_w$}", terminal(&p.name)), color),
+            dim(&format!("{:<path_w$}", terminal(&p.relative_path)), color),
             cyan(&eco, color),
             p.result.sbom.components.len(),
             m_cnt,
@@ -585,20 +689,18 @@ pub fn print_workspace_table(result: &WorkspaceScanResult) {
 
     if all_matches.is_empty() {
         let _ = writeln!(out);
-        if result.summary.total_unverified == 0 {
-            let _ = writeln!(
-                out,
-                "  {} Clean workspace — no known vulnerability matches found.",
-                green("✓", color)
-            );
-        } else {
-            let _ = writeln!(
-                out,
-                "  {} No vulnerability matches among verified components; {} component(s) across the workspace could not be verified.",
-                yellow("▲", color),
-                result.summary.total_unverified
-            );
-        }
+        write_no_matches(
+            &mut out,
+            "Clean workspace — no known vulnerability matches found.",
+            result.summary.total_components,
+            &Gaps {
+                unverified: result.summary.total_unverified,
+                unread: unread.len(),
+                rpm: result.has_unread_rpm(),
+                kev_outdated: result.kev_outdated(),
+            },
+            color,
+        );
         let _ = writeln!(out, "\n  {}\n", dim(&format!("ⓘ {DISCLAIMER}"), color));
         return;
     }

@@ -18,6 +18,7 @@ pub mod pipeline;
 pub mod providers;
 pub mod report;
 pub mod review;
+pub mod sanitize;
 pub mod sbom;
 pub mod scope;
 pub mod vexfile;
@@ -35,7 +36,7 @@ use crate::providers::{
 /// Configuration options for executing a scan via [`run_scan`].
 #[derive(Debug, Clone)]
 pub struct ScanOptions {
-    /// Target directory, lockfile, or CycloneDX JSON file.
+    /// Target directory, lockfile, or CycloneDX/SPDX JSON file.
     pub target: String,
     /// Vulnerability enrichment providers to run (any subset; empty = OSV + CISA KEV only).
     pub enrich: Vec<EnrichProvider>,
@@ -94,8 +95,8 @@ pub fn run_scan(opts: &ScanOptions, cache: &Cache) -> Result<ScanResult> {
     let sbom_provider = NativeSbomProvider::new().with_excluded_dirs(excluded);
     let advisory_provider = OsvAdvisoryProvider::new(cache);
     let kev_provider = CisaKevProvider::new(cache, false);
-    let nvd_enricher = NvdEnricher;
-    let epss_enricher = EpssEnricher;
+    let nvd_enricher = NvdEnricher::default();
+    let epss_enricher = EpssEnricher::default();
     let euvd_enricher = EuvdEnricher::new(cache);
 
     let mut pipeline = ScanPipeline::new(&sbom_provider, &advisory_provider, &kev_provider);

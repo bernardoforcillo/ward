@@ -1,40 +1,56 @@
 //! Offline reports for local use and GitHub Actions.
 use crate::cli::ReviewArgs;
 use std::{
+    fmt::Display,
     fs,
     io::{self, Write},
     path::Path,
     process::ExitCode,
 };
-use ward_core::review::{Report, Review, review};
+use ward_core::review::{Report, Review};
+use ward_core::sanitize::markdown_code;
+
+use super::checks::{Reports, in_file};
 
 pub(super) fn load(path: &Path) -> io::Result<Report> {
-    serde_json::from_slice(&fs::read(path)?).map_err(|e| {
+    let bytes = fs::read(path).map_err(|e| in_file(&path.display(), &e))?;
+    parse(&path.display(), &bytes)
+}
+
+/// Parse a Ward JSON report, naming the file or check it came from when it is something else.
+pub(super) fn parse(name: &dyn Display, bytes: &[u8]) -> io::Result<Report> {
+    serde_json::from_slice(bytes).map_err(|e| {
         io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("{}: invalid Ward JSON ({e})", path.display()),
+            format!(
+                "{name}: invalid Ward JSON ({e}). Expected the output of `ward scan --format json`."
+            ),
         )
     })
 }
 
 // Never allow package metadata to create Markdown links, table rows or HTML.
 fn cell(value: &str) -> String {
-    let safe: String = value
-        .chars()
-        .take(160)
-        .map(|c| {
-            if c.is_alphanumeric() || " ._/@%+=:,-".contains(c) {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    format!("`{safe}`")
+    markdown_code(&value.chars().take(160).collect::<String>())
 }
 
-fn markdown(r: &Review<'_>, mut out: impl Write) -> io::Result<()> {
+fn markdown(r: &Review<'_>, reports: &Reports, mut out: impl Write) -> io::Result<()> {
     writeln!(out, "## Ward security review\n")?;
+    // Say what is being reviewed, so a stale or foreign report cannot pass for the current scan.
+    for (label, report) in [
+        ("Report", Some(&reports.current)),
+        ("Baseline", reports.baseline.as_ref()),
+    ] {
+        if let Some(loaded) = report {
+            writeln!(
+                out,
+                "{label}: {} · target {} · scanned {}\n",
+                cell(&loaded.name),
+                cell(loaded.report.target()),
+                loaded.report.scanned_at()
+            )?;
+        }
+    }
     writeln!(
         out,
         "**{} components** · {} findings · {} known exploited · {} skipped · {} unverified · {} warnings\n",
@@ -111,21 +127,23 @@ fn markdown(r: &Review<'_>, mut out: impl Write) -> io::Result<()> {
 }
 
 fn execute(args: ReviewArgs) -> io::Result<()> {
-    let (current, base) =
-        super::checks::reports(args.current.as_deref(), args.baseline.as_deref())?;
-    let result = review(&current, base.as_ref());
+    let reports = super::checks::reports(args.current.as_deref(), args.baseline.as_deref())?;
+    let result = reports.review();
     let mut out = io::stdout().lock();
     if args.json {
-        serde_json::to_writer_pretty(&mut out, &result)?;
+        let mut value = serde_json::to_value(&result)?;
+        reports.identify(&mut value);
+        serde_json::to_writer_pretty(&mut out, &value)?;
         writeln!(out)?;
     } else {
-        markdown(&result, &mut out)?;
+        markdown(&result, &reports, &mut out)?;
     }
     if let Some(path) = args.github_output {
         let mut file = fs::OpenOptions::new()
             .append(true)
             .create(true)
-            .open(path)?;
+            .open(&path)
+            .map_err(|e| in_file(&path.display(), &e))?;
         writeln!(
             file,
             "components={}\nfindings={}\nexploited={}\nunverified={}\nskipped={}",

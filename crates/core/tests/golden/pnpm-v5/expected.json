@@ -1,0 +1,68 @@
+[
+  {
+    "bom_ref": "npm:github.com/owner/repo/0123456789abcdef0123456789abcdef01234567",
+    "dependencies": [],
+    "hashes": {},
+    "licenses": [],
+    "name": "github.com/owner/repo/0123456789abcdef0123456789abcdef01234567",
+    "purl": null,
+    "skipped_reason": "local, Git or URL package, not an npm registry release",
+    "type": "library",
+    "version": null
+  },
+  {
+    "bom_ref": "pkg:npm/@babel/core@7.0.0",
+    "dependencies": [],
+    "hashes": {},
+    "licenses": [],
+    "name": "@babel/core",
+    "purl": "pkg:npm/@babel/core@7.0.0",
+    "skipped_reason": null,
+    "type": "library",
+    "version": "7.0.0"
+  },
+  {
+    "bom_ref": "pkg:npm/@mui/x@5.0.0",
+    "dependencies": [],
+    "hashes": {},
+    "licenses": [],
+    "name": "@mui/x",
+    "purl": "pkg:npm/@mui/x@5.0.0",
+    "skipped_reason": null,
+    "type": "library",
+    "version": "5.0.0"
+  },
+  {
+    "bom_ref": "pkg:npm/foo@1.0.0",
+    "dependencies": [],
+    "hashes": {},
+    "licenses": [],
+    "name": "foo",
+    "purl": "pkg:npm/foo@1.0.0",
+    "skipped_reason": null,
+    "type": "library",
+    "version": "1.0.0"
+  },
+  {
+    "bom_ref": "pkg:npm/next@12.0.0",
+    "dependencies": [],
+    "hashes": {},
+    "licenses": [],
+    "name": "next",
+    "purl": "pkg:npm/next@12.0.0",
+    "skipped_reason": null,
+    "type": "library",
+    "version": "12.0.0"
+  },
+  {
+    "bom_ref": "pkg:npm/react@17.0.2",
+    "dependencies": [],
+    "hashes": {},
+    "licenses": [],
+    "name": "react",
+    "purl": "pkg:npm/react@17.0.2",
+    "skipped_reason": null,
+    "type": "library",
+    "version": "17.0.2"
+  }
+]

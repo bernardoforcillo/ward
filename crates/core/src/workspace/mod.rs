@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
-use crate::models::{FailOn, SbomDocument, SbomMetadata, SbomTool, ScanResult};
+use crate::models::{FailOn, SbomDocument, SbomMetadata, SbomTool, ScanResult, UnreadInput};
 use crate::sbom::native::detect_root_project_metadata;
 
 pub use discover::{detect_ecosystems, discover_workspace, discover_workspace_scoped};
@@ -69,12 +69,49 @@ pub struct WorkspaceScanResult {
     pub summary: WorkspaceSummary,
     /// Per-project scan results.
     pub projects: Vec<ProjectScanResult>,
+    /// Notes on dependencies in scope that no project covers, such as a manifest without lockfile.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+    /// Unreadable inputs outside every project; see [`Self::all_unread_inputs`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unread_inputs: Vec<UnreadInput>,
 }
 
 impl WorkspaceScanResult {
-    /// Return `true` if any project in the workspace has unverified components.
+    /// Return `true` if any project has unverified components, or an input could not be read.
     pub fn has_unverified(&self) -> bool {
-        self.summary.total_unverified > 0
+        self.summary.total_unverified > 0 || !self.all_unread_inputs().is_empty()
+    }
+
+    /// Every input that could not be read, inside or outside a project, relative to the root.
+    pub fn all_unread_inputs(&self) -> Vec<UnreadInput> {
+        let mut all = self.unread_inputs.clone();
+        for project in &self.projects {
+            all.extend(project.result.sbom.unread_inputs.iter().map(|input| {
+                let path = match (project.relative_path.as_str(), input.path.as_str()) {
+                    (".", path) => path.to_string(),
+                    (project, ".") => project.to_string(),
+                    (project, path) => format!("{project}/{path}"),
+                };
+                UnreadInput {
+                    path,
+                    reason: input.reason.clone(),
+                }
+            }));
+        }
+        all
+    }
+
+    /// Return `true` if an image in any project has RPM packages that were not checked.
+    pub fn has_unread_rpm(&self) -> bool {
+        self.projects
+            .iter()
+            .any(|p| !p.result.sbom.unread_rpm_databases.is_empty())
+    }
+
+    /// Return `true` if the KEV catalog was too old to rely on for any project.
+    pub fn kev_outdated(&self) -> bool {
+        self.projects.iter().any(|p| p.result.kev_outdated())
     }
     /// Return `true` if any project in the workspace meets the `--fail-on` threshold.
     pub fn fails(&self, threshold: FailOn) -> bool {
@@ -142,6 +179,7 @@ impl WorkspaceScanResult {
                 lifecycle: Some("pre-build".to_string()),
             },
             components,
+            unread_inputs: self.all_unread_inputs(),
             // Deterministic so a separately rendered VEX can reference this exact SBOM.
             serial_number: format!(
                 "urn:uuid:{}",

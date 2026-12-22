@@ -162,12 +162,24 @@ pub enum Commands {
     Scan(Box<ScanArgs>),
     /// Summarize Ward JSON and optionally compare it with a previous scan offline.
     Review(ReviewArgs),
-    /// Set the baseline for stored checks from a Ward JSON report.
-    SetBaseline { report: PathBuf },
+    /// Set the baseline for stored checks from a stored check or a Ward JSON report.
+    SetBaseline {
+        /// Check ID from `ward history`, or path of a report written by `ward scan --format json`.
+        #[arg(value_name = "CHECK_ID|REPORT")]
+        report: PathBuf,
+    },
     /// Compare two stored check IDs from ward history.
-    CompareChecks { baseline: String, current: String },
+    CompareChecks {
+        /// Older check ID (`history/<time>-ward-check-<suffix>.json`).
+        #[arg(value_name = "BASELINE_ID")]
+        baseline: String,
+        /// Newer check ID.
+        #[arg(value_name = "CURRENT_ID")]
+        current: String,
+    },
     /// Summarize recent stored checks as a time series.
     History {
+        /// Number of checks to read, newest last (1 to 50).
         #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u32).range(1..=50))]
         limit: u32,
     },
@@ -226,7 +238,9 @@ fn parse_output_spec(raw: &str) -> Result<OutputSpec, String> {
 /// reusable struct, so a new feature adds a flag to one group instead of growing a flat list.
 #[derive(Debug, Args)]
 pub struct ScanArgs {
-    /// Local directory, lockfile, or CycloneDX JSON file.
+    /// Local directory, lockfile, CycloneDX or SPDX JSON file, compiled binary, image tarball or OCI layout;
+    /// otherwise a remote image such as `alpine:3.20`. A path starting with `./` or `/` is never
+    /// taken for an image, one starting with `oci://` always is.
     #[arg(default_value = ".")]
     pub target: String,
 
@@ -300,7 +314,7 @@ pub struct OutputArgs {
     /// and a `manifest.json` with the SHA-256 of each file. With a key set, CycloneDX files are signed and the CSAF file and manifest get a `.sig` file.
     #[arg(long, help_heading = "Output")]
     pub bundle: Option<PathBuf>,
-    /// Save this verified scan in the configured check history.
+    /// Save this verified scan in the configured check history and print its check ID on stderr.
     #[arg(long, help_heading = "Output")]
     pub save_check: bool,
 }
@@ -383,7 +397,7 @@ impl EnrichmentArgs {
 /// What makes the run fail (exit code) or warn.
 #[derive(Debug, Args)]
 pub struct PolicyArgs {
-    /// Exit 1 when threshold is met.
+    /// Exit 1 when threshold is met. Known malicious packages meet every threshold but `none`.
     #[arg(long = "fail-on", value_enum, default_value_t = FailOnArg::Kev, help_heading = "Policy")]
     pub fail_on: FailOnArg,
 
@@ -393,7 +407,9 @@ pub struct PolicyArgs {
     #[arg(long = "license-deny", value_delimiter = ',', help_heading = "Policy")]
     pub license_deny: Vec<String>,
 
-    /// Allow exit 0/1 even when some components could not be verified (e.g. OSV errors).
+    /// Allow exit 0/1 even when some components could not be verified (e.g. OSV errors), some
+    /// files could not be read, or the CISA KEV catalog is over 7 days old and cannot be
+    /// refreshed.
     #[arg(long = "allow-partial", help_heading = "Policy")]
     pub allow_partial: bool,
 

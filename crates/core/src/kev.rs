@@ -1,6 +1,7 @@
 //! CISA Known Exploited Vulnerabilities (KEV) catalog parsing, indexing, and sync.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use jiff::tz::TimeZone;
 use jiff::{SignedDuration, Timestamp, civil};
@@ -9,7 +10,7 @@ use serde_json::Value;
 use crate::cache::Cache;
 use crate::error::{Result, WardError};
 use crate::http::{self, HTTP_TIMEOUT};
-use crate::models::KevEntry;
+use crate::models::{KevCatalogStatus, KevEntry};
 
 /// Primary CISA KEV JSON feed URL.
 pub const KEV_URL: &str =
@@ -23,6 +24,27 @@ pub const KEV_SOURCES: [&str; 2] = [KEV_URL, KEV_FALLBACK_URL];
 
 /// Time-to-live for cached KEV catalogs before automatic online refresh.
 pub const KEV_TTL_HOURS: i64 = 24;
+
+/// Oldest cached KEV catalog a scan relies on when it cannot be refreshed.
+pub const KEV_MAX_AGE_DAYS: i64 = 7;
+
+/// KEV entries by CVE, with the state of the catalog they come from.
+#[derive(Debug, Default, Clone)]
+pub struct KevIndex {
+    /// Entries keyed by uppercase CVE ID, shared by the projects of a workspace scan.
+    pub entries: Arc<HashMap<String, KevEntry>>,
+    /// Age of the catalog, when the provider knows it.
+    pub status: Option<KevCatalogStatus>,
+    /// Problems to report with the scan, such as a failed refresh.
+    pub warnings: Vec<String>,
+}
+
+/// Whether a catalog of this age (or of unknown age) is too old to rely on.
+pub fn is_catalog_outdated(fetched_at: Option<Timestamp>) -> bool {
+    fetched_at.is_none_or(|ts| {
+        Timestamp::now().duration_since(ts) > SignedDuration::from_hours(KEV_MAX_AGE_DAYS * 24)
+    })
+}
 
 fn parse_kev_date(value: Option<&Value>) -> Option<Timestamp> {
     let text = value?.as_str()?.trim();
@@ -124,12 +146,16 @@ fn fetch_kev_payload(agent: &ureq::Agent, url: &str) -> Result<Value> {
         .body_mut()
         .read_json()
         .map_err(|e| WardError::Kev(format!("invalid KEV JSON from {url}: {e}")))?;
-    if !payload.is_object() || payload.get("vulnerabilities").is_none() {
-        return Err(WardError::Kev(
-            "KEV catalog JSON is missing a vulnerabilities array.".to_string(),
-        ));
-    }
+    check_catalog(&payload).map_err(|e| WardError::Kev(format!("{url}: {e}")))?;
     Ok(payload)
+}
+
+/// Reject a payload without any KEV entry: it must never replace a good catalog.
+fn check_catalog(payload: &Value) -> std::result::Result<(), &'static str> {
+    if parse_kev_catalog(payload).is_empty() {
+        return Err("KEV catalog JSON contains no vulnerabilities.");
+    }
+    Ok(())
 }
 
 /// Download the latest CISA KEV catalog and persist it in the local SQLite cache.
@@ -169,26 +195,74 @@ pub fn refresh(cache: &Cache) -> Result<(usize, Timestamp)> {
 }
 
 /// Load the CISA KEV index, refreshing online when stale or when `force_refresh` is set.
+///
+/// This drops the catalog state; use [`load_catalog`] to learn about a failed refresh.
 pub fn load_index(cache: &Cache, force_refresh: bool) -> Result<HashMap<String, KevEntry>> {
-    let fetched = cache.get_kev_fetched_at()?;
-    let stale = fetched
-        .map(|ts| Timestamp::now().duration_since(ts) > SignedDuration::from_hours(KEV_TTL_HOURS))
-        .unwrap_or(true);
+    load_catalog(cache, force_refresh).map(|index| Arc::unwrap_or_clone(index.entries))
+}
 
-    if (stale || force_refresh)
-        && let Err(err) = refresh(cache)
-        && cache.get_kev_catalog()?.is_none()
-    {
-        return Err(err);
-    }
+/// Load the CISA KEV catalog, refreshing online when stale or when `force_refresh` is set.
+///
+/// When the refresh fails, the cached catalog is used with a warning that names its date, and is
+/// marked outdated after [`KEV_MAX_AGE_DAYS`]. Without a usable cached catalog this is an error.
+pub fn load_catalog(cache: &Cache, force_refresh: bool) -> Result<KevIndex> {
+    load_catalog_with(cache, force_refresh, refresh_only)
+}
 
-    let payload = cache.get_kev_catalog()?;
-    match payload {
-        Some(body) => Ok(index_kev_by_cve(parse_kev_catalog(&body))),
-        None => Err(WardError::Kev(
-            "CISA KEV catalog is unavailable.".to_string(),
-        )),
+/// [`refresh`] without its statistics.
+pub(crate) fn refresh_only(cache: &Cache) -> Result<()> {
+    refresh(cache).map(|_| ())
+}
+
+/// [`load_catalog`] with the download as a parameter.
+pub(crate) fn load_catalog_with(
+    cache: &Cache,
+    force_refresh: bool,
+    refresh: impl FnOnce(&Cache) -> Result<()>,
+) -> Result<KevIndex> {
+    let stale = cache.get_kev_fetched_at()?.is_none_or(|ts| {
+        Timestamp::now().duration_since(ts) > SignedDuration::from_hours(KEV_TTL_HOURS)
+    });
+    let failure = if stale || force_refresh {
+        refresh(cache).err()
+    } else {
+        None
+    };
+
+    let fetched_at = cache.get_kev_fetched_at()?;
+    let entries = cache
+        .get_kev_catalog()?
+        .map(|body| index_kev_by_cve(parse_kev_catalog(&body)));
+    let entries = match (entries, &failure) {
+        (Some(entries), None) => entries,
+        (Some(entries), Some(_)) if !entries.is_empty() => entries,
+        _ => {
+            return Err(failure.unwrap_or_else(|| {
+                WardError::Kev("CISA KEV catalog is unavailable.".to_string())
+            }));
+        }
+    };
+
+    let mut warnings = Vec::new();
+    let mut outdated = false;
+    if let Some(err) = failure {
+        outdated = is_catalog_outdated(fetched_at);
+        let date = fetched_at.map_or_else(
+            || "an unknown date".to_string(),
+            |ts| ts.strftime("%Y-%m-%d").to_string(),
+        );
+        warnings.push(format!(
+            "CISA KEV refresh failed; using the catalog of {date}, so CVEs exploited since then may be missing ({err})."
+        ));
     }
+    Ok(KevIndex {
+        entries: Arc::new(entries),
+        status: Some(KevCatalogStatus {
+            fetched_at,
+            outdated,
+        }),
+        warnings,
+    })
 }
 
 #[cfg(test)]
@@ -211,5 +285,63 @@ mod date_tests {
             Some("2024-03-05T08:20:30Z")
         );
         assert_eq!(parsed("soon"), None);
+    }
+}
+
+#[cfg(test)]
+mod catalog_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn cache_aged(days: i64, catalog: &Value) -> (tempfile::TempDir, Cache) {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path().join("cache.db")).unwrap();
+        let then = Timestamp::now() - SignedDuration::from_hours(days * 24);
+        cache.save_kev_catalog_at(catalog, then).unwrap();
+        (dir, cache)
+    }
+
+    fn offline(_: &Cache) -> Result<()> {
+        Err(WardError::Kev("offline".to_string()))
+    }
+
+    #[test]
+    fn a_failed_refresh_warns_and_an_old_catalog_is_outdated() {
+        let catalog = json!({"vulnerabilities": [{"cveID": "CVE-2020-0001"}]});
+        for (days, outdated) in [(2, false), (8, true)] {
+            let (_dir, cache) = cache_aged(days, &catalog);
+            let index = load_catalog_with(&cache, false, offline).unwrap();
+            assert_eq!(index.entries.len(), 1);
+            let status = index.status.unwrap();
+            assert_eq!(status.outdated, outdated, "{days} days");
+            let date = status.fetched_at.unwrap().strftime("%Y-%m-%d").to_string();
+            assert_eq!(index.warnings.len(), 1);
+            assert!(index.warnings[0].contains(&date), "{:?}", index.warnings);
+        }
+    }
+
+    #[test]
+    fn a_successful_refresh_clears_the_outdated_state() {
+        let catalog = json!({"vulnerabilities": [{"cveID": "CVE-2020-0001"}]});
+        let (_dir, cache) = cache_aged(30, &catalog);
+        let index =
+            load_catalog_with(&cache, false, |cache| cache.save_kev_catalog(&catalog)).unwrap();
+        assert!(index.warnings.is_empty());
+        assert!(!index.status.unwrap().outdated);
+    }
+
+    #[test]
+    fn an_empty_catalog_is_never_accepted() {
+        for payload in [
+            json!({"vulnerabilities": null}),
+            json!({"vulnerabilities": []}),
+            json!({"vulnerabilities": [{"product": "x"}]}),
+            json!([]),
+        ] {
+            assert!(check_catalog(&payload).is_err(), "{payload}");
+        }
+        assert!(check_catalog(&json!({"vulnerabilities": [{"cveID": "CVE-1-1"}]})).is_ok());
+        let (_dir, cache) = cache_aged(2, &json!({"vulnerabilities": []}));
+        assert!(load_catalog_with(&cache, false, offline).is_err());
     }
 }

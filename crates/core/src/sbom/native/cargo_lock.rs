@@ -1,13 +1,15 @@
 //! Pure-Rust parser for `Cargo.lock` with SHA-256 checksums and dependency graph extraction.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::models::Component;
 use crate::sbom::native::LockfileParser;
-use crate::sbom::native::util::{VCS_URL_PROP, normalize_vcs_url, parse_author_entity};
-use crate::sbom::purl::normalize_purl;
+use crate::sbom::native::util::{
+    VCS_URL_PROP, make_library_component, make_skipped_component, normalize_vcs_url,
+    parse_author_entity, public_vcs_url, push_unique,
+};
 
 /// Parses Rust `Cargo.lock` files into normalized Cargo components with dependencies and checksums.
 #[derive(Debug, Default, Clone, Copy)]
@@ -16,6 +18,7 @@ pub struct CargoLockParser;
 struct RawCargoPkg {
     name: String,
     version: String,
+    source: Option<String>,
     checksum: Option<String>,
     raw_deps: Vec<String>,
 }
@@ -60,18 +63,22 @@ impl LockfileParser for CargoLockParser {
         let mut in_deps = false;
         let mut name: Option<String> = None;
         let mut version: Option<String> = None;
+        let mut source: Option<String> = None;
         let mut checksum: Option<String> = None;
         let mut raw_deps: Vec<String> = Vec::new();
 
         let flush = |raw_pkgs: &mut Vec<RawCargoPkg>,
                      name: &mut Option<String>,
                      version: &mut Option<String>,
+                     source: &mut Option<String>,
                      checksum: &mut Option<String>,
                      raw_deps: &mut Vec<String>| {
+            let source = source.take();
             if let (Some(n), Some(v)) = (name.take(), version.take()) {
                 raw_pkgs.push(RawCargoPkg {
                     name: n,
                     version: v,
+                    source,
                     checksum: checksum.take(),
                     raw_deps: std::mem::take(raw_deps),
                 });
@@ -90,6 +97,7 @@ impl LockfileParser for CargoLockParser {
                     &mut raw_pkgs,
                     &mut name,
                     &mut version,
+                    &mut source,
                     &mut checksum,
                     &mut raw_deps,
                 );
@@ -102,6 +110,7 @@ impl LockfileParser for CargoLockParser {
                     &mut raw_pkgs,
                     &mut name,
                     &mut version,
+                    &mut source,
                     &mut checksum,
                     &mut raw_deps,
                 );
@@ -123,6 +132,8 @@ impl LockfileParser for CargoLockParser {
                 name = parse_toml_string_value(line);
             } else if line.starts_with("version") {
                 version = parse_toml_string_value(line);
+            } else if line.starts_with("source") {
+                source = parse_toml_string_value(line);
             } else if line.starts_with("checksum") {
                 checksum = parse_toml_string_value(line);
             } else if line.starts_with("dependencies") && line.contains('[') {
@@ -136,67 +147,65 @@ impl LockfileParser for CargoLockParser {
             &mut raw_pkgs,
             &mut name,
             &mut version,
+            &mut source,
             &mut checksum,
             &mut raw_deps,
         );
 
-        // Index package PURLs by name for dependency resolution.
-        let mut by_name: HashMap<&str, Vec<String>> = HashMap::new();
-        for pkg in &raw_pkgs {
-            if let Some(purl) =
-                normalize_purl(Some(&format!("pkg:cargo/{}@{}", pkg.name, pkg.version)))
-            {
-                by_name.entry(pkg.name.as_str()).or_default().push(purl);
-            }
+        let mut components: Vec<Component> = raw_pkgs.iter().map(cargo_component).collect();
+        let mut by_name: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (idx, pkg) in raw_pkgs.iter().enumerate() {
+            by_name.entry(pkg.name.as_str()).or_default().push(idx);
         }
+        let refs: Vec<Option<String>> = components.iter().map(|c| c.bom_ref.clone()).collect();
 
-        let mut components = Vec::with_capacity(raw_pkgs.len());
-        for pkg in &raw_pkgs {
-            let purl = normalize_purl(Some(&format!("pkg:cargo/{}@{}", pkg.name, pkg.version)));
-            let mut hashes = BTreeMap::new();
-            if let Some(cs) = &pkg.checksum {
-                hashes.insert("SHA-256".to_string(), cs.clone());
-            }
-
-            let mut dependencies = Vec::new();
-            for dep_str in &pkg.raw_deps {
-                let mut parts = dep_str.split_whitespace();
-                let Some(dep_name) = parts.next() else {
+        for (pkg, comp) in raw_pkgs.iter().zip(&mut components) {
+            for dep in &pkg.raw_deps {
+                // `name`, `name version` or `name version (source)`: as much as is unambiguous.
+                let mut parts = dep.split_whitespace();
+                let Some(candidates) = parts.next().and_then(|n| by_name.get(n)) else {
                     continue;
                 };
-                let resolved = if let Some(dep_ver) = parts.next() {
-                    normalize_purl(Some(&format!("pkg:cargo/{dep_name}@{dep_ver}")))
-                } else {
-                    by_name.get(dep_name).and_then(|list| list.first()).cloned()
-                };
-                if let Some(dep_purl) = resolved
-                    && !dependencies.contains(&dep_purl)
-                {
-                    dependencies.push(dep_purl);
+                let version = parts.next();
+                let source = parts
+                    .next()
+                    .map(|s| s.trim_start_matches('(').trim_end_matches(')'));
+                let target = candidates.iter().find(|&&idx| {
+                    version.is_none_or(|v| raw_pkgs[idx].version == v)
+                        && source.is_none_or(|s| raw_pkgs[idx].source.as_deref() == Some(s))
+                });
+                if let Some(id) = target.and_then(|&idx| refs[idx].clone()) {
+                    push_unique(&mut comp.dependencies, id);
                 }
             }
-
-            let skipped_reason = if purl.is_some() {
-                None
-            } else {
-                Some("invalid or missing PURL".to_string())
-            };
-            components.push(Component {
-                component_type: "library".to_string(),
-                bom_ref: purl.clone(),
-                name: pkg.name.clone(),
-                version: Some(pkg.version.clone()),
-                purl,
-                supplier: None,
-                licenses: Vec::new(),
-                hashes,
-                dependencies,
-                properties: BTreeMap::new(),
-                skipped_reason,
-            });
         }
         components
     }
+}
+
+/// Only packages with a registry `source` are crates.io releases: Cargo writes `git+...` for Git
+/// dependencies and no source at all for workspace members and path dependencies.
+fn cargo_component(pkg: &RawCargoPkg) -> Component {
+    let (name, version) = (pkg.name.as_str(), pkg.version.as_str());
+    let mut comp = match pkg.source.as_deref() {
+        Some(git) if git.starts_with("git+") => {
+            let reason = "installed from Git, not from crates.io";
+            let mut comp = make_skipped_component("cargo", name, Some(version), reason);
+            if let Some(url) = public_vcs_url(git) {
+                comp.properties.insert(VCS_URL_PROP.to_string(), url);
+            }
+            comp
+        }
+        None if pkg.checksum.is_none() => {
+            let reason = "local package, not a crates.io release";
+            make_skipped_component("cargo", name, Some(version), reason)
+        }
+        _ => make_library_component(name, version, &format!("pkg:cargo/{name}@{version}")),
+    };
+    if let Some(checksum) = &pkg.checksum {
+        comp.hashes.insert("SHA-256".to_string(), checksum.clone());
+    }
+    comp
 }
 
 #[derive(Debug, Default, Clone)]
@@ -371,13 +380,13 @@ fn cargo_registry_src_dirs() -> Vec<PathBuf> {
 /// Enrich Cargo components with real `licenses`, creator/author `supplier`, and VCS `repository`
 /// metadata from local workspace `Cargo.toml` files and the local Cargo registry source cache.
 pub(crate) fn enrich_cargo_components_from_manifests(root: &Path, components: &mut [Component]) {
-    let has_cargo = components.iter().any(|c| {
-        c.purl
+    // Local and Git packages have a `cargo:` reference instead of a PURL.
+    let is_cargo = |c: &Component| {
+        c.bom_ref
             .as_deref()
-            .map(|p| p.starts_with("pkg:cargo/"))
-            .unwrap_or(false)
-    });
-    if !has_cargo {
+            .is_some_and(|id| id.starts_with("pkg:cargo/") || id.starts_with("cargo:"))
+    };
+    if !components.iter().any(is_cargo) {
         return;
     }
 
@@ -398,12 +407,7 @@ pub(crate) fn enrich_cargo_components_from_manifests(root: &Path, components: &m
     let registry_dirs = cargo_registry_src_dirs();
 
     for comp in components.iter_mut() {
-        let is_cargo = comp
-            .purl
-            .as_deref()
-            .map(|p| p.starts_with("pkg:cargo/"))
-            .unwrap_or(false);
-        if !is_cargo {
+        if !is_cargo(comp) {
             continue;
         }
 
@@ -411,9 +415,11 @@ pub(crate) fn enrich_cargo_components_from_manifests(root: &Path, components: &m
             apply_manifest_meta(comp, local_meta);
         }
 
-        if !comp.licenses.is_empty()
-            && comp.supplier.is_some()
-            && comp.properties.contains_key(VCS_URL_PROP)
+        // The registry cache describes the published crate, not a local or Git one.
+        if comp.purl.is_none()
+            || !comp.licenses.is_empty()
+                && comp.supplier.is_some()
+                && comp.properties.contains_key(VCS_URL_PROP)
         {
             continue;
         }
@@ -430,5 +436,59 @@ pub(crate) fn enrich_cargo_components_from_manifests(root: &Path, components: &m
                 break;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_and_git_packages_get_no_registry_purl_but_keep_their_edges() {
+        let comps = CargoLockParser.parse(
+            r#"
+[[package]]
+name = "app"
+version = "0.1.0"
+dependencies = [
+ "rand 0.8.5 (git+https://github.com/o/rand?branch=x#abc)",
+ "serde",
+]
+
+[[package]]
+name = "rand"
+version = "0.8.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+
+[[package]]
+name = "rand"
+version = "0.8.5"
+source = "git+https://github.com/o/rand?branch=x#abc"
+
+[[package]]
+name = "serde"
+version = "1.0.200"
+source = "sparse+https://index.crates.io/"
+"#,
+        );
+        let purls: Vec<_> = comps.iter().map(|c| c.purl.as_deref()).collect();
+        assert_eq!(
+            purls,
+            [
+                None,
+                Some("pkg:cargo/rand@0.8.5"),
+                None,
+                Some("pkg:cargo/serde@1.0.200")
+            ]
+        );
+        assert!(comps[0].skipped_reason.is_some() && comps[2].skipped_reason.is_some());
+        assert_eq!(
+            comps[2].properties[VCS_URL_PROP],
+            "https://github.com/o/rand"
+        );
+        assert_eq!(
+            comps[0].dependencies,
+            ["cargo:rand@0.8.5", "pkg:cargo/serde@1.0.200"]
+        );
     }
 }

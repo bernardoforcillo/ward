@@ -1,17 +1,29 @@
 //! Check history and baseline storage.
 
 use std::{
-    env, fs,
+    env,
+    fmt::Display,
+    fs,
     io::{self, ErrorKind, Write},
     path::{Path, PathBuf},
     process::{Command, ExitCode, Output},
 };
 
 use serde_json::Value;
-use ward_core::review::Report;
+use ward_core::review::{Report, Review, review};
 
 const BASELINE: &str = "base/baseline.json";
 const HISTORY: &str = "history/";
+/// A check is named `history/<UTC time>-ward-check-<random suffix>.json`.
+const NAME_TIME: &str = "%Y-%m-%dT%H%M%S%.9fZ";
+const NAME_MARK: &str = "ward-check-";
+/// How far ahead of this clock a check may be named: machines sharing a store can disagree a bit.
+const CLOCK_SKEW: jiff::SignedDuration = jiff::SignedDuration::from_mins(5);
+
+/// Name the file or check an I/O error is about.
+pub(super) fn in_file(name: &dyn Display, error: &io::Error) -> io::Error {
+    io::Error::new(error.kind(), format!("{name}: {error}"))
+}
 
 enum Store {
     Directory(PathBuf),
@@ -120,19 +132,34 @@ impl Store {
         }
     }
 
-    fn read_json(&self, name: &str) -> io::Result<Value> {
-        let bytes = match self {
-            Self::Directory(root) => fs::read(root.join(name))?,
+    fn read_bytes(&self, name: &str) -> io::Result<Vec<u8>> {
+        match self {
+            Self::Directory(root) => fs::read(root.join(name)),
             Self::S3 { bucket, prefix } => {
                 let uri = format!("s3://{bucket}/{}", Self::key(prefix, name));
-                Self::aws(&["s3", "cp", &uri, "-", "--only-show-errors"])?.stdout
+                Self::aws(&["s3", "cp", &uri, "-", "--only-show-errors"]).map(|out| out.stdout)
             }
-        };
-        Ok(serde_json::from_slice(&bytes)?)
+        }
+        .map_err(|error| in_file(&name, &error))
     }
 
-    fn read(&self, name: &str) -> io::Result<Report> {
-        Ok(serde_json::from_value(self.read_json(name)?)?)
+    /// Read a check with the metadata stored next to it.
+    fn read(&self, name: &str) -> io::Result<(Report, Option<Value>)> {
+        let bytes = self.read_bytes(name)?;
+        let report = super::review::parse(&name, &bytes)?;
+        let metadata = serde_json::from_slice::<Value>(&bytes)?
+            .get("ward_check")
+            .cloned();
+        Ok((report, metadata))
+    }
+
+    fn load(&self, name: String) -> io::Result<Loaded> {
+        let (report, metadata) = self.read(&name)?;
+        Ok(Loaded {
+            name,
+            metadata,
+            report,
+        })
     }
 
     fn write(&self, name: &str, content: &[u8]) -> io::Result<()> {
@@ -189,10 +216,11 @@ fn baseline_key() -> io::Result<String> {
     }
 }
 
-pub(super) fn save(content: &str, scope: Value) -> io::Result<()> {
+/// Store a scan in the history and return its check ID.
+pub(super) fn save(content: &str, scope: Value) -> io::Result<String> {
     let store = Store::open()?;
-    let time = jiff::Timestamp::now().strftime("%Y-%m-%dT%H%M%S%.9fZ");
-    let nonce = tempfile::Builder::new().prefix("ward-check-").tempfile()?;
+    let time = jiff::Timestamp::now().strftime(NAME_TIME);
+    let nonce = tempfile::Builder::new().prefix(NAME_MARK).tempfile()?;
     let suffix = nonce
         .path()
         .file_name()
@@ -202,10 +230,9 @@ pub(super) fn save(content: &str, scope: Value) -> io::Result<()> {
     let commit = git_value(&["rev-parse", "HEAD"]);
     let reference = git_value(&["symbolic-ref", "--quiet", "--short", "HEAD"]);
     report["ward_check"] = serde_json::json!({"commit": commit, "ref": reference, "scope": scope});
-    store.write(
-        &format!("{HISTORY}{time}-{suffix}.json"),
-        &serde_json::to_vec(&report)?,
-    )
+    let id = format!("{HISTORY}{time}-{suffix}.json");
+    store.write(&id, &serde_json::to_vec(&report)?)?;
+    Ok(id)
 }
 
 fn git_value(args: &[&str]) -> Option<String> {
@@ -216,15 +243,74 @@ fn git_value(args: &[&str]) -> Option<String> {
     Some(String::from_utf8(output.stdout).ok()?.trim().to_owned())
 }
 
-pub(super) fn reports(
-    current: Option<&Path>,
-    baseline: Option<&Path>,
-) -> io::Result<(Report, Option<Report>)> {
+/// A report together with where it came from.
+pub(super) struct Loaded {
+    /// Check ID, baseline name in the store, or path of the file.
+    pub name: String,
+    /// `ward_check` metadata (commit, ref, scope) of a stored check.
+    metadata: Option<Value>,
+    pub report: Report,
+}
+
+impl Loaded {
+    fn file(path: &Path) -> io::Result<Self> {
+        Ok(Self {
+            name: path.display().to_string(),
+            metadata: None,
+            report: super::review::load(path)?,
+        })
+    }
+
+    /// What this report is: name, target, scan time and, for a stored check, the Git commit.
+    fn identity(&self) -> Value {
+        serde_json::json!({
+            "report": self.name,
+            "target": self.report.target(),
+            "scanned_at": self.report.scanned_at(),
+            "commit": self.metadata.as_ref().and_then(|m| m.get("commit")),
+        })
+    }
+}
+
+/// The reports selected on the command line or loaded from the check store.
+pub(super) struct Reports {
+    pub current: Loaded,
+    pub baseline: Option<Loaded>,
+    /// Whether `current` is the latest stored check rather than an explicit file.
+    stored: bool,
+}
+
+impl Reports {
+    pub fn review(&self) -> Review<'_> {
+        review(
+            &self.current.report,
+            self.baseline.as_ref().map(|b| &b.report),
+        )
+    }
+
+    /// Add the identity of both reports to a JSON object describing them.
+    pub fn identify(&self, value: &mut Value) {
+        value["current_report"] = self.current.identity();
+        value["baseline_report"] = self.baseline.as_ref().map_or(Value::Null, Loaded::identity);
+    }
+
+    /// Whether the store now holds a later check than the loaded one. `None` for explicit files.
+    pub fn newer_check_available(&self) -> io::Result<Option<bool>> {
+        if !self.stored {
+            return Ok(None);
+        }
+        let latest = stored_checks(&Store::open()?)?.0.pop();
+        Ok(Some(latest.is_some_and(|name| name > self.current.name)))
+    }
+}
+
+pub(super) fn reports(current: Option<&Path>, baseline: Option<&Path>) -> io::Result<Reports> {
     if let Some(current) = current {
-        return Ok((
-            super::review::load(current)?,
-            baseline.map(super::review::load).transpose()?,
-        ));
+        return Ok(Reports {
+            current: Loaded::file(current)?,
+            baseline: baseline.map(Loaded::file).transpose()?,
+            stored: false,
+        });
     }
     let store = Store::open()?;
     let latest = check_names(&store)?.pop().ok_or_else(|| {
@@ -233,21 +319,30 @@ pub(super) fn reports(
             "No stored checks. Run ward scan --save-check first.",
         )
     })?;
-    let current = store.read(&latest)?;
     let key = baseline_key()?;
     let baseline = match baseline {
-        Some(path) => Some(super::review::load(path)?),
-        None if store.entries("base/")?.iter().any(|name| name == &key) => Some(store.read(&key)?),
+        Some(path) => Some(Loaded::file(path)?),
+        None if store.entries("base/")?.iter().any(|name| name == &key) => Some(store.load(key)?),
         None => None,
     };
-    Ok((current, baseline))
+    Ok(Reports {
+        current: store.load(latest)?,
+        baseline,
+        stored: true,
+    })
 }
 
+/// Make a stored check (by ID) or a report file the baseline.
 pub fn set_baseline(report: &Path) -> ExitCode {
     fn persist(report: &Path) -> io::Result<()> {
-        let content = fs::read(report)?;
-        let _: Report = serde_json::from_slice(&content)?;
-        Store::open()?.write(&baseline_key()?, &content)
+        let store = Store::open()?;
+        // The stored bytes are copied as they are, which keeps the `ward_check` metadata.
+        let content = match report.to_str().filter(|id| valid_id(id)) {
+            Some(id) => store.read_bytes(id)?,
+            None => fs::read(report).map_err(|error| in_file(&report.display(), &error))?,
+        };
+        super::review::parse(&report.display(), &content)?;
+        store.write(&baseline_key()?, &content)
     }
 
     match persist(report) {
@@ -256,13 +351,52 @@ pub fn set_baseline(report: &Path) -> ExitCode {
     }
 }
 
-fn check_names(store: &Store) -> io::Result<Vec<String>> {
+/// The time in a check name, if [`save`] could have generated that name.
+fn check_time(name: &str) -> Option<jiff::Timestamp> {
+    let (time, suffix) = name
+        .strip_prefix(HISTORY)?
+        .strip_suffix(".json")?
+        .split_once(&format!("-{NAME_MARK}"))?;
+    if suffix.is_empty() || !suffix.bytes().all(|c| c.is_ascii_alphanumeric()) {
+        return None;
+    }
+    let parsed = jiff::civil::DateTime::strptime("%Y-%m-%dT%H%M%S%.fZ", time)
+        .ok()?
+        .to_zoned(jiff::tz::TimeZone::UTC)
+        .ok()?
+        .timestamp();
+    // Names are sorted as text, so only the exact generated spelling counts.
+    (parsed.strftime(NAME_TIME).to_string() == time).then_some(parsed)
+}
+
+/// Whether `id` is a check Ward can have saved by now. The store may lie inside the scanned
+/// repository: a planted `9999-z.json` must not outrank every real check.
+fn valid_id(id: &str) -> bool {
+    check_time(id).is_some_and(|time| time.duration_since(jiff::Timestamp::now()) <= CLOCK_SKEW)
+}
+
+/// Valid check IDs, oldest first, and the number of other JSON files in the history.
+fn stored_checks(store: &Store) -> io::Result<(Vec<String>, usize)> {
     let mut names = store.entries(HISTORY)?;
     names.retain(|name| {
         name.strip_prefix(HISTORY)
             .is_some_and(|file| !file.contains('/') && file.ends_with(".json"))
     });
+    let found = names.len();
+    names.retain(|name| valid_id(name));
     names.sort_unstable();
+    let ignored = found - names.len();
+    Ok((names, ignored))
+}
+
+/// [`stored_checks`], reporting ignored files on stderr.
+fn check_names(store: &Store) -> io::Result<Vec<String>> {
+    let (names, ignored) = stored_checks(store)?;
+    if ignored > 0 {
+        eprintln!(
+            "warn: ignored {ignored} file(s) in the check history: not named by `ward scan --save-check`, or dated in the future."
+        );
+    }
     Ok(names)
 }
 
@@ -272,19 +406,13 @@ pub(super) fn history(limit: usize) -> io::Result<Value> {
     let total = names.len();
     let mut items = Vec::new();
     for name in &names[total.saturating_sub(limit)..] {
-        let data = store.read_json(name)?;
-        let metadata = data.get("ward_check").cloned();
-        let report: Report = serde_json::from_value(data)?;
-        let (target, scanned_at) = match &report {
-            Report::Single(scan) => (&scan.target, scan.scanned_at),
-            Report::Workspace(scan) => (&scan.root, scan.scanned_at),
-        };
-        let summary = ward_core::review::review(&report, None);
+        let (report, metadata) = store.read(name)?;
+        let summary = review(&report, None);
         items.push(serde_json::json!({
             "check": name,
             "metadata": metadata,
-            "target": target,
-            "scanned_at": scanned_at,
+            "target": report.target(),
+            "scanned_at": report.scanned_at(),
             "components": summary.components,
             "findings": summary.findings,
             "exploited": summary.exploited,
@@ -306,41 +434,28 @@ pub fn history_command(limit: u32) -> ExitCode {
     }
 }
 
-fn valid_id(id: &str) -> bool {
-    id.strip_prefix(HISTORY).is_some_and(|file| {
-        file.ends_with(".json")
-            && file
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'))
-    })
-}
-
 pub(super) fn compare(base: &str, current: &str) -> io::Result<Value> {
-    if !valid_id(base) || !valid_id(current) {
+    if let Some(id) = [base, current].into_iter().find(|id| !valid_id(id)) {
         return Err(io::Error::new(
             ErrorKind::InvalidInput,
-            "Use check IDs from ward history",
+            format!("{id}: not a check ID. Use check IDs from ward history"),
         ));
     }
     let store = Store::open()?;
-    let baseline = store.read_json(base)?;
-    let head = store.read_json(current)?;
-    let base_metadata = baseline.get("ward_check").cloned();
-    let current_metadata = head.get("ward_check").cloned();
+    let (baseline, base_metadata) = store.read(base)?;
+    let (head, current_metadata) = store.read(current)?;
     let scope_matches = base_metadata
         .as_ref()
         .and_then(|v| v.get("scope"))
         .zip(current_metadata.as_ref().and_then(|v| v.get("scope")))
         .map(|(a, b)| a == b);
-    let baseline = serde_json::from_value(baseline)?;
-    let head = serde_json::from_value(head)?;
     Ok(serde_json::json!({
         "baseline": base,
         "current": current,
         "baseline_metadata": base_metadata,
         "current_metadata": current_metadata,
         "scope_matches": scope_matches,
-        "review": ward_core::review::review(&head, Some(&baseline)),
+        "review": review(&head, Some(&baseline)),
     }))
 }
 
@@ -351,5 +466,37 @@ pub fn compare_command(base: &str, current: &str) -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(error) => super::exit_with(2, Some(&error.to_string())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_generated_names_up_to_now_are_check_ids() {
+        let named = |time: jiff::Timestamp| {
+            format!(
+                "history/{}-ward-check-a1B2c3.json",
+                time.strftime(NAME_TIME)
+            )
+        };
+        let now = jiff::Timestamp::now();
+        assert!(valid_id(&named(now)));
+        assert!(valid_id(
+            "history/2026-01-02T030405.000000000Z-ward-check-a1B2c3.json"
+        ));
+        assert!(!valid_id(&named(now + jiff::SignedDuration::from_hours(1))));
+        for forged in [
+            "history/9999-z.json",
+            "history/2026-01-02T030405.0Z-ward-check-a1B2c3.json",
+            "history/2026-13-02T030405.000000000Z-ward-check-a1B2c3.json",
+            "history/2026-01-02T030405.000000000Z-ward-check-.json",
+            "history/2026-01-02T030405.000000000Z-ward-check-../x.json",
+            "history/2026-01-02T030405.000000000Z.json",
+            "2026-01-02T030405.000000000Z-ward-check-a1B2c3.json",
+        ] {
+            assert!(!valid_id(forged), "{forged}");
+        }
     }
 }

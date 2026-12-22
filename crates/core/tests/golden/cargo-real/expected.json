@@ -1,5 +1,50 @@
 [
   {
+    "bom_ref": "cargo:ward@0.1.0",
+    "dependencies": [
+      "cargo:ward-core@0.1.0",
+      "pkg:cargo/chrono@0.4.46",
+      "pkg:cargo/clap@4.6.10",
+      "pkg:cargo/comfy-table@8.0.1",
+      "pkg:cargo/serde_json@1.0.157",
+      "pkg:cargo/tempfile@3.27.0"
+    ],
+    "hashes": {},
+    "licenses": [],
+    "name": "ward",
+    "purl": null,
+    "skipped_reason": "local package, not a crates.io release",
+    "type": "library",
+    "version": "0.1.0"
+  },
+  {
+    "bom_ref": "cargo:ward-core@0.1.0",
+    "dependencies": [
+      "pkg:cargo/base64@0.23.1",
+      "pkg:cargo/chrono@0.4.46",
+      "pkg:cargo/cvss@3.0.0",
+      "pkg:cargo/dirs@7.0.0",
+      "pkg:cargo/ed25519-dalek@3.0.0",
+      "pkg:cargo/flate2@1.1.11",
+      "pkg:cargo/rusqlite@0.44.0",
+      "pkg:cargo/rustls@0.23.49",
+      "pkg:cargo/serde@1.0.230",
+      "pkg:cargo/serde_json@1.0.157",
+      "pkg:cargo/tar@0.4.46",
+      "pkg:cargo/tempfile@3.27.0",
+      "pkg:cargo/thiserror@2.0.21",
+      "pkg:cargo/ureq@3.6.0",
+      "pkg:cargo/uuid@1.29.3"
+    ],
+    "hashes": {},
+    "licenses": [],
+    "name": "ward-core",
+    "purl": null,
+    "skipped_reason": "local package, not a crates.io release",
+    "type": "library",
+    "version": "0.1.0"
+  },
+  {
     "bom_ref": "pkg:cargo/adler2@2.0.1",
     "dependencies": [],
     "hashes": {
@@ -2786,51 +2831,6 @@
     "skipped_reason": null,
     "type": "library",
     "version": "2.5.1"
-  },
-  {
-    "bom_ref": "pkg:cargo/ward-core@0.1.0",
-    "dependencies": [
-      "pkg:cargo/base64@0.23.1",
-      "pkg:cargo/chrono@0.4.46",
-      "pkg:cargo/cvss@3.0.0",
-      "pkg:cargo/dirs@7.0.0",
-      "pkg:cargo/ed25519-dalek@3.0.0",
-      "pkg:cargo/flate2@1.1.11",
-      "pkg:cargo/rusqlite@0.44.0",
-      "pkg:cargo/rustls@0.23.49",
-      "pkg:cargo/serde@1.0.230",
-      "pkg:cargo/serde_json@1.0.157",
-      "pkg:cargo/tar@0.4.46",
-      "pkg:cargo/tempfile@3.27.0",
-      "pkg:cargo/thiserror@2.0.21",
-      "pkg:cargo/ureq@3.6.0",
-      "pkg:cargo/uuid@1.29.3"
-    ],
-    "hashes": {},
-    "licenses": [],
-    "name": "ward-core",
-    "purl": "pkg:cargo/ward-core@0.1.0",
-    "skipped_reason": null,
-    "type": "library",
-    "version": "0.1.0"
-  },
-  {
-    "bom_ref": "pkg:cargo/ward@0.1.0",
-    "dependencies": [
-      "pkg:cargo/chrono@0.4.46",
-      "pkg:cargo/clap@4.6.10",
-      "pkg:cargo/comfy-table@8.0.1",
-      "pkg:cargo/serde_json@1.0.157",
-      "pkg:cargo/tempfile@3.27.0",
-      "pkg:cargo/ward-core@0.1.0"
-    ],
-    "hashes": {},
-    "licenses": [],
-    "name": "ward",
-    "purl": "pkg:cargo/ward@0.1.0",
-    "skipped_reason": null,
-    "type": "library",
-    "version": "0.1.0"
   },
   {
     "bom_ref": "pkg:cargo/wasi@0.11.1+wasi-snapshot-preview1",

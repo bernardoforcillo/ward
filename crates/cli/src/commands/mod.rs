@@ -13,9 +13,11 @@ pub mod verify;
 use std::process::ExitCode;
 
 /// Print an optional error message to stderr and return the given exit code.
+///
+/// Errors can quote names and paths of the scanned project, so control characters are replaced.
 pub fn exit_with(code: u8, message: Option<&str>) -> ExitCode {
     if let Some(msg) = message {
-        eprintln!("{msg}");
+        eprintln!("{}", ward_core::sanitize::terminal(msg));
     }
     ExitCode::from(code)
 }

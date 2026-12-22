@@ -86,8 +86,7 @@ pub fn depsdev_url(purl: &str) -> Option<String> {
 }
 
 /// `Ok(licenses)` (possibly empty when deps.dev has none) or `Err` when unreachable.
-fn fetch(url: &str) -> Result<Vec<String>, ()> {
-    let agent = http::build_agent(TIMEOUT);
+fn fetch(agent: &ureq::Agent, url: &str) -> Result<Vec<String>, ()> {
     match http::with_retry(|| agent.get(url).call()) {
         Ok(mut resp) => {
             let body: Value = resp.body_mut().read_json().map_err(|_| ())?;
@@ -135,7 +134,12 @@ pub fn enrich_licenses(components: &mut [Component], cache: &Cache) -> LookupRep
         }
     }
 
-    let fetched = http::parallel_map(&todo, |(_, url)| fetch(url));
+    let fetched = if todo.is_empty() {
+        Vec::new()
+    } else {
+        let agent = http::build_agent(TIMEOUT);
+        http::parallel_map(&todo, |(_, url)| fetch(&agent, url))
+    };
     for ((purl, _), result) in todo.iter().zip(fetched) {
         match result {
             Ok(found) => {
