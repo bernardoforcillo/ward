@@ -83,10 +83,7 @@ pub(crate) fn read_text(path: &Path) -> std::io::Result<String> {
 /// Decode UTF-8 (with or without BOM) or UTF-16 with BOM; the flag is false if bytes were replaced.
 fn decode(bytes: &[u8]) -> (String, bool) {
     let utf16 = |rest: &[u8], unit: fn([u8; 2]) -> u16| {
-        let units: Vec<u16> = rest
-            .chunks_exact(2)
-            .map(|pair| unit([pair[0], pair[1]]))
-            .collect();
+        let units: Vec<u16> = rest.as_chunks().0.iter().map(|pair| unit(*pair)).collect();
         match String::from_utf16(&units) {
             Ok(text) => (text, rest.len().is_multiple_of(2)),
             Err(_) => (String::from_utf16_lossy(&units), false),
