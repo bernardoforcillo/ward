@@ -1,3 +1,16 @@
+/// Like the macros of the standard library, which panic when nobody reads the output any more, as
+/// after `ward scan . | head`. The scan and its exit code matter also then.
+macro_rules! println {
+    ($($arg:tt)*) => { $crate::commands::print_line(format_args!($($arg)*)) };
+}
+macro_rules! eprintln {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        // There is no other place to report a failure of stderr.
+        let _ = writeln!(std::io::stderr(), $($arg)*);
+    }};
+}
+
 mod cli;
 mod commands;
 mod guide;

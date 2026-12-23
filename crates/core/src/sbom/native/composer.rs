@@ -7,7 +7,9 @@ use serde_json::Value;
 
 use crate::models::{Completeness, Component, SbomEntity};
 use crate::sbom::cyclonedx::component_ref;
-use crate::sbom::native::util::{Known, VCS_URL_PROP, public_vcs_url, without_userinfo};
+use crate::sbom::native::util::{
+    Known, VCS_URL_PROP, public_vcs_url, record_lifecycle, without_userinfo,
+};
 use crate::sbom::native::{LockfileParser, ParsedLockfile, Roots};
 use crate::sbom::purl::normalize_purl;
 
@@ -131,22 +133,29 @@ impl LockfileParser for ComposerLockParser {
                 {
                     properties.insert(VCS_URL_PROP.to_string(), vcs);
                 }
-                parsed.push((
-                    Component {
-                        component_type: "library".to_string(),
-                        bom_ref: purl.clone(),
-                        name: name.to_string(),
-                        version: Some(clean_ver.to_string()),
-                        purl,
-                        supplier,
-                        licenses,
-                        hashes,
-                        dependencies: Vec::new(),
-                        properties,
-                        skipped_reason,
-                    },
-                    requires,
-                ));
+                let mut comp = Component {
+                    component_type: "library".to_string(),
+                    bom_ref: purl.clone(),
+                    name: name.to_string(),
+                    version: Some(clean_ver.to_string()),
+                    purl,
+                    supplier,
+                    licenses,
+                    hashes,
+                    dependencies: Vec::new(),
+                    properties,
+                    skipped_reason,
+                };
+                // `true`, or the name of the package to use instead.
+                match obj.get("abandoned") {
+                    Some(Value::Bool(true)) => record_lifecycle(&mut comp, "abandoned", ""),
+                    Some(Value::String(other)) if !other.trim().is_empty() => {
+                        let note = format!("suggested replacement: {other}");
+                        record_lifecycle(&mut comp, "abandoned", &note);
+                    }
+                    _ => {}
+                }
+                parsed.push((comp, requires));
             }
         }
 
@@ -237,5 +246,28 @@ mod tests {
         );
         assert_eq!(comps[0].properties[VCS_URL_PROP], "https://git.corp/x/a");
         assert!(!format!("{comps:?}").contains("SECRET"));
+    }
+
+    #[test]
+    fn abandoned_packages_are_marked() {
+        let comps = ComposerLockParser.parse(
+            r#"{"packages": [
+                {"name": "x/a", "version": "1.0", "abandoned": true},
+                {"name": "x/b", "version": "1.0", "abandoned": "y/b"},
+                {"name": "x/c", "version": "1.0", "abandoned": false},
+                {"name": "x/d", "version": "1.0"}
+            ]}"#,
+        );
+        let stated: Vec<_> = comps.iter().map(Component::lifecycle).collect();
+        let replacement = Some("suggested replacement: y/b");
+        assert_eq!(
+            stated,
+            [
+                Some(("abandoned", None)),
+                Some(("abandoned", replacement)),
+                None,
+                None
+            ]
+        );
     }
 }

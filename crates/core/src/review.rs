@@ -1,6 +1,8 @@
 //! Offline comparison of Ward JSON scans. Keep project identity in monorepos.
-use crate::models::{CveStatus, ScanResult, VulnMatch};
+use crate::models::{Component, CveStatus, ScanResult, VulnMatch};
 use crate::providers::match_cves;
+use crate::sbom::native::python::normalize_pypi_name;
+use crate::sbom::purl::comparable_purl;
 use crate::workspace::WorkspaceScanResult;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -34,12 +36,34 @@ impl Report {
 }
 
 type Key<'a> = (&'a str, &'a str, &'a str);
+/// Project, package and what is compared, such as an advisory. The package is spelled as
+/// [`comparable_purl`] does, because older versions of Ward spelled some differently.
+type Identity<'a> = (&'a str, String, &'a str);
+
+/// Identity of a component, which has no PURL when it is not looked up.
+fn package(component: &Component) -> String {
+    if let Some(purl) = &component.purl {
+        return comparable_purl(purl);
+    }
+    // A requirements file can also name another file or a URL here.
+    let is_name = |name: &str| !name.contains([' ', '/', '\\', ':']);
+    let is_pypi = component
+        .bom_ref
+        .as_deref()
+        .is_some_and(|id| id.starts_with("pypi:"));
+    match is_pypi && is_name(&component.name) {
+        true => normalize_pypi_name(&component.name),
+        false => component.name.clone(),
+    }
+}
+
 #[derive(Default)]
 struct Index<'a> {
-    components: BTreeSet<Key<'a>>,
-    licenses: BTreeSet<Key<'a>>,
-    matches: BTreeMap<Key<'a>, &'a VulnMatch>,
-    triaged: Vec<(Key<'a>, &'a VulnMatch)>,
+    components: BTreeSet<Identity<'a>>,
+    /// With the package as the report spells it.
+    licenses: BTreeMap<Identity<'a>, Key<'a>>,
+    matches: BTreeMap<Identity<'a>, &'a VulnMatch>,
+    triaged: Vec<(Identity<'a>, &'a VulnMatch)>,
     skipped: usize,
     unverified: usize,
     warnings: usize,
@@ -51,15 +75,17 @@ impl<'a> Index<'a> {
         self.warnings += scan.warnings.len();
         for c in &scan.sbom.components {
             let id = c.purl.as_deref().unwrap_or(&c.name);
-            self.components
-                .insert((project, id, c.version.as_deref().unwrap_or_default()));
+            let package = package(c);
             for license in &c.licenses {
-                self.licenses.insert((project, id, license));
+                let identity = (project, package.clone(), license.as_str());
+                self.licenses.insert(identity, (project, id, license));
             }
+            let version = c.version.as_deref().unwrap_or_default();
+            self.components.insert((project, package, version));
         }
         let key = |m: &'a VulnMatch| {
             let id = m.osv_id.as_deref().or(m.cve_id.as_deref());
-            (project, m.purl.as_str(), id.unwrap_or("unknown"))
+            (project, comparable_purl(&m.purl), id.unwrap_or("unknown"))
         };
         self.matches
             .extend(scan.matches.iter().map(|m| (key(m), m)));
@@ -96,7 +122,7 @@ pub struct Finding<'a> {
 }
 
 impl<'a> Finding<'a> {
-    fn new(key: &Key<'a>, finding: &'a VulnMatch) -> Self {
+    fn new(key: &Identity<'a>, finding: &'a VulnMatch) -> Self {
         Self {
             project: key.0,
             finding,
@@ -185,7 +211,7 @@ pub struct Review<'a> {
     pub triaged: Vec<Finding<'a>>,
 }
 
-/// Compare by project, versioned PURL and OSV identifier (falling back to CVE).
+/// Compare by project, versioned PURL in its normalized spelling and OSV identifier (falling back to CVE).
 pub fn review<'a>(current: &'a Report, base: Option<&'a Report>) -> Review<'a> {
     let now = Index::from_report(current);
     let old = base.map(Index::from_report).unwrap_or_default();
@@ -233,7 +259,11 @@ pub fn review<'a>(current: &'a Report, base: Option<&'a Report>) -> Review<'a> {
         added_components: base.map(|_| now.components.difference(&old.components).count()),
         removed_components: base.map(|_| old.components.difference(&now.components).count()),
         added_licenses: if base.is_some() {
-            now.licenses.difference(&old.licenses).copied().collect()
+            let added = now.licenses.iter();
+            added
+                .filter(|(identity, _)| !old.licenses.contains_key(*identity))
+                .map(|(_, key)| *key)
+                .collect()
         } else {
             vec![]
         },
@@ -358,5 +388,43 @@ mod tests {
         flagged["in_euvd_kev"] = json!(true);
         assert_eq!(new(&flagged, &quiet), Some(vec![]));
         assert_eq!(new(&flagged, &flagged), None);
+    }
+
+    #[test]
+    fn another_spelling_of_a_package_is_no_change() {
+        let scan = |name: &str, scoped: &str, flagged: bool| -> Report {
+            let purl = format!("pkg:pypi/{name}@5.0");
+            serde_json::from_value(json!({
+                "target": ".", "scanned_at": "2026-01-01T00:00:00Z",
+                "sbom": {"components": [
+                    {"name": name, "version": "5.0", "purl": purl, "licenses": ["ZPL-2.1"]},
+                    {"name": scoped, "version": "1.0", "purl": format!("pkg:npm/{scoped}@1.0")},
+                    // Not pinned, so without a PURL.
+                    {"name": name, "bom_ref": format!("pypi:{name}")},
+                ]},
+                "matches": [{"purl": purl, "osv_id": "OSV-1", "in_kev": flagged}],
+            }))
+            .expect("report")
+        };
+        let old = scan("Zope.interface", "%40s/a", true);
+        let new = scan("zope-interface", "@s/a", true);
+        for (now, before) in [(&new, &old), (&old, &new)] {
+            let review = review(now, Some(before));
+            assert_eq!(review.components, 3);
+            assert_eq!(review.added_components, Some(0));
+            assert_eq!(review.removed_components, Some(0));
+            assert!(review.changes.is_empty() && review.removed.is_empty());
+            assert!(review.newly_exploited.is_empty() && review.added_licenses.is_empty());
+        }
+        // What did change is still found, and shown as the report spells it.
+        let quiet = scan("Zope.interface", "@s/a", false);
+        assert_eq!(review(&new, Some(&quiet)).newly_exploited.len(), 1);
+        let other = scan("zope", "@s/a", true);
+        let review = review(&old, Some(&other));
+        assert_eq!((review.changes.len(), review.removed.len()), (1, 1));
+        assert_eq!(
+            review.added_licenses,
+            [(".", "pkg:pypi/Zope.interface@5.0", "ZPL-2.1")]
+        );
     }
 }

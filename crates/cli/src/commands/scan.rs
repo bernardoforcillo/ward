@@ -23,7 +23,7 @@ use ward_core::{ScanOptions, run_scan};
 use crate::cli::{FormatArg, LogArgs, OutputSpec, ScanArgs};
 use crate::commands::{
     apply_cdx_version, exit_with, is_detached_signable, is_signable, load_sign_key,
-    no_findings_message, sign_payload, write_detached_signature,
+    no_findings_message, sign_payload, unless_reader_left, write_detached_signature,
 };
 use crate::{guide, render};
 
@@ -215,11 +215,14 @@ impl ScanOutcome {
 
 fn write_stdout_payload(payload: &str) -> io::Result<()> {
     let mut stdout = io::stdout().lock();
-    stdout.write_all(payload.as_bytes())?;
-    if !payload.ends_with('\n') {
-        stdout.write_all(b"\n")?;
-    }
-    stdout.flush()
+    let mut write = || {
+        stdout.write_all(payload.as_bytes())?;
+        if !payload.ends_with('\n') {
+            stdout.write_all(b"\n")?;
+        }
+        stdout.flush()
+    };
+    unless_reader_left(write())
 }
 
 /// Remove the document (and its signature) that an earlier scan left at an `--output` path, so an

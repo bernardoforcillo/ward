@@ -4,6 +4,8 @@ use std::collections::{BTreeMap, HashMap};
 
 use serde_json::{Map, Value};
 
+use crate::sbom::native::python::normalize_pypi_name;
+
 fn map_type_to_ecosystem(cdx_type: &str) -> Option<&'static str> {
     match cdx_type {
         "pypi" => Some("pypi"),
@@ -752,6 +754,21 @@ pub fn normalize_purl(value: Option<&str>) -> Option<String> {
         .split_once('#')
         .map_or(raw, |(b, _)| b);
     validate_and_canonicalize_purl(base)
+}
+
+/// `purl` spelled so that two reports about the same package version agree: canonical form, decoded
+/// name and version, and the PyPI name as PEP 503 normalizes it. Only for comparisons.
+pub(crate) fn comparable_purl(purl: &str) -> String {
+    let purl = normalize_purl(Some(purl)).unwrap_or_else(|| purl.to_string());
+    let (path, rest) = purl.split_at(purl.find(['?', '#']).unwrap_or(purl.len()));
+    let path = percent_decode(path);
+    match path.strip_prefix("pkg:pypi/") {
+        Some(package) => {
+            let (name, version) = package.split_at(package.find('@').unwrap_or(package.len()));
+            format!("pkg:pypi/{}{version}{rest}", normalize_pypi_name(name))
+        }
+        None => format!("{path}{rest}"),
+    }
 }
 
 /// Attempt to synthesize a valid PURL from raw CycloneDX component fields.

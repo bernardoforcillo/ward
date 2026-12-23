@@ -10,7 +10,7 @@ use ward_core::sbom::diff::{Change, ListedPackage, SbomDiff, SbomSummary};
 use ward_core::sbom::{SbomFile, diff_sboms};
 
 use crate::cli::{DiffArgs, DiffFormatArg};
-use crate::commands::exit_with;
+use crate::commands::{exit_with, unless_reader_left};
 
 const NOT_STATED: &str = "not stated";
 const COMPARED: &str = "Compared: package version, license, supplier name, and hashes when the version is the same. Not compared: dependencies, package URL qualifiers other than arch, classifier, platform and type, and other fields. The product of each file is only named above, not compared as a package.";
@@ -200,7 +200,7 @@ pub fn run(args: DiffArgs) -> ExitCode {
         DiffFormatArg::Json => print_json(&args, &diff, out),
         DiffFormatArg::Markdown => print_markdown(&args, &diff, out),
     };
-    if let Err(err) = printed {
+    if let Err(err) = unless_reader_left(printed) {
         return exit_with(2, Some(&err.to_string()));
     }
     if diff.is_incomplete() {

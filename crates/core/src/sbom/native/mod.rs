@@ -93,6 +93,7 @@ use crate::sbom::native::rpm::RpmDatabaseParser;
 use crate::sbom::native::ruby::GemfileLockParser;
 use crate::sbom::native::swift::SwiftResolvedParser;
 use crate::sbom::native::terraform::TerraformLockParser;
+use crate::sbom::native::util::EdgeBudget;
 use crate::sbom::native::vcpkg::VcpkgManifestParser;
 use crate::sbom::native::zephyr::{ZephyrModuleParser, ZephyrWestParser};
 use crate::sbom::native::zig::ZigZonParser;
@@ -314,6 +315,7 @@ pub(crate) struct ScanContext {
     included: Mutex<HashSet<PathBuf>>,
     msbuild: Arc<msbuild::ProjectFiles>,
     archive_time: ScanTime,
+    edges: EdgeBudget,
 }
 
 impl ScanContext {
@@ -336,6 +338,7 @@ struct Collected {
     /// Canonical paths of requirements files read through `-r`, and of Java archives.
     included: HashSet<PathBuf>,
     archives: ArchiveBudget,
+    edges: EdgeBudget,
     completeness: BTreeMap<String, Completeness>,
     roots: Vec<String>,
     /// What each file that lists components, or proves that there are none, says about the roots.
@@ -829,7 +832,10 @@ impl NativeSbomScanner {
         }
 
         let image = is_oci_layout_dir(root)
-            .then(|| scan_oci_layout_within(root, &self.parsers, context.archive_time.clone()))
+            .then(|| {
+                let time = context.archive_time.clone();
+                scan_oci_layout_within(root, &self.parsers, time, &context.edges)
+            })
             .transpose()?;
         if is_tar_archive_path(root) {
             return Ok((scan_docker_tar(root, &self.parsers)?, 1));
@@ -838,6 +844,7 @@ impl NativeSbomScanner {
         let mut found = Collected {
             base: base.to_path_buf(),
             archives: ArchiveBudget::new(context.archive_time.clone()),
+            edges: context.edges.clone(),
             msbuild: msbuild::ProjectReader::new(&context.msbuild),
             ..Collected::default()
         };
@@ -874,11 +881,13 @@ impl NativeSbomScanner {
             ..
         } = found;
         context.included().extend(read);
-        unread_inputs.sort_by(|a, b| a.path.cmp(&b.path));
 
         let mut warnings = Vec::new();
         let mut unread_rpm_databases = Vec::new();
-        let mut components = util::resolve_and_deduplicate_components(raw_components);
+        let (mut components, unread_stubs) =
+            util::resolve_components(raw_components, &context.edges);
+        unread_inputs.extend(unread_stubs);
+        unread_inputs.sort_by(|a, b| a.path.cmp(&b.path));
         if root.is_dir() {
             let problem = debian_copyright::add_licenses(&mut components, |package| {
                 debian_copyright::read_from_root(root, package)
@@ -1120,7 +1129,11 @@ impl NativeSbomScanner {
                 found.add_parsed(parsed, in_project_dir);
             }
             let parsed = &mut found.components[start_len..];
-            if let Some(reason) = input.problem.or_else(|| inputs::find_undecodable(parsed)) {
+            util::label_stubs(parsed, &label);
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            let left_out = found.edges.keep(name, parsed);
+            let problem = input.problem.or(left_out);
+            if let Some(reason) = problem.or_else(|| inputs::find_undecodable(parsed)) {
                 found.unread.push(UnreadInput::new(&label, &reason));
             }
             // Enrich Go modules with the hashes of a sibling `go.sum` when present.
@@ -1181,5 +1194,48 @@ mod tests {
         );
         assert_eq!(found.unread.len(), 1);
         assert_eq!(found.unread[0].path, "gone");
+    }
+
+    #[test]
+    fn implied_edges_of_all_files_count_against_one_budget() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sketch = "profiles:\n  a:\n    platforms:\n      - platform: p:q (1.0.0)\n    libraries:\n      - L (2.0.0)\n";
+        let projects = ["one", "two", "three"].map(|name| dir.path().join(name));
+        for project in &projects {
+            fs::create_dir(project).expect("dir");
+            fs::write(project.join("sketch.yaml"), sketch).expect("write");
+        }
+        let scanner = NativeSbomScanner::with_default_parsers();
+        let edges = |document: &SbomDocument| -> usize {
+            document
+                .components
+                .iter()
+                .map(|c| c.dependencies.len())
+                .sum()
+        };
+        let scan = |context: &ScanContext, project: &Path| {
+            let scanned = scanner.scan_project(dir.path(), project, &HashSet::new(), context);
+            scanned.expect("scan").0
+        };
+        let whole = scan(&ScanContext::default(), &projects[0]);
+        assert_eq!(edges(&whole), 1);
+        let target = whole.components.iter().find_map(|c| c.dependencies.first());
+        let edge = target.expect("edge").len() + 2 * size_of::<String>();
+        // Room for the edges of two files, which are in three projects.
+        let context = ScanContext {
+            edges: EdgeBudget::new(2 * edge),
+            ..ScanContext::default()
+        };
+        let scanned = projects.each_ref().map(|project| scan(&context, project));
+        assert_eq!(scanned.each_ref().map(edges), [1, 1, 0]);
+        assert_eq!(scanned.each_ref().map(|d| d.unread_inputs.len()), [0, 0, 1]);
+        assert_eq!(scanned[2].unread_inputs[0].path, "sketch.yaml");
+        assert_eq!(scanned[2].components.len(), 2);
+        // The files of one project share it as well.
+        let context = ScanContext {
+            edges: EdgeBudget::new(2 * edge),
+            ..ScanContext::default()
+        };
+        assert_eq!(scan(&context, dir.path()).unread_inputs.len(), 1);
     }
 }

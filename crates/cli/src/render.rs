@@ -4,7 +4,10 @@ use std::env;
 use std::io::{self, IsTerminal, Write};
 
 use ward_core::models::{ScanResult, UnreadInput, VulnMatch};
-use ward_core::report::{DISCLAIMER, fixed_in, open_vex_status, triaged_rows, vex_summary};
+use ward_core::report::{
+    DISCLAIMER, LIFECYCLE_NOTE, LifecycleRow, fixed_in, lifecycle_rows, open_vex_status,
+    triaged_rows, vex_summary,
+};
 use ward_core::sanitize::terminal;
 use ward_core::workspace::WorkspaceScanResult;
 
@@ -275,6 +278,41 @@ fn write_triaged(out: &mut impl Write, rows: &[(Option<&str>, &VulnMatch)], colo
     let _ = writeln!(out);
 }
 
+/// Packages that their lockfiles mark as deprecated, with the project path in a workspace.
+fn write_lifecycle(out: &mut impl Write, rows: &[LifecycleRow<'_>], color: bool) {
+    const MAX_ROWS: usize = 20;
+    if rows.is_empty() {
+        return;
+    }
+    let _ = writeln!(
+        out,
+        "  {}\n    {}",
+        bold(&format!("Deprecated packages ({})", rows.len()), color),
+        dim(LIFECYCLE_NOTE, color)
+    );
+    for row in rows.iter().take(MAX_ROWS) {
+        let project = row
+            .project
+            .map_or_else(String::new, |p| format!("[{}] ", terminal(p)));
+        let _ = writeln!(
+            out,
+            "    {}{} {}  {}",
+            dim(&project, color),
+            terminal(&row.component.name),
+            terminal(row.component.version.as_deref().unwrap_or("")),
+            terminal(&row.text),
+        );
+    }
+    if rows.len() > MAX_ROWS {
+        let _ = writeln!(
+            out,
+            "    {} more in the JSON result and the CycloneDX SBOM.",
+            rows.len() - MAX_ROWS
+        );
+    }
+    let _ = writeln!(out);
+}
+
 /// End of a completion banner when VEX statements rule out findings.
 fn triaged_note(triaged: &[(&str, &VulnMatch)]) -> String {
     let count = triaged_rows(triaged.iter().copied()).len();
@@ -497,6 +535,7 @@ pub fn print_table(result: &ScanResult) {
 
     let triaged: Vec<_> = result.triaged.iter().map(|m| (None, m)).collect();
     write_triaged(&mut out, &triaged, color);
+    write_lifecycle(&mut out, &lifecycle_rows([(None, &result.sbom)]), color);
 
     if result.matches.is_empty() {
         write_no_matches(
@@ -775,6 +814,9 @@ pub fn print_workspace_table(result: &WorkspaceScanResult) {
         .collect();
     let _ = writeln!(out);
     write_triaged(&mut out, &triaged, color);
+    let sboms = result.projects.iter();
+    let sboms = sboms.map(|p| (Some(p.relative_path.as_str()), &p.result.sbom));
+    write_lifecycle(&mut out, &lifecycle_rows(sboms), color);
 
     if all_matches.is_empty() {
         write_no_matches(

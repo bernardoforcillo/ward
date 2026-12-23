@@ -1,8 +1,11 @@
 //! Shared helpers for native lockfile parsers (component construction, dependency resolution, and hash decoding).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{Arc, Mutex, PoisonError};
 
-use crate::models::{Component, SbomEntity};
+use crate::models::{
+    Component, LIFECYCLE_NOTE_PROP, LIFECYCLE_STATUS_PROP, SbomEntity, UnreadInput,
+};
 use crate::sbom::native::jar::ARCHIVE_PATH_PROP;
 use crate::sbom::purl::normalize_purl;
 
@@ -150,6 +153,32 @@ pub(crate) fn public_vcs_url(raw: &str) -> Option<String> {
     (!host.is_empty() && !path.is_empty()).then(|| format!("{scheme}://{host}/{path}"))
 }
 
+/// Remember that a lockfile marks `comp` with `status`, `deprecated` or `abandoned`, and the `note`
+/// it gives.
+pub(crate) fn record_lifecycle(comp: &mut Component, status: &str, note: &str) {
+    comp.properties
+        .insert(LIFECYCLE_STATUS_PROP.to_string(), status.to_string());
+    let note = without_userinfo(note);
+    let note = note.split_whitespace().collect::<Vec<_>>().join(" ");
+    if !note.is_empty() {
+        comp.properties
+            .insert(LIFECYCLE_NOTE_PROP.to_string(), note);
+    }
+}
+
+/// Give `known` what `other`, the same package from another file, says about its lifecycle, unless
+/// it has a statement itself.
+pub(crate) fn merge_lifecycle(known: &mut Component, other: &Component) {
+    if known.properties.contains_key(LIFECYCLE_STATUS_PROP) {
+        return;
+    }
+    for key in [LIFECYCLE_STATUS_PROP, LIFECYCLE_NOTE_PROP] {
+        if let Some(value) = other.properties.get(key) {
+            known.properties.insert(key.to_string(), value.clone());
+        }
+    }
+}
+
 /// Parse an author/maintainer string such as `"Name <email> (url)"`, `"Name <email>"`, or `"Name"`.
 pub(crate) fn parse_author_entity(raw: &str, fallback_url: Option<String>) -> Option<SbomEntity> {
     let raw = without_userinfo(raw);
@@ -244,11 +273,63 @@ impl Known {
     }
 }
 
-/// Most memory for the edges that a file implies without writing them down, such as one from each
-/// library to each platform. Real files have a few hundred.
+/// Most memory for the edges that the files of a scan imply without writing them down, such as one
+/// from each library to each platform. Real files have a few hundred.
 const MAX_IMPLIED_BYTES: usize = 64 * 1024 * 1024;
 
-/// Counts the implied edges of one file.
+const TOO_MANY_IMPLIED: &str = "implies too many dependencies between its entries";
+
+/// Memory of an edge to `target`.
+fn edge_size(target: &str) -> usize {
+    target.len() + 2 * size_of::<String>()
+}
+
+/// Files whose components have no other edges than implied ones.
+const IMPLYING_FILES: [&str; 3] = ["platformio.ini", "sketch.yaml", "west.yml"];
+
+/// What the implied edges of one scan may still use. Its projects can be read by several threads.
+#[derive(Clone)]
+pub(crate) struct EdgeBudget(Arc<Mutex<usize>>);
+
+impl Default for EdgeBudget {
+    fn default() -> Self {
+        Self::new(MAX_IMPLIED_BYTES)
+    }
+}
+
+impl EdgeBudget {
+    pub(crate) fn new(bytes: usize) -> Self {
+        Self(Arc::new(Mutex::new(bytes)))
+    }
+
+    /// Count an edge to `target`, unless it does not fit any more.
+    fn take(&self, target: &str) -> bool {
+        let mut left = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let rest = left.checked_sub(edge_size(target));
+        *left = rest.unwrap_or(*left);
+        rest.is_some()
+    }
+
+    /// Count the edges of `parsed`, the components of the file called `name`, if they are implied.
+    /// Those that do not fit are dropped, and the reason why the file was not read completely is
+    /// returned.
+    pub(crate) fn keep(&self, name: &str, parsed: &mut [Component]) -> Option<String> {
+        if !IMPLYING_FILES.contains(&name) {
+            return None;
+        }
+        let mut is_full = false;
+        for comp in parsed {
+            let fitting = comp.dependencies.iter().take_while(|dep| self.take(dep));
+            let fitting = fitting.count();
+            is_full |= fitting < comp.dependencies.len();
+            comp.dependencies.truncate(fitting);
+            comp.dependencies.shrink_to_fit();
+        }
+        is_full.then(|| TOO_MANY_IMPLIED.to_string())
+    }
+}
+
+/// Counts the implied edges while one file is read, which can be too many on its own.
 pub(crate) struct ImpliedEdges {
     left: usize,
     /// Whether edges were left out.
@@ -272,7 +353,7 @@ impl ImpliedEdges {
         targets: impl Iterator<Item = &'a String>,
     ) {
         for target in targets {
-            let size = target.len() + 2 * size_of::<String>();
+            let size = edge_size(target);
             let Some(left) = self.left.checked_sub(size).filter(|_| !self.is_full) else {
                 self.is_full = true;
                 return;
@@ -297,8 +378,7 @@ impl ImpliedEdges {
 
     /// Why the file was not read completely, if it was not.
     pub(crate) fn problem(&self) -> Option<String> {
-        self.is_full
-            .then(|| "implies too many dependencies between its entries".to_string())
+        self.is_full.then(|| TOO_MANY_IMPLIED.to_string())
     }
 }
 
@@ -318,10 +398,40 @@ fn keep_one_archive(first: &mut Component, second: &mut Component) {
     other.properties.remove(FILENAME_PROP);
 }
 
+/// Internal property with the file that a metadata stub (`zephyr/module.yml`) comes from.
+const STUB_FILE_PROP: &str = "ward:stub_file";
+
+/// A component that only adds dependencies to the versioned components of its name.
+fn is_stub(comp: &Component) -> bool {
+    comp.version.is_none()
+        && comp.purl.is_none()
+        && comp.skipped_reason.is_none()
+        && !comp.dependencies.is_empty()
+}
+
+/// Remember the file of the metadata stubs in `parsed`, in case they cannot be used completely.
+pub(crate) fn label_stubs(parsed: &mut [Component], file: &str) {
+    for stub in parsed.iter_mut().filter(|comp| is_stub(comp)) {
+        stub.properties
+            .insert(STUB_FILE_PROP.to_string(), file.to_string());
+    }
+}
+
+/// [`resolve_components`] outside a scan of files.
+pub(crate) fn resolve_and_deduplicate_components(raw_components: Vec<Component>) -> Vec<Component> {
+    resolve_components(raw_components, &EdgeBudget::default()).0
+}
+
 /// Deduplicate components while merging metadata (`dependencies`, `hashes`, `licenses`),
 /// fold unversioned metadata stubs (e.g. `zephyr/module.yml`) into matching versioned components,
 /// and resolve `dep:<ecosystem>:<name>` cross-file dependency placeholders into real `bom-ref`s.
-pub(crate) fn resolve_and_deduplicate_components(raw_components: Vec<Component>) -> Vec<Component> {
+///
+/// Every version of a module gets the dependencies of its stub, which count against `edges`. Also
+/// returns the files of the stubs that did not fit.
+pub(crate) fn resolve_components(
+    raw_components: Vec<Component>,
+    edges: &EdgeBudget,
+) -> (Vec<Component>, Vec<UnreadInput>) {
     let mut index_by_key: HashMap<String, usize> = HashMap::new();
     let mut merged: Vec<Component> = Vec::new();
     // What the lists of a component hold, by its position in `merged`.
@@ -330,11 +440,7 @@ pub(crate) fn resolve_and_deduplicate_components(raw_components: Vec<Component>)
     let mut unversioned_stubs: Vec<Component> = Vec::new();
 
     for mut comp in raw_components {
-        if comp.version.is_none()
-            && comp.purl.is_none()
-            && comp.skipped_reason.is_none()
-            && !comp.dependencies.is_empty()
-        {
+        if is_stub(&comp) {
             unversioned_stubs.push(comp);
             continue;
         }
@@ -382,19 +488,6 @@ pub(crate) fn resolve_and_deduplicate_components(raw_components: Vec<Component>)
                 .push(idx);
         }
     }
-    for stub in unversioned_stubs {
-        for &idx in named
-            .get(&normalize_dep_name(&stub.name))
-            .into_iter()
-            .flatten()
-        {
-            let known = known_dependencies.entry(idx).or_default();
-            for dep in &stub.dependencies {
-                known.push(&mut merged[idx].dependencies, dep.clone());
-            }
-        }
-    }
-
     // Build lookup maps for resolving `dep:<ecosystem>:<name>` placeholders.
     let mut by_eco_name: HashMap<(String, String), String> = HashMap::new();
     let mut by_name: HashMap<String, String> = HashMap::new();
@@ -430,21 +523,43 @@ pub(crate) fn resolve_and_deduplicate_components(raw_components: Vec<Component>)
         }
     }
 
+    let resolve = |dep: &str| -> Option<&String> {
+        let (eco, name) = dep.strip_prefix(DEP_PLACEHOLDER_PREFIX)?.split_once(':')?;
+        by_eco_name
+            .get(&(eco.to_string(), name.to_string()))
+            .or_else(|| by_name.get(name))
+    };
+
+    let mut unread = Vec::new();
+    for stub in unversioned_stubs {
+        let targets = named.get(&normalize_dep_name(&stub.name));
+        // Each copy counts, also of an edge that is there already, which bounds the work too.
+        let is_complete = targets.into_iter().flatten().all(|&idx| {
+            let known = known_dependencies.entry(idx).or_default();
+            stub.dependencies.iter().all(|dep| {
+                let fits = edges.take(resolve(dep).unwrap_or(dep));
+                if fits {
+                    known.push(&mut merged[idx].dependencies, dep.clone());
+                }
+                fits
+            })
+        });
+        if !is_complete {
+            let file = stub.properties.get(STUB_FILE_PROP).unwrap_or(&stub.name);
+            unread.push(UnreadInput::new(file, TOO_MANY_IMPLIED));
+        }
+    }
+
     for comp in &mut merged {
         let self_ref = comp.bom_ref.clone().or_else(|| comp.purl.clone());
         let mut resolved = Vec::with_capacity(comp.dependencies.len());
         let mut known = Known::default();
         for dep in std::mem::take(&mut comp.dependencies) {
-            if let Some(rest) = dep.strip_prefix(DEP_PLACEHOLDER_PREFIX) {
-                if let Some((eco, name)) = rest.split_once(':') {
-                    let target = by_eco_name
-                        .get(&(eco.to_string(), name.to_string()))
-                        .or_else(|| by_name.get(name));
-                    if let Some(target_ref) = target
-                        && self_ref.as_deref() != Some(target_ref.as_str())
-                    {
-                        known.push(&mut resolved, target_ref.clone());
-                    }
+            if dep.starts_with(DEP_PLACEHOLDER_PREFIX) {
+                if let Some(target_ref) = resolve(&dep)
+                    && self_ref.as_deref() != Some(target_ref.as_str())
+                {
+                    known.push(&mut resolved, target_ref.clone());
                 }
             } else if self_ref.as_deref() != Some(dep.as_str()) {
                 known.push(&mut resolved, dep);
@@ -453,7 +568,7 @@ pub(crate) fn resolve_and_deduplicate_components(raw_components: Vec<Component>)
         comp.dependencies = resolved;
     }
 
-    merged
+    (merged, unread)
 }
 
 fn infer_placeholder_ecosystem(purl: &str) -> Option<String> {
@@ -742,5 +857,33 @@ mod tests {
         assert_eq!(merged[0].dependencies[n], format!("pkg:npm/d@{n}"));
         assert_eq!(merged[0].licenses.len(), n + n / 2);
         assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn copies_of_a_module_descriptor_share_one_budget() {
+        let version =
+            |v: &str| make_library_component("m", v, &format!("pkg:generic/zephyr/m@{v}"));
+        let other = make_library_component("b", "1", "pkg:generic/zephyr/b@1");
+        let edge = edge_size("pkg:generic/zephyr/b@1");
+        let scan = |bytes: usize| {
+            let mut stub = version("0");
+            (stub.version, stub.purl, stub.bom_ref) = (None, None, None);
+            stub.dependencies = vec![dep_placeholder("zephyr", "b")];
+            let mut stubs = [stub];
+            label_stubs(&mut stubs, "m/zephyr/module.yml");
+            let [stub] = stubs;
+            let raw = vec![version("1"), version("2"), other.clone(), stub];
+            let (merged, unread) = resolve_components(raw, &EdgeBudget::new(bytes));
+            assert!(merged.iter().all(|c| c.properties.is_empty()));
+            let edges = merged.iter().map(|c| c.dependencies.len()).sum::<usize>();
+            (edges, unread)
+        };
+        // Counted with the length of the reference the placeholder stands for.
+        assert_eq!(scan(2 * edge), (2, Vec::new()));
+        let (edges, unread) = scan(2 * edge - 1);
+        assert_eq!(edges, 1);
+        assert_eq!(unread.len(), 1);
+        assert_eq!(unread[0].path, "m/zephyr/module.yml");
+        assert_eq!(unread[0].reason, TOO_MANY_IMPLIED);
     }
 }

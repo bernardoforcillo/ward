@@ -209,6 +209,12 @@ impl Default for SbomMetadata {
     }
 }
 
+/// Property with the state a lockfile gives a package: `deprecated` (npm, pnpm) or `abandoned`
+/// (Composer).
+pub const LIFECYCLE_STATUS_PROP: &str = "ward:lifecycle:status";
+/// Property with the message or the suggested replacement that the lockfile gives with it.
+pub const LIFECYCLE_NOTE_PROP: &str = "ward:lifecycle:note";
+
 /// Normalized software component from an SBOM.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Component {
@@ -247,6 +253,14 @@ pub struct Component {
 }
 
 impl Component {
+    /// `deprecated` or `abandoned`, and why, when the lockfile or SBOM the component was read from
+    /// says so. Without it, nothing is known: most formats do not record it.
+    pub fn lifecycle(&self) -> Option<(&str, Option<&str>)> {
+        let status = self.properties.get(LIFECYCLE_STATUS_PROP)?.as_str();
+        let note = self.properties.get(LIFECYCLE_NOTE_PROP);
+        matches!(status, "deprecated" | "abandoned").then_some((status, note.map(String::as_str)))
+    }
+
     /// Whether the component was looked up, but its advisories may be incomplete.
     pub(crate) fn is_looked_up_in_part(&self) -> bool {
         let reason = self.skipped_reason.as_deref();

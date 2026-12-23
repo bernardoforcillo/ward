@@ -29,6 +29,11 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 ```
 
+CI also runs the tests on macOS and Windows and checks the code with the Rust version that
+`Cargo.toml` declares. Actions in `.github/workflows` are pinned to a full commit SHA with the
+version as a comment. A weekly job, which can also be started by hand, runs `scripts/test-live.sh`
+against the live OSV and CISA KEV services. It needs `ward` on `PATH`, `jq` and network access.
+
 ## Adding a CLI flag or command
 
 `ward scan` flags live in small groups in `crates/cli/src/cli.rs` (`ScopeArgs`, `OutputArgs`,

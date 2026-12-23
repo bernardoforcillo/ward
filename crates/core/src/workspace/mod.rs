@@ -14,7 +14,7 @@ use crate::models::{
     Completeness, Component, FailOn, SbomDocument, SbomMetadata, SbomTool, ScanResult, UnreadInput,
     VulnMatch,
 };
-use crate::sbom::native::util::Known;
+use crate::sbom::native::util::{Known, merge_lifecycle};
 use crate::sbom::native::{detect_root_project_metadata, mark_roots_incomplete};
 
 pub use discover::{detect_ecosystems, discover_workspace, discover_workspace_scoped};
@@ -187,6 +187,7 @@ impl WorkspaceScanResult {
                     }
                     Entry::Occupied(slot) => {
                         let at = *slot.get();
+                        merge_lifecycle(&mut components[at], comp);
                         let known = known.entry(at).or_default();
                         for dep in &comp.dependencies {
                             known.push(&mut components[at].dependencies, dep.clone());

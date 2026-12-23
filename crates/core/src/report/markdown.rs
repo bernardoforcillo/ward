@@ -2,7 +2,8 @@
 
 use crate::models::{ScanResult, UnreadInput, VulnMatch};
 use crate::report::{
-    DISCLAIMER, fixed_in, open_vex_status, severity_text, triaged_rows, vex_summary,
+    DISCLAIMER, LIFECYCLE_NOTE, LifecycleRow, fixed_in, lifecycle_rows, open_vex_status,
+    severity_text, triaged_rows, vex_summary,
 };
 use crate::sanitize::markdown_code;
 use crate::workspace::WorkspaceScanResult;
@@ -85,6 +86,50 @@ fn push_triaged(lines: &mut Vec<String>, rows: &[(Option<&str>, &VulnMatch)]) {
             markdown_code(m.component_version.as_deref().unwrap_or("")),
             markdown_code(&vex_summary(m)),
         ));
+    }
+}
+
+/// Packages that their lockfiles mark as deprecated, each with the path of its project in a workspace.
+fn push_lifecycle(lines: &mut Vec<String>, rows: &[LifecycleRow<'_>]) {
+    /// A comment on a pull request has a size limit, and the findings matter more.
+    const MAX_ROWS: usize = 50;
+    if rows.is_empty() {
+        return;
+    }
+    let workspace = rows.iter().any(|row| row.project.is_some());
+    let (head, rule) = if workspace {
+        ("| Project ", "|---")
+    } else {
+        ("", "")
+    };
+    lines.extend([
+        String::new(),
+        "## Deprecated packages".to_string(),
+        String::new(),
+        LIFECYCLE_NOTE.to_string(),
+        String::new(),
+        format!("{head}| Package | Version | Status |"),
+        format!("{rule}|---|---|---|"),
+    ]);
+    for row in rows.iter().take(MAX_ROWS) {
+        let project = row
+            .project
+            .map_or_else(String::new, |p| format!("| {} ", markdown_code(p)));
+        lines.push(format!(
+            "{project}| {} | {} | {} |",
+            markdown_code(&row.component.name),
+            markdown_code(row.component.version.as_deref().unwrap_or("")),
+            markdown_code(&row.text),
+        ));
+    }
+    if rows.len() > MAX_ROWS {
+        lines.extend([
+            String::new(),
+            format!(
+                "{} more in the JSON result and the CycloneDX SBOM.",
+                rows.len() - MAX_ROWS
+            ),
+        ]);
     }
 }
 
@@ -221,6 +266,7 @@ pub fn render_markdown(result: &ScanResult) -> String {
 
     let triaged: Vec<_> = result.triaged.iter().map(|m| (None, m)).collect();
     push_triaged(&mut lines, &triaged);
+    push_lifecycle(&mut lines, &lifecycle_rows([(None, &result.sbom)]));
     let mut out = lines.join("\n");
     out.push('\n');
     out
@@ -328,6 +374,9 @@ pub fn render_workspace_markdown(result: &WorkspaceScanResult) -> String {
     }
 
     push_triaged(&mut lines, &triaged);
+    let sboms = result.projects.iter();
+    let sboms = sboms.map(|p| (Some(p.relative_path.as_str()), &p.result.sbom));
+    push_lifecycle(&mut lines, &lifecycle_rows(sboms));
     let mut out = lines.join("\n");
     out.push('\n');
     out

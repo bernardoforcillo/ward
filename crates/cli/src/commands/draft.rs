@@ -7,7 +7,7 @@ use ward_core::report::{parse_cve, render_draft};
 
 use super::checks;
 use crate::cli::DraftArgs;
-use crate::commands::exit_with;
+use crate::commands::{exit_with, unless_reader_left};
 
 /// Execute `ward draft`: exit 0 with a draft, 2 when the report has no such finding, or when saved
 /// checks could not be read (the draft is printed and names them).
@@ -26,7 +26,8 @@ pub fn run(args: DraftArgs) -> ExitCode {
             Some(&format!("{} has no finding about {cve}.", loaded.name)),
         );
     };
-    if let Err(error) = io::stdout().lock().write_all(draft.as_bytes()) {
+    let written = io::stdout().lock().write_all(draft.as_bytes());
+    if let Err(error) = unless_reader_left(written) {
         return exit_with(2, Some(&error.to_string()));
     }
     if !seen.problems.is_empty() {

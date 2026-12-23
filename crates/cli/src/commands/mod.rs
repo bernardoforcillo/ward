@@ -13,7 +13,25 @@ pub mod scan;
 pub mod update;
 pub mod verify;
 
+use std::io::{self, ErrorKind, Write};
 use std::process::ExitCode;
+
+/// `result` of writing to stdout, without the error that its reader is gone, as after
+/// `ward scan . | head`. What the command found, and its exit code, do not depend on the reader.
+pub fn unless_reader_left(result: io::Result<()>) -> io::Result<()> {
+    match result {
+        Err(e) if e.kind() == ErrorKind::BrokenPipe => Ok(()),
+        result => result,
+    }
+}
+
+/// Print one line to stdout. Exits with code 2 when that fails, for example on a full disk.
+pub fn print_line(line: std::fmt::Arguments<'_>) {
+    if let Err(e) = unless_reader_left(writeln!(io::stdout(), "{line}")) {
+        eprintln!("cannot write to stdout: {e}");
+        std::process::exit(2);
+    }
+}
 
 /// Print an optional error message to stderr and return the given exit code.
 ///

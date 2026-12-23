@@ -2179,7 +2179,12 @@ fn only_the_vex_file_at_the_chosen_root_applies_on_its_own() {
 
     let (code, stderr) = run(&["repo/app"]);
     assert_eq!(code, Some(0), "{stderr}");
-    assert!(stderr.contains("applied repo/app/ward.openvex.json"));
+    // Ward prints native paths: on Windows it adds the file name with a backslash.
+    let applied = std::path::Path::new("repo/app").join("ward.openvex.json");
+    assert!(
+        stderr.contains(&format!("applied {} from", applied.display())),
+        "{stderr}"
+    );
     assert_eq!(run(&[".", "--dir", "repo/app"]).0, Some(0));
     let (code, stderr) = run(&["repo/app", "--no-vex"]);
     assert_eq!(code, Some(1), "{stderr}");
@@ -3093,4 +3098,138 @@ fn archives_of_a_test_folder_that_is_a_project_are_left_out_too() {
         assert_eq!(code, Some(2), "{stdout}");
         assert!(stdout.contains("not read: broken.jar"), "{stdout}");
     }
+}
+
+#[test]
+fn a_reader_that_leaves_changes_neither_the_result_nor_the_exit_code() {
+    let dir = tempdir().expect("tempdir");
+    vulnerable_workspace(dir.path());
+    let first = ["scan", "mono", "--format", "json", "--output", "scan.json"];
+    assert_eq!(ward_in(dir.path(), &first).status.code(), Some(1));
+    let gate = [&["scan", "mono"][..], &["--fail-on", "none"]].concat();
+    let cases: [(&[&str], i32); 10] = [
+        (&["scan", "mono"], 1),
+        (&["scan", "mono/a"], 1),
+        (&["scan", "mono", "--format", "json"], 1),
+        (&["scan", "mono", "--format", "markdown", "--save-check"], 1),
+        (&gate, 0),
+        (&["report", "--format", "json"], 0),
+        (&["review", "scan.json", "--github-output", "out.txt"], 0),
+        (&["review", "scan.json", "--json"], 0),
+        (&["history"], 0),
+        (&["draft", "CVE-2021-44228", "scan.json"], 0),
+    ];
+    for (args, code) in cases {
+        for stderr_too in [false, true] {
+            // Closed before the start, so that every write fails.
+            let closed = || {
+                let (reader, writer) = std::io::pipe().expect("pipe");
+                drop(reader);
+                writer
+            };
+            let mut command = Command::new(ward_bin());
+            command
+                .current_dir(dir.path())
+                .env("WARD_HOME", dir.path())
+                .env_remove("WARD_CHECKS_S3")
+                .env_remove("WARD_CHECKS_DIR")
+                .env_remove("WARD_CHECK_BASELINE")
+                .args(args)
+                .stdout(closed());
+            if stderr_too {
+                command.stderr(closed());
+            }
+            let out = command.output().expect("run ward");
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(code), "{args:?}: {stderr}");
+            assert!(!stderr.contains("panicked"), "{args:?}: {stderr}");
+            assert!(!stderr.contains("roken pipe"), "{args:?}: {stderr}");
+        }
+    }
+    let outputs = fs::read_to_string(dir.path().join("out.txt")).expect("outputs");
+    assert!(outputs.contains("exploited=1"), "{outputs}");
+}
+
+#[test]
+fn deprecated_packages_are_shown_without_failing_the_scan() {
+    let dir = tempdir().expect("tempdir");
+    let cache = Cache::open(dir.path().join("cache.db")).expect("open cache");
+    cache
+        .save_kev_catalog(&json!({"vulnerabilities": [{"cveID": "CVE-2020-0001"}]}))
+        .expect("save kev");
+    for purl in [
+        "pkg:npm/request@2.88.2",
+        "pkg:npm/ok@1.0.0",
+        "pkg:composer/x/old@1.0",
+    ] {
+        cache.save_osv(purl, &[]).expect("save osv");
+    }
+    drop(cache);
+    let npm = json!({"lockfileVersion": 3, "packages": {
+        "": {"dependencies": {"request": "^2", "ok": "1"}},
+        "node_modules/request": {"version": "2.88.2", "deprecated": "see |issue|\n::error::x"},
+        "node_modules/ok": {"version": "1.0.0"},
+    }});
+    let composer = json!({"packages": [{"name": "x/old", "version": "1.0", "abandoned": "x/new"}]});
+    for (path, content) in [
+        ("mono/js/package-lock.json", npm),
+        ("mono/php/composer.lock", composer),
+    ] {
+        let path = dir.path().join(path);
+        fs::create_dir_all(path.parent().expect("dir")).expect("mkdir");
+        fs::write(path, content.to_string()).expect("write");
+    }
+    let scan = |target: &str, args: &[&str]| {
+        let out = ward_in(dir.path(), &[&["scan", target][..], args].concat());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(0), "{stderr}");
+        String::from_utf8(out.stdout).expect("utf8")
+    };
+
+    let table = scan("mono", &[]);
+    assert!(table.contains("Deprecated packages (2)"), "{table}");
+    assert!(
+        table.contains("[js] request 2.88.2  deprecated: see |issue| ::error::x"),
+        "{table}"
+    );
+    assert!(
+        table.contains("[php] x/old 1.0  abandoned: suggested replacement: x/new"),
+        "{table}"
+    );
+    assert!(table.contains("Clean workspace"), "{table}");
+    assert!(scan("mono/js", &[]).contains("Deprecated packages (1)"));
+
+    let markdown = scan("mono", &["--format", "markdown"]);
+    assert!(
+        markdown.contains("| `js` | `request` | `2.88.2` | `deprecated: see _issue_ ::error::x` |"),
+        "{markdown}"
+    );
+    let markdown = scan("mono/php", &["--format", "markdown"]);
+    assert!(
+        markdown.contains("| `x/old` | `1.0` | `abandoned: suggested replacement: x/new` |"),
+        "{markdown}"
+    );
+
+    let result: Value =
+        serde_json::from_str(&scan("mono/js", &["--format", "json"])).expect("json");
+    let components = result["sbom"]["components"].as_array().expect("list");
+    let marked: Vec<_> = components
+        .iter()
+        .filter(|c| c["properties"]["ward:lifecycle:status"] == "deprecated")
+        .collect();
+    assert_eq!(marked.len(), 1);
+    assert_eq!(marked[0]["name"], "request");
+
+    // The statement survives a conversion.
+    let sbom = scan("mono", &["--format", "cyclonedx"]);
+    fs::write(dir.path().join("mono.cdx.json"), &sbom).expect("write");
+    let sbom: Value = serde_json::from_str(&sbom).expect("json");
+    let list = sbom["components"].as_array().expect("components");
+    let old = list
+        .iter()
+        .find(|c| c["name"] == "x/old" || c["name"] == "old");
+    let properties = old.expect("package")["properties"].to_string();
+    assert!(properties.contains("ward:lifecycle:status"), "{properties}");
+    assert!(properties.contains("suggested replacement: x/new"));
+    assert!(scan("mono.cdx.json", &[]).contains("Deprecated packages (2)"));
 }

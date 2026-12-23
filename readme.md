@@ -235,7 +235,9 @@ ward review current.json --baseline base.json --json > changes.json
 
 Review reads Ward JSON offline. Omit the baseline for a single report.
 Compare equivalent targets, scope and enrichment settings. Identity is project path,
-versioned package URL and OSV ID (CVE fallback). A version change can therefore appear
+versioned package URL and OSV ID (CVE fallback). Different spellings of the same PyPI
+name, such as `zope.interface` and `zope-interface`, count as the same package. A version change can
+therefore appear
 as a removal and an addition. A missing finding is not proof of remediation.
 The scan policy always covers the entire current scan. Review itself reports differences
 and returns 2 on input or output errors. It does not apply a second gate.
@@ -461,6 +463,59 @@ out its own findings and pass `fail-on`. You can notice this in three places: th
 for example with `CODEOWNERS`, or set `no-vex: true` for pull requests you do not trust. See
 [Project decisions](#vex-and-signatures).
 
+### Examples: hand the SBOM to other tools
+
+These are examples of passing on a file that Ward wrote. Ward does not upload or attest anything itself, and the other tools have their own options and limits. An SBOM can name internal packages: check who can read the destination first.
+
+**Dependency-Track.** Upload the CycloneDX file with an API key that has the `BOM_UPLOAD` permission. `autoCreate` also needs `PROJECT_CREATION_UPLOAD` or `PORTFOLIO_MANAGEMENT`:
+
+```sh
+ward scan . --fail-on none --output sbom.cdx.json
+curl --fail-with-body --silent --show-error "$DTRACK_URL/api/v1/bom" \
+  --header "X-Api-Key: $DTRACK_API_KEY" \
+  --form autoCreate=true \
+  --form-string "projectName=my-product" \
+  --form-string "projectVersion=$PRODUCT_VERSION" \
+  --form "bom=@sbom.cdx.json"
+```
+
+The answer contains a token, because the server processes the file afterwards. A successful upload does not mean that it has been analyzed.
+
+**cosign.** Sign the SBOM without a key of your own, for example in a GitHub Actions job with `id-token: write`:
+
+```sh
+cosign sign-blob --yes --bundle sbom.cdx.json.sigstore.json sbom.cdx.json
+cosign verify-blob --bundle sbom.cdx.json.sigstore.json \
+  --certificate-identity "https://github.com/OWNER/REPO/.github/workflows/release.yml@refs/tags/v1.4.0" \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  sbom.cdx.json
+```
+
+By default this uses the public Sigstore services: the signing identity, here the repository and workflow name, becomes part of a public log. The bundle is separate from the signature that `--sign-key` writes, and `ward sbom verify` does not read it.
+
+**GitHub attestations.** Link the SBOM to the file you ship. The job needs these permissions:
+
+```yaml
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+    steps:
+      # ... build dist/my-product.tar.gz and write sbom.cdx.json with Ward ...
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: dist/my-product.tar.gz
+          sbom-path: sbom.cdx.json
+```
+
+```sh
+gh attestation verify dist/my-product.tar.gz --repo OWNER/REPO \
+  --predicate-type https://cyclonedx.org/bom
+```
+
+The Action takes CycloneDX or SPDX 2.3 JSON of at most 16 MB. A signature or attestation shows who produced the file and that it is unchanged, not that the SBOM is complete.
+
 ### Container image (Docker / Podman)
 
 ```sh
@@ -568,6 +623,9 @@ than silently writing another format.
 | `1` | `--fail-on` threshold met. A known malicious package (OSV `MAL-*`) meets every threshold except `none` |
 | `2` | Configuration, target or cache error, a file target Ward does not recognize, an image that cannot be read completely, or a partial scan: unverified components, files that could not be read, or a CISA KEV catalog over 7 days old that cannot be refreshed (override a partial scan with `--allow-partial`) |
 
+When the reader of the output leaves early, as in `ward scan . | head`, Ward finishes the scan and keeps its
+exit code. In a shell pipeline you only see it with `set -o pipefail`.
+
 ### Environment variables
 
 - **`WARD_HOME`**: state directory (default: `~/.ward`).
@@ -600,6 +658,12 @@ than silently writing another format.
   `mix.lock`, `Podfile.lock`, `renv.lock`, `Manifest.toml` (Julia),
   `build.zig.zon`, `rebar.lock`, `shard.lock`, `cabal.project.freeze`,
   `cpanfile.snapshot`, `.terraform.lock.hcl`.
+- **Deprecated packages:** when `package-lock.json` or `npm-shrinkwrap.json` (lockfile version 2 or 3),
+  `pnpm-lock.yaml` or `composer.lock` marks a package as deprecated or abandoned, Ward lists it in the table
+  and in Markdown, and records it in the properties `ward:lifecycle:status` (`deprecated` or `abandoned`)
+  and `ward:lifecycle:note` (the message or suggested replacement) in JSON and CycloneDX. This is
+  information only: it is not a finding and does not change the exit code. Ward does not look it up, so a
+  package that is not listed can be deprecated too. SPDX output does not contain it.
 - **Java archives:** `.jar`, `.war` and `.ear` files, as the scan target (`ward scan app.jar`), in
   directories and in images, with the archives inside them (Spring Boot, WAR in EAR) up to three
   levels deep. `META-INF/maven/**/pom.properties` gives the exact PURL; a shaded JAR with several of
@@ -732,6 +796,11 @@ not mean that these packages have no known vulnerabilities.
 - **Image limits:** an image may hold up to 64 GiB of decompressed data, 5 million files
   and 1 GiB of package metadata, with lockfiles up to 64 MiB and RPM databases up to 256 MiB
   each. Larger images fail with exit code 2 instead of being scanned partially.
+- **Requirements files in images:** a file named like `requirements*.txt` that consists mostly of sentences
+  and has no version, option, URL or path is not read, because pip would refuse it. A warning names it.
+- **Implied dependencies:** `platformio.ini`, `sketch.yaml` and `west.yml` do not say which library needs
+  which platform or module revision, so Ward links them all. These links share a limit of 64 MiB per scan. A
+  file over it keeps its packages, but is reported as not read completely (exit code 2).
 - **Java archives:** in a directory, archives in build caches (`.m2`, `.gradle`, `.ivy2`, `.cache`) and
   test folders (`test`, `tests`, `testdata`, `fixtures` and similar) are not read, and a warning names
   them. Name such a folder as the target to read it, or select it alone with `--project` if it is a project
@@ -1141,7 +1210,7 @@ ecosystems without double-counting components across parent and child folders.
 
 ## Prebuilt releases
 
-Pushing a full version tag such as `v0.3.3` builds archives for Linux (x86_64, ARM64), macOS
+Pushing a full version tag such as `v0.3.3` first runs the CI checks. When they pass, it builds archives for Linux (x86_64, ARM64), macOS
 (Apple silicon, Intel) and Windows (x86_64), builds `.deb` packages, updates the Homebrew formula
 and, when a `WINGET_TOKEN` secret is set, submits the release to winget. Download the matching archive from the
 [GitHub Releases page](https://github.com/bernardoforcillo/ward/releases),
@@ -1157,8 +1226,8 @@ gh attestation verify ward-v0.3.3-x86_64-unknown-linux-gnu.tar.gz --repo bernard
 
 ## Development
 
-Requires Rust 1.89 or newer (`rust-toolchain.toml` selects stable). Run the CI
-checks before opening a pull request:
+Requires Rust 1.89 or newer (`rust-toolchain.toml` selects stable; CI also checks the code with 1.89
+and runs the tests on Linux, macOS and Windows). Run these checks before opening a pull request:
 
 ```sh
 cargo fmt --all -- --check

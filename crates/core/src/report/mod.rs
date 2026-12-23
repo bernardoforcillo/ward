@@ -12,7 +12,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::error::{Result, WardError};
-use crate::models::{OutputFormat, ScanResult, VulnMatch};
+use crate::models::{Component, OutputFormat, SbomDocument, ScanResult, VulnMatch};
 use crate::sbom::{cyclonedx_to_spdx, serialize_cyclonedx, serialize_spdx3};
 use crate::workspace::WorkspaceScanResult;
 
@@ -64,6 +64,49 @@ pub fn severity_text(m: &VulnMatch) -> Option<String> {
         None => severity,
     })
 }
+
+/// A package that its lockfile marks as deprecated or abandoned.
+pub struct LifecycleRow<'a> {
+    /// Path of the project, in a workspace.
+    pub project: Option<&'a str>,
+    /// The package.
+    pub component: &'a Component,
+    /// `deprecated` or `abandoned`, with the start of the message that the lockfile gives.
+    pub text: String,
+}
+
+/// The packages in `sboms` that their lockfiles mark as deprecated or abandoned. This is
+/// information: it is no finding, and no exit code depends on it.
+pub fn lifecycle_rows<'a>(
+    sboms: impl IntoIterator<Item = (Option<&'a str>, &'a SbomDocument)>,
+) -> Vec<LifecycleRow<'a>> {
+    const MAX_NOTE: usize = 200;
+    let mut rows = Vec::new();
+    for (project, sbom) in sboms {
+        for component in &sbom.components {
+            let Some((status, note)) = component.lifecycle() else {
+                continue;
+            };
+            let mut text = status.to_string();
+            if let Some(note) = note {
+                text.push_str(": ");
+                text.extend(note.chars().take(MAX_NOTE));
+                if note.chars().nth(MAX_NOTE).is_some() {
+                    text.push('…');
+                }
+            }
+            rows.push(LifecycleRow {
+                project,
+                component,
+                text,
+            });
+        }
+    }
+    rows
+}
+
+/// What the list of [`lifecycle_rows`] means.
+pub const LIFECYCLE_NOTE: &str = "Stated by the lockfile (npm, pnpm, Composer) or SBOM. Information only: not counted as findings, no effect on the exit code. Other packages may be deprecated too.";
 
 /// Infer an [`OutputFormat`] from an output file's extension.
 ///

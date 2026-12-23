@@ -223,14 +223,16 @@ fn execute(args: ReviewArgs) -> io::Result<()> {
     let reports = super::checks::reports(args.current.as_deref(), args.baseline.as_deref())?;
     let result = reports.review();
     let mut out = io::stdout().lock();
-    if args.json {
+    let written = if args.json {
         let mut value = serde_json::to_value(&result)?;
         reports.identify(&mut value);
-        serde_json::to_writer_pretty(&mut out, &value)?;
-        writeln!(out)?;
+        serde_json::to_writer_pretty(&mut out, &value)
+            .map_err(io::Error::from)
+            .and_then(|()| writeln!(out))
     } else {
-        markdown(&result, &reports, &mut out)?;
-    }
+        markdown(&result, &reports, &mut out)
+    };
+    super::unless_reader_left(written)?;
     if let Some(path) = args.github_output {
         let mut file = fs::OpenOptions::new()
             .append(true)

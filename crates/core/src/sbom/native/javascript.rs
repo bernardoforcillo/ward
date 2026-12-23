@@ -11,8 +11,8 @@ use crate::models::{Completeness, Component, SbomEntity};
 use crate::sbom::cyclonedx::component_ref;
 use crate::sbom::native::util::{
     Known, VCS_URL_PROP, decode_sri_to_hex, make_library_component, make_skipped_component,
-    mark_private_registry, normalize_vcs_url, parse_author_entity, public_vcs_url, record_archive,
-    without_userinfo,
+    mark_private_registry, merge_lifecycle, normalize_vcs_url, parse_author_entity, public_vcs_url,
+    record_archive, record_lifecycle, without_userinfo,
 };
 use crate::sbom::native::{LockfileParser, ParsedLockfile, Roots};
 
@@ -251,6 +251,16 @@ fn resolve_npm_dependency<'a>(
         .map(String::as_str)
 }
 
+/// The message of a `deprecated` field, empty for `true`. `None` when the package is not
+/// deprecated: npm takes a deprecation back by setting an empty message.
+fn deprecation(field: Option<&Value>) -> Option<String> {
+    match field? {
+        Value::Bool(true) => Some(String::new()),
+        Value::String(message) if !message.trim().is_empty() => Some(message.clone()),
+        _ => None,
+    }
+}
+
 fn parse_npm_packages(packages: &Map<String, Value>) -> ParsedLockfile {
     let mut entries: Vec<(&str, &Map<String, Value>, Component)> = Vec::new();
     // Installed folder -> component ref.
@@ -297,6 +307,9 @@ fn parse_npm_packages(packages: &Map<String, Value>) -> ParsedLockfile {
             && !lic.is_empty()
         {
             comp.licenses.push(lic.to_string());
+        }
+        if let Some(message) = deprecation(obj.get("deprecated")) {
+            record_lifecycle(&mut comp, "deprecated", &message);
         }
         refs.insert(key, component_ref(&comp));
         entries.push((key, obj, comp));
@@ -765,6 +778,8 @@ struct PnpmPackage {
     integrity: Option<String>,
     tarball: Option<String>,
     dependencies: Vec<(String, String)>,
+    /// The message of the `deprecated:` field.
+    deprecated: Option<String>,
     /// The entry says something about its dependencies that was not understood.
     unclear: bool,
 }
@@ -915,6 +930,7 @@ fn read_pnpm_json(document: &str) -> Result<PnpmLines, String> {
             integrity: text(entry.get("integrity")),
             tarball: text(entry.get("resolution").and_then(|r| r.get("tarball"))),
             dependencies,
+            deprecated: deprecation(entry.get("deprecated")),
             unclear,
         });
     }
@@ -942,16 +958,48 @@ fn read_pnpm_json(document: &str) -> Result<PnpmLines, String> {
     Ok(out)
 }
 
+/// The text of a YAML scalar, given as written with its lines joined by spaces, or `None` when it
+/// is empty, null or `false`.
+fn yaml_message(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    let text = match raw.chars().next()? {
+        // A block scalar. The indicator says how the lines are joined.
+        '|' | '>' => raw.split_once(' ')?.1.to_string(),
+        '\'' => {
+            let text = raw[1..].strip_suffix('\'').unwrap_or(&raw[1..]);
+            text.replace("''", "'")
+        }
+        '"' => serde_json::from_str(raw).unwrap_or_else(|_| raw.trim_matches('"').to_string()),
+        _ if matches!(raw, "false" | "null" | "~") => return None,
+        _ if raw == "true" => return Some(String::new()),
+        _ => raw.to_string(),
+    };
+    (!text.trim().is_empty()).then_some(text)
+}
+
 fn read_pnpm_lines(content: &str) -> PnpmLines {
     let mut out = PnpmLines::default();
+    // Indentation of the `deprecated:` field being read, whose message can span lines.
+    let mut message: Option<usize> = None;
     // Enclosing keys of the current line, with their indentation.
     let mut path: Vec<(usize, String)> = Vec::new();
     for raw_line in content.lines() {
         let trimmed = raw_line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
+        if trimmed.is_empty() {
             continue;
         }
         let mut indent = raw_line.len() - raw_line.trim_start().len();
+        if message.is_some_and(|field| indent > field) {
+            if let Some(text) = out.packages.last_mut().and_then(|p| p.deprecated.as_mut()) {
+                text.push(' ');
+                text.push_str(trimmed);
+            }
+            continue;
+        }
+        message = None;
+        if trimmed.starts_with('#') {
+            continue;
+        }
         // YAML writes very long keys as `? key`, and their value after `: ` on the next line.
         let (key, value) = if let Some(key) = trimmed.strip_prefix("? ") {
             (key.trim_matches(['"', '\'']), "")
@@ -978,6 +1026,7 @@ fn read_pnpm_lines(content: &str) -> PnpmLines {
         path.push((indent, key.to_string()));
         let keys: Vec<&str> = path.iter().map(|(_, k)| k.as_str()).collect();
         let is_direct = |kind: &str| PNPM_DIRECT_DEPS.contains(&kind);
+        let written = value;
         let value = value.trim_matches(['"', '\'']);
         match keys.as_slice() {
             ["lockfileVersion"] => {
@@ -1000,6 +1049,7 @@ fn read_pnpm_lines(content: &str) -> PnpmLines {
                 integrity: None,
                 tarball: None,
                 dependencies: Vec::new(),
+                deprecated: None,
                 unclear: false,
             }),
             ["packages" | "snapshots", _, rest @ ..] => {
@@ -1011,6 +1061,10 @@ fn read_pnpm_lines(content: &str) -> PnpmLines {
                         let field = |key| inline_yaml_value(value, key).map(ToString::to_string);
                         package.integrity = field("integrity");
                         package.tarball = field("tarball");
+                    }
+                    ["deprecated"] => {
+                        package.deprecated = Some(written.to_string());
+                        message = Some(indent);
                     }
                     ["version"] => package.version = Some(value.to_string()),
                     ["resolution", "integrity"] => package.integrity = Some(value.to_string()),
@@ -1025,6 +1079,9 @@ fn read_pnpm_lines(content: &str) -> PnpmLines {
             }
             _ => {}
         }
+    }
+    for package in &mut out.packages {
+        package.deprecated = package.deprecated.take().and_then(|raw| yaml_message(&raw));
     }
     out
 }
@@ -1109,6 +1166,9 @@ fn pnpm_graph(lines: &PnpmLines, roots: &mut Roots) -> (Vec<Component>, BTreeSet
         {
             record_archive(&mut comp, tarball);
         }
+        if let Some(message) = &package.deprecated {
+            record_lifecycle(&mut comp, "deprecated", message);
+        }
         let id = component_ref(&comp);
         let key = package.key.strip_prefix('/').unwrap_or(&package.key);
         refs.insert(key, id.clone());
@@ -1116,6 +1176,7 @@ fn pnpm_graph(lines: &PnpmLines, roots: &mut Roots) -> (Vec<Component>, BTreeSet
         let at = *index.entry(id).or_insert(components.len());
         match components.get_mut(at) {
             Some(known) => {
+                merge_lifecycle(known, &comp);
                 for (alg, value) in comp.hashes {
                     known.hashes.entry(alg).or_insert(value);
                 }
@@ -2014,5 +2075,73 @@ mod tests {
             assert!(!comps.is_empty());
             assert!(!format!("{comps:?}").contains("SECRET"), "{comps:?}");
         }
+    }
+
+    #[test]
+    fn deprecated_packages_are_marked() {
+        let stated = |parsed: Vec<Component>| -> Vec<(String, Option<String>)> {
+            let marked = parsed.iter().filter_map(|c| {
+                let (status, note) = c.lifecycle()?;
+                assert_eq!(status, "deprecated");
+                Some((c.name.clone(), note.map(ToString::to_string)))
+            });
+            marked.collect()
+        };
+        let row = |name: &str, note: &str| (name.to_string(), Some(note.to_string()));
+
+        let npm = NpmLockParser.parse(
+            r#"{"lockfileVersion": 3, "packages": {
+                "node_modules/a": {"version": "1.0.0", "deprecated": "use\n  b https://u:SECRET@h/x"},
+                "node_modules/b": {"version": "1.0.0", "deprecated": ""},
+                "node_modules/c": {"version": "1.0.0", "deprecated": false},
+                "node_modules/d": {"version": "1.0.0", "deprecated": true},
+                "node_modules/e": {"version": "1.0.0"}
+            }}"#,
+        );
+        let expected = [row("a", "use b https://h/x"), ("d".to_string(), None)];
+        assert_eq!(stated(npm), expected);
+
+        let pnpm = PnpmLockParser.parse(
+            "lockfileVersion: '9.0'
+packages:
+  a@1.0.0:
+    resolution: {integrity: sha512-AAAA}
+    deprecated: 'it''s old: use b'
+  b@1.0.0:
+    deprecated: |-
+      first line
+
+      # second: line
+    engines: {node: '>=8'}
+  c@1.0.0:
+    deprecated: \"say \\\"no\\\"\"
+  d@1.0.0:
+    deprecated: plain text that
+      goes on: here
+  e@1.0.0:
+    deprecated: ''
+  f@1.0.0:
+    engines: {node: '>=8'}
+snapshots:
+  a@1.0.0: {}
+  f@1.0.0:
+    dependencies:
+      a: 1.0.0
+",
+        );
+        assert_eq!(pnpm.len(), 6);
+        assert_eq!(pnpm[5].dependencies, ["pkg:npm/a@1.0.0"]);
+        let expected = [
+            row("a", "it's old: use b"),
+            row("b", "first line # second: line"),
+            row("c", "say \"no\""),
+            row("d", "plain text that goes on: here"),
+        ];
+        assert_eq!(stated(pnpm), expected);
+
+        let v13 = PnpmLockParser.parse(
+            r#"{"lockfileVersion": 13, "packages": {"a@1.0.0": {"deprecated": "old"}, "b@1.0.0": {}}}"#,
+        );
+        assert_eq!(stated(v13), [row("a", "old")]);
     }
 }

@@ -46,8 +46,9 @@ use crate::sbom::native::os_packages::{
     detect_os_distro, os_release_value, parse_apk_installed_for_release,
     parse_dpkg_status_for_release,
 };
+use crate::sbom::native::python::{RequirementsTxtParser, is_prose};
 use crate::sbom::native::rpm;
-use crate::sbom::native::util::encode_hex;
+use crate::sbom::native::util::{EdgeBudget, encode_hex, label_stubs, resolve_components};
 use crate::sbom::native::zip::ScanTime;
 use crate::sbom::native::{LockfileParser, matching_parsers};
 
@@ -1059,6 +1060,7 @@ fn analyze_layer_files(
     image_version: Option<&str>,
     files: &BTreeMap<&str, &LayerFile>,
     parsers: &[Box<dyn LockfileParser>],
+    edges: &EdgeBudget,
 ) -> SbomDocument {
     let os_release_text = ["etc/os-release", "usr/lib/os-release"]
         .iter()
@@ -1083,6 +1085,7 @@ fn analyze_layer_files(
     let mut unsupported: Vec<&str> = Vec::new();
     let mut rpm_databases: Vec<String> = Vec::new();
     let mut damaged_packages: Vec<String> = Vec::new();
+    let mut prose: Vec<String> = Vec::new();
     // Ecosystems locked by a file directly inside each directory.
     let mut locked: HashSet<(&str, &str)> = HashSet::new();
 
@@ -1145,7 +1148,7 @@ fn analyze_layer_files(
             continue;
         }
         // Package metadata is not always valid UTF-8, and one bad byte must not hide it.
-        let input = check_input(file_name(path), bytes);
+        let mut input = check_input(file_name(path), bytes);
         if let Some(kind) = installed_kind(path) {
             let installed = parse_installed(kind, &input.text);
             // Not every such file is a package, so only damaged ones are worth a word.
@@ -1182,6 +1185,10 @@ fn analyze_layer_files(
             if matching.is_empty() {
                 continue;
             }
+            if RequirementsTxtParser.matches(Path::new(path)) && is_prose(&input.text) {
+                prose.push((*path).to_string());
+                continue;
+            }
             for parser in matching {
                 // A `.deps.json` does not prove that it lists everything a lockfile does.
                 if !is_deps_json(file_name(path)) {
@@ -1189,6 +1196,10 @@ fn analyze_layer_files(
                 }
                 raw_components.extend(parser.parse(&input.text));
             }
+            let parsed = &mut raw_components[start..];
+            label_stubs(parsed, path);
+            let left_out = edges.keep(file_name(path), parsed);
+            input.problem = input.problem.or(left_out);
         }
         if let Some(reason) = input
             .problem
@@ -1238,14 +1249,18 @@ fn analyze_layer_files(
             &damaged_packages,
             "Damaged files inside third-party packages not read",
         ),
+        (
+            &prose,
+            "Text named like a requirements file, which pip would refuse, not read",
+        ),
     ] {
         if !files.is_empty() {
             warnings.push(format!("{what}: {}.", list_files(files)));
         }
     }
 
-    let mut components =
-        crate::sbom::native::util::resolve_and_deduplicate_components(raw_components);
+    let (mut components, unread_stubs) = resolve_components(raw_components, edges);
+    unread_inputs.extend(unread_stubs);
     let problem = debian_copyright::add_licenses(&mut components, |package| {
         match files.get(format!("usr/share/doc/{package}/copyright").as_str()) {
             Some(LayerFile::Text(bytes)) => Some(bytes.clone()),
@@ -1574,6 +1589,7 @@ pub fn scan_docker_tar(path: &Path, parsers: &[Box<dyn LockfileParser>]) -> Resu
         image_version.as_deref(),
         &merge_layers(order.iter().map(|&i| &layers[i]), &budget)?,
         parsers,
+        &EdgeBudget::default(),
     );
     document.warnings.extend(warnings);
     Ok(document)
@@ -1718,6 +1734,7 @@ fn scan_manifest_layers(
     image_version: Option<&str>,
     parsers: &[Box<dyn LockfileParser>],
     time: ScanTime,
+    edges: &EdgeBudget,
 ) -> Result<SbomDocument> {
     let descriptors = manifest
         .get("layers")
@@ -1770,6 +1787,7 @@ fn scan_manifest_layers(
         image_version,
         &merge_layers(order.iter().map(|&i| &layers[i]), &budget)?,
         parsers,
+        edges,
     ))
 }
 
@@ -1879,14 +1897,21 @@ pub fn scan_oci_layout(
     layout_dir: &Path,
     parsers: &[Box<dyn LockfileParser>],
 ) -> Result<SbomDocument> {
-    scan_oci_layout_within(layout_dir, parsers, ScanTime::default())
+    scan_oci_layout_within(
+        layout_dir,
+        parsers,
+        ScanTime::default(),
+        &EdgeBudget::default(),
+    )
 }
 
-/// [`scan_oci_layout`] in a scan that has `time` left for archives.
+/// [`scan_oci_layout`] in a scan that has `time` left for archives and `edges` for implied
+/// dependencies.
 pub(crate) fn scan_oci_layout_within(
     layout_dir: &Path,
     parsers: &[Box<dyn LockfileParser>],
     time: ScanTime,
+    edges: &EdgeBudget,
 ) -> Result<SbomDocument> {
     let index_file = open_regular_file(layout_dir.join("index.json"))?;
     let index_bytes = read_document(index_file, "OCI index.json")?;
@@ -1954,6 +1979,7 @@ pub(crate) fn scan_oci_layout_within(
         image_version.as_deref(),
         parsers,
         time,
+        edges,
     )?;
     document
         .warnings
@@ -2250,6 +2276,7 @@ pub fn scan_remote_oci_image(
         Some(&image_version),
         parsers,
         ScanTime::default(),
+        &EdgeBudget::default(),
     )?;
     document.warnings.extend(platforms);
     Ok(document)
@@ -2352,6 +2379,7 @@ mod tests {
                 None,
                 scanner.parsers(),
                 ScanTime::default(),
+                &EdgeBudget::default(),
             )?;
             doc.warnings.extend(platforms);
             Ok(doc)
@@ -3370,5 +3398,38 @@ mod tests {
         let budget = Budget::new();
         let second = budget.for_second_pass();
         assert!(second.archives.time().is_same(&budget.archives.time()));
+    }
+
+    #[test]
+    fn a_help_page_is_no_requirements_file_and_is_named() {
+        let help = "Features of the store\n======\n\nrevlogv1\n======\n".to_string()
+            + &"This is set when the store is created (see the `store/` folder).\n".repeat(12);
+        let layer = tar_of(&[
+            ("usr/lib/tool/help/requirements.txt", help.as_bytes()),
+            ("app/requirements.txt", b"flask==3.0.0\nrequests\n"),
+        ]);
+        let doc = FakeRegistry::default()
+            .scan_layer(layer, None)
+            .expect("scan");
+        let names: Vec<&str> = doc.components.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["flask", "requests"]);
+        let named = doc
+            .warnings
+            .iter()
+            .filter(|w| w.contains("usr/lib/tool/help/"));
+        assert_eq!(named.count(), 1, "{:?}", doc.warnings);
+    }
+
+    #[test]
+    fn implied_edges_of_an_image_have_a_budget() {
+        let sketch = b"profiles:\n  a:\n    platforms:\n      - platform: p:q (1.0.0)\n    libraries:\n      - L (2.0.0)\n";
+        let files = BTreeMap::from([("app/sketch.yaml", LayerFile::Text(sketch.to_vec()))]);
+        let files = files.iter().map(|(path, file)| (*path, file)).collect();
+        let scanner = NativeSbomScanner::with_default_parsers();
+        let scan = |edges| analyze_layer_files("i", None, &files, scanner.parsers(), &edges);
+        assert!(scan(EdgeBudget::default()).unread_inputs.is_empty());
+        let full = scan(EdgeBudget::new(0));
+        assert_eq!(full.components.len(), 2);
+        assert_eq!(full.unread_inputs[0].path, "app/sketch.yaml");
     }
 }

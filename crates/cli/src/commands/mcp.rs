@@ -363,7 +363,8 @@ fn serve(args: McpArgs) -> io::Result<()> {
 }
 
 pub fn run(args: McpArgs) -> ExitCode {
-    match serve(args) {
+    // The client ends the session by closing either pipe.
+    match super::unless_reader_left(serve(args)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => super::exit_with(2, Some(&error.to_string())),
     }

@@ -5,6 +5,12 @@ All notable changes to this project will be documented here.
 ## Unreleased
 
 ### Added
+- Packages that `package-lock.json` (version 2 and 3), `pnpm-lock.yaml` or `composer.lock` marks as
+  deprecated or abandoned are listed in the table and Markdown, and recorded in the properties
+  `ward:lifecycle:status` and `ward:lifecycle:note` in JSON and CycloneDX. This is information only and does
+  not change the exit code.
+- Examples for uploading an SBOM to Dependency-Track and for signing or attesting it with cosign or GitHub
+  attestations.
 - Opt-in check history and baseline storage with local, mounted directory and S3 backends.
 - Check trends via `ward history` and MCP, with searchable findings and baseline license changes.
 - Compare historical check IDs and select named baselines.
@@ -192,9 +198,12 @@ All notable changes to this project will be documented here.
   before, because their licenses are known now.
 - Java archives in build caches and test folders of a scanned directory are not read and are named in
   a warning.
-- PyPI package names are normalized as PEP 503 defines, so `ruamel.yaml` is `pkg:pypi/ruamel-yaml`. A
-  comparison with an older baseline shows packages with a dot in their name as changed once. VEX decisions
-  with the old spelling still apply.
+- PyPI package names are normalized as PEP 503 defines, so `ruamel.yaml` is `pkg:pypi/ruamel-yaml`.
+  Comparisons with an older baseline treat both spellings as the same package, and VEX decisions with the
+  old spelling still apply.
+- Releases are built and published only after the CI checks have passed. CI now also runs the tests on
+  macOS and Windows and checks the declared minimum Rust version. The Actions used in the workflows are
+  pinned to commit SHAs.
 - Scans with many findings need less memory and time, because packages that share an advisory share its
   record, in memory and in the local cache.
 - Monorepos and compiled binaries are scanned faster: projects are discovered once instead of twice, and
@@ -204,6 +213,13 @@ All notable changes to this project will be documented here.
   verified.
 
 ### Fixed
+- `ward scan . | head` and other commands panicked with exit code 101 when the reader closed the pipe. Ward
+  now finishes and keeps its exit code, so a failed gate still exits with 1.
+- Text files in images that are only named like a requirements file, such as a help page of Mercurial, were
+  read as a list of packages. They are now named in a warning.
+- Many `sketch.yaml`, `platformio.ini` or `west.yml` files could together use a lot of memory, because the
+  limit for the dependencies they imply applied to each file. It now applies to the whole scan, and files
+  over it are reported as not read.
 - A supplier name with parentheses in SPDX 2.3, such as `Jane Doe (ACME) (a@b.c)`, was cut at the first
   one, and the rest was read as the email address.
 - `ward report` after a monorepo scan rendered only the last project, so a VEX made this way missed findings and pointed at another SBOM. It now renders the whole scan. Run `ward scan` again after upgrading: a workspace scan cached by an earlier version still shows one project.

@@ -269,6 +269,46 @@ pub(crate) fn follow_requirement_includes(
     read.extend(visited);
 }
 
+/// Whether `content` is running text, such as a help page called `requirements.txt`, and no
+/// requirements file.
+///
+/// pip refuses a file with a single line of words, so ten of them, and as many as there are other
+/// lines, prove that nothing installs from it. The words must be those of sentences, because
+/// `pip install $(cat requirements.txt)` accepts several names on a line. Anything that could be a
+/// version, an option, an archive or a URL speaks for a requirements file.
+pub(super) fn is_prose(content: &str) -> bool {
+    const SENTENCE_WORDS: [&str; 10] = [
+        "the", "this", "is", "are", "was", "of", "in", "to", "and", "when",
+    ];
+    let lines = logical_requirement_lines(content);
+    let mut sentences = 0;
+    for line in &lines {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        let name_len = line
+            .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')))
+            .unwrap_or(line.len());
+        let after_name = line[name_len..].trim_start_matches([' ', '\t', '(']);
+        let has_specifier = name_len > 0
+            && (after_name.starts_with(['<', '>', '~', '!', '@', '[', ';'])
+                || after_name.starts_with("=="));
+        let is_path = words.len() == 1 && line.contains(['/', '\\']);
+        let is_archive = [".whl", ".zip", ".gz", ".tgz"];
+        let is_archive = is_archive.iter().any(|end| words[0].ends_with(end));
+        if line.starts_with('-') || line.contains("://") || has_specifier || is_path || is_archive {
+            return false;
+        }
+        let has_two_words = after_name.starts_with(|c: char| c.is_ascii_alphanumeric());
+        sentences += usize::from(
+            name_len > 0
+                && has_two_words
+                && words
+                    .iter()
+                    .any(|w| SENTENCE_WORDS.iter().any(|s| s.eq_ignore_ascii_case(w))),
+        );
+    }
+    sentences >= 10 && sentences * 2 >= lines.len()
+}
+
 /// Parses `requirements*.txt`. Requirements without an exact version, and those installed from a
 /// path or URL, become components with a `skipped_reason` instead of disappearing.
 #[derive(Debug, Default, Clone, Copy)]
@@ -1545,5 +1585,34 @@ mod tests {
                 "{line}"
             );
         }
+    }
+
+    #[test]
+    fn only_running_text_is_no_requirements_file() {
+        let text = "This is the list of what the server needs.\n".repeat(12);
+        assert!(is_prose(&text));
+        assert!(is_prose(&format!("{text}\nstorage\n=======\n")));
+        // Whatever pip or a shell could install something from stays a requirements file.
+        for line in [
+            "flask==3.0.0",
+            "flask >= 3 , < 4",
+            "flask (>=3)",
+            "uvicorn[standard]",
+            "flask @ file:///srv/flask",
+            "flask; python_version > '3'",
+            "-r base.txt",
+            "--index-url x",
+            "git+https://example.org/a.git",
+            "./vendor/flask",
+            "flask-3.0.0-py3-none-any.whl",
+        ] {
+            assert!(!is_prose(&format!("{text}{line}\n")), "{line}");
+        }
+        assert!(!is_prose(&"flask requests celery\n".repeat(50)));
+        assert!(!is_prose(
+            "This is the list of what the server needs.\nflask\n"
+        ));
+        assert!(!is_prose(&(text + &"flask\n".repeat(13))));
+        assert!(!is_prose(""));
     }
 }
