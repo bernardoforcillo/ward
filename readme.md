@@ -326,23 +326,6 @@ when a release could not be checked completely. That includes components that we
 person has accepted that gap in a file. The [setup](examples/README.md#watch-shipped-releases) uses only
 `ward scan`, `ward review` and `ward sbom diff`.
 
-### Draft for an exploited finding
-
-`ward draft CVE [REPORT]` writes a Markdown draft for a person to complete. Without a report it uses the
-latest stored check.
-
-```sh
-ward draft CVE-2021-44228 current.json > draft.md
-```
-
-It has what the report states: product, component, versions, advisory, listing in CISA KEV with its date,
-the ENISA EUVD flag, fixed releases and VEX status. It repeats the warnings of the scan, such as a failed
-EUVD lookup, because what they name may be missing. It also names the earliest saved check of the same
-target that has the finding. Everything Ward cannot know is marked `TO COMPLETE BY A PERSON`. The draft is
-not a report: a person decides whether and what to report, Ward sends it nowhere, and it states no
-deadlines. The exit code is 2 when the report has no finding about the CVE, or when saved checks could not
-be read. In the second case the draft is still written.
-
 ### Local MCP server
 
 Use the same Ward JSON report with your terminal or an MCP client.
@@ -565,7 +548,6 @@ ward review [CURRENT] [--baseline REPORT] [--json] [--github-output FILE]     (d
 ward set-baseline CHECK_ID|REPORT
 ward compare-checks BASELINE_ID CURRENT_ID
 ward history [--limit N]                   (1 to 50, default 10)
-ward draft CVE [REPORT]                    (Markdown draft for a person; default: latest stored check)
 ward mcp [CURRENT] [--baseline REPORT]     (read-only MCP server on stdio)
 ward sbom verify FILE [--public-key PUBLIC_KEY_PEM]
 ward bundle verify DIR [--public-key PUBLIC_KEY_PEM]

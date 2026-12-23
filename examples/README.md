@@ -52,13 +52,6 @@ is reported every day until a person has assessed it and replaced the baseline w
 scan result, or added a VEX statement that rules it out. A match means that the vulnerability
 is exploited somewhere, not that your product is.
 
-To collect the facts of a finding for that person, download the scan result and write a
-draft. Ward sends it nowhere, and it does not say whether something has to be reported.
-
-```sh
-ward draft CVE-2021-44228 router-1.4.json > draft.md
-```
-
 Keep a release in the folder for as long as you have to handle its vulnerabilities. Check
 now and then that the schedule still runs: GitHub can switch it off in an inactive
 repository. The SBOMs, results and summaries name your components, so use a private

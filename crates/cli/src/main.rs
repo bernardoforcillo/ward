@@ -32,7 +32,6 @@ fn main() -> ExitCode {
             commands::checks::compare_command(&baseline, &current)
         }
         Commands::History { limit } => commands::checks::history_command(limit),
-        Commands::Draft(args) => commands::draft::run(args),
         Commands::Mcp(args) => commands::mcp::run(args),
         Commands::Doctor => commands::doctor::run(),
         Commands::Update => commands::update::run(cli.log),

@@ -96,15 +96,11 @@ All notable changes to this project will be documented here.
   version) as table, JSON or Markdown. Packages without a package URL are matched by CycloneDX group and
   name, and the order of licenses is no change. It exits 0 whether or not they differ, and 2 when a file or
   an entry in it cannot be read.
-- `ward draft CVE [REPORT]` writes a Markdown draft about an exploited finding for a person to complete. It
-  has what the report and the saved checks state, including the warnings of the scan, and marks everything
-  else as open. It states no deadlines, and Ward sends it nowhere.
 - Example workflow `examples/ward-watch.yml`, which checks the stored SBOMs of shipped releases every day for
   findings that became exploited since a person last assessed them. It also fails when components were not
   looked up, until a person has accepted that.
-- `ward-core`: `sbom::{SbomFile, SbomDiff, diff_sboms}`, `report::{render_draft, parse_cve, sees_cve,
-  Sighting, Sightings}`, `sanitize::without_credentials`, and `looked_up` on `ScanResult` and
-  `WorkspaceScanResult`.
+- `ward-core`: `sbom::{SbomFile, SbomDiff, diff_sboms}`, `sanitize::without_credentials`, and
+  `looked_up` on `ScanResult` and `WorkspaceScanResult`.
 
 ### Changed
 - `Wrote ...` messages of `--output` are printed on `stderr` instead of `stdout`.

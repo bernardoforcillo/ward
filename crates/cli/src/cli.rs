@@ -183,9 +183,6 @@ pub enum Commands {
         #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u32).range(1..=50))]
         limit: u32,
     },
-    /// Write a Markdown draft about an exploited finding, for a person to complete. It has what Ward
-    /// knows and marks the rest as open. Ward sends nothing and does not decide whether to report.
-    Draft(DraftArgs),
     /// Serve a selected Ward report over MCP stdio.
     Mcp(McpArgs),
     /// Check native SBOM scanner, local cache, and OSV reachability.
@@ -512,16 +509,6 @@ pub struct DiffArgs {
     /// Output format.
     #[arg(long, value_enum, default_value_t = DiffFormatArg::Table)]
     pub format: DiffFormatArg,
-}
-
-/// Arguments for `ward draft`.
-#[derive(Debug, Args)]
-pub struct DraftArgs {
-    /// CVE to write the draft about, e.g. `CVE-2021-44228`.
-    pub cve: String,
-
-    /// Ward JSON scan that has the finding. Defaults to the latest stored check.
-    pub report: Option<PathBuf>,
 }
 
 /// Arguments for offline review.

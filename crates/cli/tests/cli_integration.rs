@@ -2756,45 +2756,6 @@ fn sbom_diff_lists_changes_and_never_hides_unread_entries() {
     }
 }
 
-#[test]
-fn a_draft_names_the_first_saved_checks_with_the_finding() {
-    let dir = tempdir().expect("tempdir");
-    let history = dir.path().join(".ward/checks/history");
-    fs::create_dir_all(&history).expect("mkdir");
-    let check = |day: u8, target: &str, matches: Value| {
-        let name = format!("2026-01-0{day}T030405.000000000Z-ward-check-abc{day}.json");
-        let time = format!("2026-01-0{day}T03:04:05Z");
-        let report = json!({"target": target, "scanned_at": time, "sbom": {}, "matches": matches});
-        fs::write(history.join(name), report.to_string()).expect("check");
-    };
-    let finding = |kev: bool| {
-        json!([{"purl": "pkg:npm/a@1", "osv_id": "OSV-1", "cve_id": "CVE-2024-0001",
-            "in_kev": kev}])
-    };
-    check(1, "other", finding(true));
-    check(2, "app", json!([]));
-    check(3, "app", finding(false));
-    check(4, "app", finding(true));
-    check(5, "app", finding(true));
-    let out = ward_in(dir.path(), &["draft", "cve-2024-0001"]);
-    assert_eq!(out.status.code(), Some(0));
-    let text = String::from_utf8(out.stdout).expect("utf-8");
-    assert!(text.contains("saved check with this finding: 2026-01-03T03:04:05Z"));
-    assert!(text.contains("lists it as exploited: 2026-01-04T03:04:05Z"));
-    assert!(text.contains("completed 2026-01-05T03:04:05Z"), "{text}");
-
-    let damaged = history.join("2026-01-01T000000.000000000Z-ward-check-bad.json");
-    fs::write(&damaged, "{").expect("damaged");
-    let out = ward_in(dir.path(), &["draft", "CVE-2024-0001"]);
-    assert_eq!(out.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&out.stdout).contains("**Not read:**"));
-    for id in ["CVE-2024-9999", "OSV-1"] {
-        let out = ward_in(dir.path(), &["draft", id]);
-        assert_eq!(out.status.code(), Some(2));
-        assert!(out.stdout.is_empty());
-    }
-}
-
 /// The commands of a step in an example workflow.
 #[cfg(unix)]
 fn example_step(file: &str, step: &str) -> String {
@@ -3107,7 +3068,7 @@ fn a_reader_that_leaves_changes_neither_the_result_nor_the_exit_code() {
     let first = ["scan", "mono", "--format", "json", "--output", "scan.json"];
     assert_eq!(ward_in(dir.path(), &first).status.code(), Some(1));
     let gate = [&["scan", "mono"][..], &["--fail-on", "none"]].concat();
-    let cases: [(&[&str], i32); 10] = [
+    let cases: [(&[&str], i32); 9] = [
         (&["scan", "mono"], 1),
         (&["scan", "mono/a"], 1),
         (&["scan", "mono", "--format", "json"], 1),
@@ -3117,7 +3078,6 @@ fn a_reader_that_leaves_changes_neither_the_result_nor_the_exit_code() {
         (&["review", "scan.json", "--github-output", "out.txt"], 0),
         (&["review", "scan.json", "--json"], 0),
         (&["history"], 0),
-        (&["draft", "CVE-2021-44228", "scan.json"], 0),
     ];
     for (args, code) in cases {
         for stderr_too in [false, true] {
