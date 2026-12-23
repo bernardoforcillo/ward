@@ -10,7 +10,7 @@ use std::collections::hash_map::Entry;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::matcher::severity_from_cvss;
+use crate::matcher::{severity_from_cvss, severity_from_cvss_v2};
 use crate::models::{SbomDocument, ScanResult, VulnMatch};
 use crate::report::triage::{cyclonedx_reason, fixed_text, statements};
 use crate::sbom::cyclonedx::component_ref;
@@ -115,10 +115,28 @@ fn vulnerability(m: &VulnMatch, target: &str) -> Value {
             ratings.push(rating);
         }
     }
+    if let Some(score) = m.cvss_v2
+        && let Some(ratings) = v["ratings"].as_array_mut()
+    {
+        ratings.push(json!({
+            "source": { "name": source },
+            "score": score,
+            "severity": severity_from_cvss_v2(score).to_ascii_lowercase(),
+            "method": "CVSSv2",
+        }));
+    }
     if m.advisory_cves.is_some() || !separate_cves(m).is_empty() {
         for rating in v["ratings"].as_array_mut().into_iter().flatten() {
             rating["justification"] =
                 json!("Rating of the whole advisory, which covers several CVEs.");
+        }
+    }
+    if let Some(source) = &m.severity_source {
+        for rating in v["ratings"].as_array_mut().into_iter().flatten() {
+            rating["source"]["name"] = json!("OSV");
+            rating["justification"] = json!(format!(
+                "The advisory states no severity. This is the highest known for the CVEs it covers, from the {source}."
+            ));
         }
     }
     if let Some(stated) = &m.distributor_rating {
@@ -161,6 +179,10 @@ fn vulnerability(m: &VulnMatch, target: &str) -> Value {
         properties.push(
             json!({ "name": "ward:kev-due-date", "value": due.strftime("%Y-%m-%d").to_string() }),
         );
+    }
+    if let Some(since) = m.euvd_exploited_since {
+        let since = since.strftime("%Y-%m-%d").to_string();
+        properties.push(json!({ "name": "ward:euvd-exploited-since", "value": since }));
     }
     if let Some(epss) = m.epss {
         properties.push(json!({ "name": "ward:epss", "value": format!("{epss:.5}") }));
@@ -376,6 +398,29 @@ mod tests {
         found[1].purl = "pkg:cargo/b@1.0.0".to_string();
         let doc = build(&SbomDocument::default(), found.iter());
         assert_eq!(doc["vulnerabilities"].as_array().map(Vec::len), Some(2));
+    }
+
+    #[test]
+    fn a_v2_score_is_no_v3_score_and_the_euvd_date_is_kept() {
+        let mut m = vuln(Some("CVE-2014-0474"), "open", None);
+        m.cvss_v3 = None;
+        m.cvss_v2 = Some(10.0);
+        m.in_euvd_kev = true;
+        m.euvd_exploited_since = "2026-10-10T00:00:00Z".parse().ok();
+        let entry = vulnerability(&m, "ref");
+        assert_eq!(
+            entry["ratings"],
+            json!([
+                { "source": { "name": "NVD" }, "severity": "high" },
+                { "source": { "name": "NVD" }, "severity": "high", "score": 10.0, "method": "CVSSv2" },
+            ])
+        );
+        let since = json!({ "name": "ward:euvd-exploited-since", "value": "2026-10-10" });
+        assert!(
+            entry["properties"]
+                .as_array()
+                .is_some_and(|all| all.contains(&since))
+        );
     }
 
     #[test]

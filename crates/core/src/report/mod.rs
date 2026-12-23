@@ -43,8 +43,8 @@ fn check_findings(fmt: OutputFormat, findings: usize) -> Result<()> {
     Ok(())
 }
 
-/// The releases the advisory lists as fixed, or a note that Ward has none. Ward does not read
-/// every kind of version range, so a missing hint does not mean that no fix exists.
+/// The releases the advisory lists as fixed, or a note that Ward has none. Ward leaves out what it
+/// cannot assign to the installed version, so a missing hint does not mean that no fix exists.
 pub fn fixed_in(m: &VulnMatch) -> String {
     if m.fixed_versions.is_empty() {
         "fix unknown".to_string()
@@ -53,13 +53,15 @@ pub fn fixed_in(m: &VulnMatch) -> String {
     }
 }
 
-/// Severity of a finding, with the distributor's own word when that is all it is based on. `None`
+/// Severity of a finding, with the distributor's own word when that is all it is based on, or with the
+/// other record it comes from. `None`
 /// when no severity is known.
 pub fn severity_text(m: &VulnMatch) -> Option<String> {
     let severity = m.severity.clone()?;
-    Some(match &m.distributor_rating {
-        Some(stated) => format!("{severity} ({}: {})", stated.distributor, stated.rating),
-        None => severity,
+    Some(match (&m.distributor_rating, &m.severity_source) {
+        (Some(stated), _) => format!("{severity} ({}: {})", stated.distributor, stated.rating),
+        (None, Some(source)) => format!("{severity} ({source})"),
+        (None, None) => severity,
     })
 }
 

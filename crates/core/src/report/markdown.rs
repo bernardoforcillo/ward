@@ -89,6 +89,14 @@ fn push_triaged(lines: &mut Vec<String>, rows: &[(Option<&str>, &VulnMatch)]) {
     }
 }
 
+/// End of the line with the counts when packages are known to be malicious.
+fn malicious_count(packages: usize) -> String {
+    match packages {
+        0 => String::new(),
+        packages => format!(" · **Malicious packages: {packages}**"),
+    }
+}
+
 /// Packages that their lockfiles mark as deprecated, each with the path of its project in a workspace.
 fn push_lifecycle(lines: &mut Vec<String>, rows: &[LifecycleRow<'_>]) {
     /// A comment on a pull request has a size limit, and the findings matter more.
@@ -191,11 +199,12 @@ pub fn render_markdown(result: &ScanResult) -> String {
         format!("> {DISCLAIMER}"),
         String::new(),
         format!(
-            "Components: {} · Matches: {} · Exploited (KEV/EUVD): {} · Unverified: {}",
+            "Components: {} · Matches: {} · Exploited (KEV/EUVD): {} · Unverified: {}{}",
             result.sbom.components.len(),
             result.matches.len(),
             result.kev_hits().len(),
-            result.unverified_components.len()
+            result.unverified_components.len(),
+            malicious_count(result.malicious_packages().len())
         ),
         String::new(),
     ];
@@ -289,13 +298,14 @@ pub fn render_workspace_markdown(result: &WorkspaceScanResult) -> String {
         format!("> {DISCLAIMER}"),
         String::new(),
         format!(
-            "Projects: {} · Ecosystems: {} · Components: {} · Matches: {} · Exploited (KEV/EUVD): {} · Unverified: {}",
+            "Projects: {} · Ecosystems: {} · Components: {} · Matches: {} · Exploited (KEV/EUVD): {} · Unverified: {}{}",
             result.summary.project_count,
             ecosystems,
             result.summary.total_components,
             result.summary.total_matches,
             result.summary.total_kev_hits,
-            result.summary.total_unverified
+            result.summary.total_unverified,
+            malicious_count(result.malicious_packages().len())
         ),
         String::new(),
         "## Projects".to_string(),

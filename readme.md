@@ -107,7 +107,7 @@ executable**:
   conflicts, Git LFS pointers) and directories that cannot be listed are recorded in
   `sbom.unread_inputs` and also exit with code `2` unless `--allow-partial` is passed.
 - **Fast local SQLite caching**: Bundled WAL-mode SQLite cache (`~/.ward/cache.db`)
-  caches OSV advisories (12h TTL), CISA KEV (24h TTL), and ENISA EUVD (24h TTL).
+  caches OSV advisories (12h TTL), and CISA KEV, ENISA EUVD and NVD answers (24h TTL).
 - **Parallel, resilient networking**: OSV batches, advisory lookups, EUVD lookups and
   workspace projects run in parallel (`WARD_CONCURRENCY`, default 8); transient HTTP
   failures are retried with exponential backoff.
@@ -148,7 +148,7 @@ Source repository: [github.com/bernardoforcillo/ward](https://github.com/bernard
 | **EU CRA & BSI TR-03183-2** | Built-in CycloneDX 1.6 `bsi:component:*` properties, creator/supplier flags, omitted unknown licenses with `stderr` gap warnings, CISA KEV + ENISA EUVD exploitation gating | Requires custom post-processing scripts and external enrichment glue |
 | **Embedded & IoT ecosystems** | Native parsers for Arduino, PlatformIO, ESP-IDF, Zephyr (`west.yml`), Conan, vcpkg, and OpenWrt/Yocto (`opkg`) | Typically focused on cloud/server package managers |
 | **Fail-closed partial scans** | Tracks `unverified_components` and exits with code `2` on OSV/hydration errors unless `--allow-partial` is passed | Often silently skips unreachable advisories or exits `0` |
-| **Local SQLite caching** | Built-in WAL-mode SQLite cache (`OSV`, `CISA KEV`, `ENISA EUVD`) in a single binary | Requires external cache setup or repeated network calls |
+| **Local SQLite caching** | Built-in WAL-mode SQLite cache (`OSV`, `CISA KEV`, `ENISA EUVD`, `NVD`) in a single binary | Requires external cache setup or repeated network calls |
 
 ## Install
 
@@ -235,7 +235,10 @@ ward review current.json --baseline base.json --json > changes.json
 
 Review reads Ward JSON offline. Omit the baseline for a single report.
 Compare equivalent targets, scope and enrichment settings. Identity is project path,
-versioned package URL and OSV ID (CVE fallback). Different spellings of the same PyPI
+versioned package URL and OSV ID (CVE fallback). A finding also counts as known when the other report
+names all its CVEs for the same package under another advisory ID, or, without a CVE, when one
+advisory names the other as an alias. A malicious package is new unless the other report
+already had it as malicious. Different spellings of the same PyPI
 name, such as `zope.interface` and `zope-interface`, count as the same package. A version change can
 therefore appear
 as a removal and an addition. A missing finding is not proof of remediation.
@@ -252,12 +255,25 @@ fixed release baseline the same finding is listed on every run, so move the base
 scans, because EUVD data is only present with `--enrich euvd`.
 
 The summary lists up to 25 findings, exploited first, and up to 10 new license
-associations. JSON retains all changes. For an exact OSV package URL and a simple
-stable SemVer interval, Ward shows the advisory's fixed release in review, the table,
-Markdown, SARIF, CycloneDX VEX and JSON. The table, Markdown and SARIF say `fix unknown`
-when Ward has no such data; this does not mean that no fix exists.
+associations. JSON retains all changes.
+
+Review, the table, Markdown, SARIF, CycloneDX VEX and JSON show the fixed releases that the OSV
+records state for the package and the installed version, and for a distribution only those for its
+release. When the version does not show which branch applies, or the advisories differ, all
+candidates are listed. The table, Markdown and SARIF say `fix unknown` when the records state no
+fix or Ward cannot assign one to the installed package; this does not mean that no fix exists.
 Check other advisories, compatibility and tests before upgrading. Existing cached
 reports can lack range data until the OSV cache refreshes.
+
+**One finding for each problem.** Several databases describe the same vulnerability, such as GHSA
+and PYSEC, or `DEBIAN-CVE-...` and a DSA. Ward reports them as one finding when they are about the
+same single CVE or, without a CVE, when one names the other as an alias. The finding keeps the
+highest severity, and JSON lists the other advisories in `merged_advisories`. An advisory for
+several CVEs joins the findings of these CVEs only when each CVE has one and all of them are
+rated as high as the advisory; otherwise it stays a finding of its own. Reports of malicious packages
+(`MAL-*`) are not merged with vulnerabilities. A VEX statement on one of the advisories counts for the
+finding. If it names CVEs, it counts only for these, and a statement on an advisory for several CVEs
+closes the findings of single CVEs only when it names them.
 
 ### Stored checks
 
@@ -602,8 +618,8 @@ than silently writing another format.
 | Code | Meaning |
 |---|---|
 | `0` | No findings at or above the `--fail-on` threshold. Read the warnings: dependencies without a supported lockfile are not checked |
-| `1` | `--fail-on` threshold met. A known malicious package (OSV `MAL-*`) meets every threshold except `none` |
-| `2` | Configuration, target or cache error, a file target Ward does not recognize, an image that cannot be read completely, or a partial scan: unverified components, files that could not be read, or a CISA KEV catalog over 7 days old that cannot be refreshed (override a partial scan with `--allow-partial`) |
+| `1` | `--fail-on` threshold met. A known malicious package (OSV `MAL-*`) meets every threshold except `none`, and the failure line names it |
+| `2` | Configuration, target or cache error, output that cannot be written (for example on a full disk), a file target Ward does not recognize, an image that cannot be read completely, or a partial scan: unverified components, files that could not be read, or a CISA KEV catalog over 7 days old that cannot be refreshed (override a partial scan with `--allow-partial`) |
 
 When the reader of the output leaves early, as in `ward scan . | head`, Ward finishes the scan and keeps its
 exit code. In a shell pipeline you only see it with `set -o pipefail`.
@@ -611,7 +627,7 @@ exit code. In a shell pipeline you only see it with `set -o pipefail`.
 ### Environment variables
 
 - **`WARD_HOME`**: state directory (default: `~/.ward`).
-- **`WARD_CACHE`**: SQLite cache path (default: `~/.ward/cache.db`, WAL mode; 12h OSV TTL, 24h CISA KEV & ENISA EUVD TTL).
+- **`WARD_CACHE`**: SQLite cache path (default: `~/.ward/cache.db`, WAL mode; 12h OSV TTL, 24h CISA KEV, ENISA EUVD & NVD TTL).
 - **`WARD_SBOM_AUTHOR`** & **`WARD_SBOM_AUTHOR_EMAIL`**: default BSI TR-03183-2 SBOM creator/author metadata.
 - **`WARD_SBOM_SUPPLIER`** & **`WARD_SBOM_SUPPLIER_URL`**: default BSI TR-03183-2 product supplier/manufacturer metadata.
 - **`WARD_SBOM_SIGN_KEY`**: Ed25519 PKCS#8 PEM private key (the PEM text itself, not a path) used to sign CycloneDX/VEX output.
@@ -621,6 +637,7 @@ exit code. In a shell pipeline you only see it with `set -o pipefail`.
 - **`WARD_CHECKS_S3`**: `s3://bucket/prefix` of the check store; cannot be combined with `WARD_CHECKS_DIR`.
 - **`WARD_CHECK_BASELINE`**: name of the baseline (default `baseline`; letters, digits, `-` and `_`).
 - **`NVD_API_KEY`**: optional NVD 2.0 API key for `--enrich nvd` or `--enrich all`.
+- **`WARD_NVD_MAX_MINUTES`**: how long a scan asks NVD at most (default `10`, range `1`–`1440`).
 
 ## Supported ecosystems and targets
 
@@ -679,7 +696,8 @@ exit code. In a shell pipeline you only see it with `set -o pipefail`.
   Layouts (`oci-layout` + `index.json`), and remote OCI Distribution Spec v2
   registries. Layers may be uncompressed, gzip or zstd, and contribute OS packages,
   lockfiles, binaries, Java archives, `*.deps.json` files, and installed Python
-  (`*.dist-info/METADATA`) and npm (`node_modules/**/package.json`) packages. Manifests and layers
+  (`*.dist-info/METADATA`) and npm (`node_modules/**/package.json`) packages.
+  See also [Libraries of distribution packages](#libraries-of-distribution-packages). Manifests and layers
   are checked against their SHA-256/SHA-512 digests, and `docker save` layers against the image config. A
   layer that is missing, corrupt, in an unsupported format or altered stops the scan
   with exit code 2. A damaged lockfile, Java archive, package database or
@@ -692,6 +710,31 @@ exit code. In a shell pipeline you only see it with `set -o pipefail`.
   Linux platform, then the first image, and a warning names the scanned platform and counts the others.
   In an OCI layout, images whose manifest is present are preferred and the missing platforms are named. A
   directory holding both an OCI layout and lockfiles reports both.
+
+### Libraries of distribution packages
+
+In container images, a library that a distribution package installed, such as `urllib3` from
+`python3-urllib3`, keeps its own component and names that package in the property
+`ward:distribution:package`. This needs the file list of the rpm, dpkg or apk database to contain the
+file with the same digest; a file that `pip` or `npm` replaced has no owner, nor has a library that more
+than 16 packages installed. Java archives and compiled
+binaries are matched for rpm only.
+
+Distributions fix vulnerabilities without raising the upstream version. Ward therefore leaves a finding
+for such a library to the distribution package when, for each of its CVEs, one of these is true:
+
+- The distribution package has a finding for the CVE, with a severity that is not lower. This is decided
+  after `--enrich`. When the severity of the library's finding is unknown or may be higher, it stays, unless
+  that is also so for the distribution package or its finding is CRITICAL.
+- The distribution's own advisories name a fix that the installed build has. A higher version alone is no
+  proof, because the package can come from another release than the image. Ward accepts it for Debian, Ubuntu,
+  Red Hat Enterprise Linux, AlmaLinux and Rocky Linux, when the build has the same upstream version as the
+  fix and is a later build for the same release. For Debian, a version with the suffix of the release, such
+  as `deb12u3`, is enough. The versions of Alpine and the other distributions do not show this, so findings
+  for their libraries stay listed, also when the distribution has fixed them.
+
+A warning gives the number of these findings, and the property `ward:distribution:answered` names their CVEs.
+All other findings stay listed. Known malicious packages (`MAL-*`) are always listed.
 
 ### RPM packages
 
@@ -719,8 +762,12 @@ not mean that these packages have no known vulnerabilities.
   rating in their title (Critical, Important, Moderate or Low, read as CRITICAL, HIGH, MEDIUM and
   LOW) and marks it as the rating of the distributor. In December 2026 the OSV records of openSUSE,
   SUSE and Mageia state no severity, and neither do most of Azure Linux and some of Red Hat.
-  `--fail-on critical` and `high` do not consider findings without a severity and print a warning
-  with their number. Add `--enrich nvd` to look up scores. `--fail-on kev` does not need a severity.
+  For a finding with an advisory that states no severity, in any ecosystem, Ward also reads the OSV
+  records of its CVEs. It takes the highest severity there if it is higher and names the record
+  (`severity_source` in JSON). For Ubuntu it uses the Ubuntu priority when there is no score.
+  `--fail-on critical` and `high` do not consider findings that are still without a severity and print
+  a warning with their number. Add `--enrich nvd` to look up more scores. `--fail-on kev` does not need
+  a severity.
 - **Advisories that do not apply.** Ward leaves out a match when the OSV record itself shows that
   the installed package is not affected. For openSUSE and SUSE it compares the package with the
   fixed version that the record lists for this binary package, because the one version given for the
@@ -731,14 +778,17 @@ not mean that these packages have no known vulnerabilities.
   without support gets no advisories of its own any more, so check that yours is maintained. The
   module is the `rpmmod` qualifier of the PURL. Without it, as in an SBOM file that states neither
   `rpmmod` nor `modularitylabel`, and for Red Hat Enterprise Linux, advisories of newer streams are
-  reported for older ones. Rule those out with a VEX file.
+  reported for older ones. Rule those out with a VEX file. For Red Hat Enterprise Linux, Ward leaves
+  out an advisory whose entries for the package are all for another major release, when the `distro`
+  qualifier names the release.
 - **SBOM files.** RPM packages of a scanned SBOM file are always sent to OSV, by release when the
   `distro` qualifier of the PURL names one of the first two rows. Without a known release, and in
   addition for Red Hat and SUSE, Ward asks by package name, version and, for Red Hat, AlmaLinux and
   Rocky Linux, epoch alone. State the epoch in the `epoch` qualifier: without it, a package that has
   one looks older than every fix. OSV then answers with the advisories of all releases, so some may
-  not apply, and the SBOM of a Red Hat image can give many more findings than a scan of the image
-  itself. A PURL written by Syft names the source package without its epoch. Ward takes the epoch
+  not apply. Advisories for extended support of the same major release of Red Hat Enterprise Linux
+  stay too, so an SBOM can give more findings than a scan of the image itself. A PURL written by
+  Syft names the source package without its epoch. Ward takes the epoch
   from another package of the same source in the SBOM.
 - **Unread databases.** A database that is damaged, holds fewer entries than it states, has changes
   in a write-ahead log, takes SQLite more than 30 seconds or whose packages need more than about 256
@@ -807,6 +857,10 @@ not mean that these packages have no known vulnerabilities.
   `cargo-auditable`** data is only searched in binaries under 32 MiB.
 - Installed Python/npm packages are read from **container images**, not from arbitrary
   directories such as a local virtualenv.
+- Findings are left to a [distribution package](#libraries-of-distribution-packages) only while Ward scans
+  the image itself. A scan of an SBOM file that was made from the image lists them again. A version that
+  `pip` or `npm` installed again with identical metadata files cannot be told apart from the
+  distribution's copy.
 - Scoped npm packages are emitted as `pkg:npm/@scope/name@x.y.z` (not percent-encoded);
   OSV matches them, but other tools may expect `%40scope`.
 - Some dependencies cannot be matched to a published release from the file alone: versions
@@ -1161,14 +1215,25 @@ Pass `--enrich euvd`, `--enrich epss`, `--enrich euvd,epss`, or `--enrich all` t
 identifiers/exploitation flags and **FIRST EPSS** probabilities. Both CISA KEV
 and ENISA EUVD exploited vulnerabilities are counted under `Exploited (KEV/EUVD)`
 and trigger `--fail-on kev`. EUVD lookups are persisted in the local SQLite cache
-(24h TTL, including negative hits). If the KEV catalog cannot be refreshed, Ward uses the cached
+(24h TTL, including negative hits). EUVD states since when a vulnerability is exploited; Ward shows that
+date as stated (`euvd_exploited_since` in JSON). It can be the day on which a catalog listed the CVE, not
+the day of the first attack. If the KEV catalog cannot be refreshed, Ward uses the cached
 copy and prints a warning with its date. Once that copy is over 7 days old, the scan counts as
 partial and exits with code `2` unless `--allow-partial` is passed. Failed EUVD, EPSS and NVD
-lookups are reported as warnings. When an advisory covers several CVEs, the finding gets the highest
+lookups are reported as warnings that name the CVEs (up to 100). They do not change
+the exit code. When an advisory covers several CVEs, the finding gets the highest
 CVSS and EPSS score among them, and the JSON finding lists the exploitation status of each in `cves`.
 A CVSS score found by enrichment raises the severity of the advisory when it is higher, and never
-lowers it. If one of them has no known score, the JSON finding carries
-`score_incomplete: true`, and `--fail-on critical` or `high` prints a warning.
+lowers it. If a CVE has no known CVSS v3 or v4 score, or its lookup failed, and the severity may
+therefore be higher, the JSON finding carries `score_incomplete: true`, and `--fail-on critical` or
+`high` prints a warning. A CVSS v2 score is shown for a CVE without a v3 score (`cvss_v2`) and gives
+HIGH at most, because that scale has no critical level.
+
+`--enrich nvd` looks up the CVEs of findings with an advisory that has no CVSS v3 score, one after the
+other. NVD allows 5 requests in 30 seconds without an API key and 50 with one, so 55 CVEs take about 5
+minutes without a key. Ward says so before it starts, keeps to these limits, and stops after 10 minutes
+(`WARD_NVD_MAX_MINUTES`). It then names CVEs it did not look up. Answers are cached for 24 hours, and
+the next scan asks for the missing ones first. Set `NVD_API_KEY` to make it faster.
 
 ### Does Ward require Syft, Docker, or external tools?
 No. Ward includes a pure-Rust SBOM engine (one module per language/ecosystem),

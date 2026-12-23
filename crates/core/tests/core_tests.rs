@@ -8,7 +8,7 @@ use ward_core::cache::Cache;
 use ward_core::kev::{extract_cves, index_kev_by_cve, parse_kev_catalog};
 use ward_core::matcher::merge_matches;
 use ward_core::models::{FailOn, OutputFormat, ScanResult};
-use ward_core::nvd::cvss_from_nvd;
+use ward_core::nvd::{CvssScores, scores_from_nvd};
 use ward_core::report::{export_report, format_payload};
 use ward_core::sbom::{
     cyclonedx_to_spdx, load_cyclonedx_file, normalize_purl, parse_cyclonedx, serialize_cyclonedx,
@@ -203,7 +203,7 @@ fn nvd_cdx_loader_and_report_export_work() {
             }
         }]
     });
-    assert_eq!(cvss_from_nvd(&nvd), Some(9.8));
+    assert_eq!(scores_from_nvd(&nvd).and_then(|s| s.v3), Some(9.8));
 
     let dir = tempdir().expect("tempdir");
     let cdx_path = dir.path().join("sample.cdx.json");
@@ -511,6 +511,7 @@ fn workspace_discovers_and_scans_multilanguage_monorepo_without_double_counting(
         hash_download: false,
         license_lookup: false,
         scope: Default::default(),
+        notice: None,
     };
     let ws = run_workspace_scan(&opts, &cache).expect("workspace scan");
 
@@ -1165,7 +1166,11 @@ fn sarif_markdown_and_extension_inference_work() {
             severity: Some("CRITICAL".to_string()),
             cvss_v3: Some(9.8),
             cvss_v4: None,
+            cvss_v2: None,
             score_incomplete: false,
+            score_lookup_failed: false,
+            score_missing: false,
+            euvd_exploited_since: None,
             kev_due_date: None,
             epss: None,
             epss_percentile: None,
@@ -1179,6 +1184,8 @@ fn sarif_markdown_and_extension_inference_work() {
             upstream: Vec::new(),
             advisory_cves: None,
             distributor_rating: None,
+            severity_source: None,
+            merged_advisories: Vec::new(),
             cves: Vec::new(),
             malicious: false,
             status: "open".to_string(),
@@ -1547,17 +1554,18 @@ fn epss_and_euvd_parsers_and_report_rendering() {
         "items": [
             {
                 "id": "EUVD-2021-40438",
-                "cveId": "CVE-2021-40438",
+                "aliases": "CVE-2021-40438\n",
                 "baseScore": 9.0,
-                "epssScore": 0.97224,
-                "exploited": true
+                "baseScoreVersion": "3.1",
+                "epss": 97.22,
+                "exploitedSince": "Dec 1, 2021, 12:00:00 AM"
             }
         ]
     });
     let euvd = parse_euvd_response(&euvd_payload, "CVE-2021-40438").expect("euvd record");
     assert_eq!(euvd.euvd_id, "EUVD-2021-40438");
     assert!(euvd.exploited);
-    assert_eq!(euvd.base_score, Some(9.0));
+    assert_eq!(euvd.scores.v3, Some(9.0));
 
     // Start with empty severity and cvss_v3 (typical for advisories without OSV severity)
     // and apply the EUVD record via apply_euvd_record.
@@ -1570,7 +1578,11 @@ fn epss_and_euvd_parsers_and_report_rendering() {
         severity: None,
         cvss_v3: None,
         cvss_v4: None,
+        cvss_v2: None,
         score_incomplete: false,
+        score_lookup_failed: false,
+        score_missing: false,
+        euvd_exploited_since: None,
         kev_due_date: None,
         epss: Some(score.epss),
         epss_percentile: Some(score.percentile),
@@ -1584,6 +1596,8 @@ fn epss_and_euvd_parsers_and_report_rendering() {
         upstream: Vec::new(),
         advisory_cves: None,
         distributor_rating: None,
+        severity_source: None,
+        merged_advisories: Vec::new(),
         cves: Vec::new(),
         malicious: false,
         status: "open".to_string(),
@@ -1628,6 +1642,7 @@ fn epss_and_euvd_parsers_and_report_rendering() {
     let props = &sarif["runs"][0]["results"][0]["properties"];
     assert_eq!(props["euvd_id"], "EUVD-2021-40438");
     assert_eq!(props["in_euvd_kev"], true);
+    assert_eq!(props["euvd_exploited_since"], "2021-12-01T00:00:00Z");
     assert!(props["epss"].as_f64().unwrap() > 0.97);
     let tags = sarif["runs"][0]["tool"]["driver"]["rules"][0]["properties"]["tags"]
         .as_array()
@@ -1823,8 +1838,12 @@ fn euvd_cache_persists_records_negative_hits_and_serves_offline() {
     let rec = EuvdRecord {
         euvd_id: "EUVD-2024-99999".to_string(),
         exploited: true,
+        exploited_since: "2026-10-10T00:00:00Z".parse().ok(),
         epss: Some(0.85),
-        base_score: Some(9.1),
+        scores: CvssScores {
+            v3: Some(9.1),
+            ..CvssScores::default()
+        },
     };
     cache
         .save_euvd("cve-2024-99999", Some(&rec))
@@ -1870,7 +1889,11 @@ fn euvd_cache_persists_records_negative_hits_and_serves_offline() {
         severity: None,
         cvss_v3: None,
         cvss_v4: None,
+        cvss_v2: None,
         score_incomplete: false,
+        score_lookup_failed: false,
+        score_missing: false,
+        euvd_exploited_since: None,
         kev_due_date: None,
         epss: None,
         epss_percentile: None,
@@ -1884,6 +1907,8 @@ fn euvd_cache_persists_records_negative_hits_and_serves_offline() {
         upstream: Vec::new(),
         advisory_cves: None,
         distributor_rating: None,
+        severity_source: None,
+        merged_advisories: Vec::new(),
         cves: Vec::new(),
         malicious: false,
         status: "open".to_string(),

@@ -11,6 +11,8 @@ use ward_core::report::{
 use ward_core::sanitize::terminal;
 use ward_core::workspace::WorkspaceScanResult;
 
+use crate::commands::unless_reader_left;
+
 /// Return `true` when ANSI styling should be emitted for `is_tty`.
 /// Honors `NO_COLOR` (disables) and `FORCE_COLOR` (enables).
 pub fn use_color(is_tty: bool) -> bool {
@@ -166,10 +168,16 @@ fn write_finding_card(
     if let Some(score) = m.cvss_v4 {
         meta_tags.push(dim(&format!("[CVSS 4.0 {score:.1}]"), color));
     }
+    if let Some(source) = &m.severity_source {
+        meta_tags.push(dim(&terminal(&format!("[severity from {source}]")), color));
+    }
+    if let Some(score) = m.cvss_v2 {
+        meta_tags.push(dim(&format!("[CVSS 2.0 {score:.1}]"), color));
+    }
     if m.in_kev
         && let Some(due) = m.kev_due_date
     {
-        let overdue = if due < jiff::Timestamp::now() {
+        let overdue = if m.is_kev_overdue(jiff::Timestamp::now()) {
             " OVERDUE"
         } else {
             ""
@@ -190,6 +198,10 @@ fn write_finding_card(
     }
     if let Some(exp) = exploited_tag(m.in_kev, m.in_euvd_kev) {
         meta_tags.push(red_bold(&format!("[{exp}]"), color));
+    }
+    if let Some(since) = m.euvd_exploited_since {
+        let tag = format!("[EUVD: exploited since {}]", since.strftime("%Y-%m-%d"));
+        meta_tags.push(dim(&tag, color));
     }
     let fix = format!("[{}]", terminal(&fixed_in(m)));
     meta_tags.push(if m.fixed_versions.is_empty() {
@@ -412,12 +424,13 @@ pub fn format_completion_banner(result: &ScanResult) -> String {
         .count();
     let exploited_count = result.kev_hits().len();
     let triaged = triaged_note(&result.triaged.iter().map(|m| ("", m)).collect::<Vec<_>>());
+    let malicious = malicious_note(&result.malicious_packages());
     if exploited_count > 0 {
         format!(
-            "[+] Scan complete: {total} {match_word}, {critical} critical ({exploited_count} exploited KEV/EUVD).{triaged}"
+            "[+] Scan complete: {total} {match_word}, {critical} critical ({exploited_count} exploited KEV/EUVD).{malicious}{triaged}"
         )
     } else {
-        format!("[+] Scan complete: {total} {match_word}, {critical} critical.{triaged}")
+        format!("[+] Scan complete: {total} {match_word}, {critical} critical.{malicious}{triaged}")
     }
 }
 
@@ -461,11 +474,72 @@ pub fn print_completion_banner(result: &ScanResult, to_stderr: bool) {
     }
 }
 
-/// Render a human-readable vulnerability report to stdout.
-pub fn print_table(result: &ScanResult) {
-    let color = use_color(io::stdout().is_terminal());
-    let mut out = io::stdout().lock();
+/// Write a finished table to stdout. A reader that has left is no error.
+fn print_all(table: &[u8]) -> io::Result<()> {
+    let mut stdout = io::stdout().lock();
+    unless_reader_left(stdout.write_all(table).and_then(|()| stdout.flush()))
+}
 
+/// Print a human-readable vulnerability report to stdout.
+pub fn print_table(result: &ScanResult) -> io::Result<()> {
+    let mut out = Vec::new();
+    write_table(&mut out, result, use_color(io::stdout().is_terminal()));
+    print_all(&out)
+}
+
+/// Print a human-readable multi-project workspace summary and findings cards to stdout.
+pub fn print_workspace_table(result: &WorkspaceScanResult) -> io::Result<()> {
+    let mut out = Vec::new();
+    write_workspace_table(&mut out, result, use_color(io::stdout().is_terminal()));
+    print_all(&out)
+}
+
+/// Known malicious packages: how many, and the first ones with their advisory.
+pub fn malicious_text(packages: &[&VulnMatch]) -> Option<String> {
+    const MAX_NAMES: usize = 5;
+    if packages.is_empty() {
+        return None;
+    }
+    let names: Vec<String> = packages
+        .iter()
+        .take(MAX_NAMES)
+        .map(|m| {
+            let name = m.component_name.as_deref().unwrap_or(&m.purl);
+            let version = m.component_version.as_deref().unwrap_or_default();
+            // The advisory about malware, which an alias may name.
+            let ids = m.osv_id.iter().chain(&m.aliases);
+            let id = ids.clone().find(|id| id.starts_with("MAL-"));
+            let id = id.or(m.osv_id.as_ref()).map(|id| format!(", {id}"));
+            format!("{name} {version}{}", id.unwrap_or_default())
+        })
+        .collect();
+    let mut names = names.join("; ");
+    if packages.len() > MAX_NAMES {
+        names.push_str(&format!(" and {} more", packages.len() - MAX_NAMES));
+    }
+    let word = if packages.len() == 1 {
+        "package"
+    } else {
+        "packages"
+    };
+    let count = packages.len();
+    Some(terminal(&format!(
+        "{count} known malicious {word} ({names})"
+    )))
+}
+
+fn write_malicious(out: &mut impl Write, packages: &[&VulnMatch], color: bool) {
+    if let Some(text) = malicious_text(packages) {
+        let _ = writeln!(out, "  {}", red_bold(&format!("▲ {text}"), color));
+    }
+}
+
+/// End of a completion banner when packages are known to be malicious.
+fn malicious_note(packages: &[&VulnMatch]) -> String {
+    malicious_text(packages).map_or_else(String::new, |text| format!(" {text}."))
+}
+
+fn write_table(out: &mut Vec<u8>, result: &ScanResult, color: bool) {
     let version = env!("CARGO_PKG_VERSION");
     let _ = writeln!(
         out,
@@ -527,19 +601,20 @@ pub fn print_table(result: &ScanResult) {
         );
     }
 
+    write_malicious(out, &result.malicious_packages(), color);
     for warning in &result.warnings {
         let _ = writeln!(out, "  {} {}", yellow("▲ warn:", color), terminal(warning));
     }
-    write_unread(&mut out, &result.sbom.unread_inputs, color);
+    write_unread(out, &result.sbom.unread_inputs, color);
     let _ = writeln!(out);
 
     let triaged: Vec<_> = result.triaged.iter().map(|m| (None, m)).collect();
-    write_triaged(&mut out, &triaged, color);
-    write_lifecycle(&mut out, &lifecycle_rows([(None, &result.sbom)]), color);
+    write_triaged(out, &triaged, color);
+    write_lifecycle(out, &lifecycle_rows([(None, &result.sbom)]), color);
 
     if result.matches.is_empty() {
         write_no_matches(
-            &mut out,
+            out,
             if triaged.is_empty() {
                 "Clean scan — no known vulnerability matches found."
             } else {
@@ -582,7 +657,7 @@ pub fn print_table(result: &ScanResult) {
         .min(22);
 
     for m in &rows {
-        write_finding_card(&mut out, m, None, id_width, color);
+        write_finding_card(out, m, None, id_width, color);
     }
 
     let has_enrichment = rows.iter().any(|m| m.epss.is_some() || m.euvd_id.is_some());
@@ -620,13 +695,14 @@ pub fn format_workspace_completion_banner(result: &WorkspaceScanResult) -> Strin
             "[!] Workspace scan complete ({projects} projects): no components were checked."
         );
     }
+    let malicious = malicious_note(&result.malicious_packages());
     if exploited_count > 0 {
         format!(
-            "[+] Workspace scan complete ({projects} projects): {total} {match_word}, {critical} critical ({exploited_count} exploited KEV/EUVD).{triaged}"
+            "[+] Workspace scan complete ({projects} projects): {total} {match_word}, {critical} critical ({exploited_count} exploited KEV/EUVD).{malicious}{triaged}"
         )
     } else {
         format!(
-            "[+] Workspace scan complete ({projects} projects): {total} {match_word}, {critical} critical.{triaged}"
+            "[+] Workspace scan complete ({projects} projects): {total} {match_word}, {critical} critical.{malicious}{triaged}"
         )
     }
 }
@@ -659,11 +735,7 @@ pub fn print_workspace_completion_banner(result: &WorkspaceScanResult, to_stderr
     }
 }
 
-/// Render a human-readable multi-project workspace summary and findings cards to stdout.
-pub fn print_workspace_table(result: &WorkspaceScanResult) {
-    let color = use_color(io::stdout().is_terminal());
-    let mut out = io::stdout().lock();
-
+fn write_workspace_table(out: &mut Vec<u8>, result: &WorkspaceScanResult, color: bool) {
     let version = env!("CARGO_PKG_VERSION");
     let _ = writeln!(
         out,
@@ -727,6 +799,7 @@ pub fn print_workspace_table(result: &WorkspaceScanResult) {
         );
     }
 
+    write_malicious(out, &result.malicious_packages(), color);
     for p in &result.projects {
         for warning in &p.result.warnings {
             let _ = writeln!(
@@ -742,7 +815,7 @@ pub fn print_workspace_table(result: &WorkspaceScanResult) {
         let _ = writeln!(out, "  {} {}", yellow("▲ warn:", color), terminal(warning));
     }
     let unread = result.all_unread_inputs();
-    write_unread(&mut out, &unread, color);
+    write_unread(out, &unread, color);
     let _ = writeln!(out);
 
     let name_w = result
@@ -813,14 +886,14 @@ pub fn print_workspace_table(result: &WorkspaceScanResult) {
         })
         .collect();
     let _ = writeln!(out);
-    write_triaged(&mut out, &triaged, color);
+    write_triaged(out, &triaged, color);
     let sboms = result.projects.iter();
     let sboms = sboms.map(|p| (Some(p.relative_path.as_str()), &p.result.sbom));
-    write_lifecycle(&mut out, &lifecycle_rows(sboms), color);
+    write_lifecycle(out, &lifecycle_rows(sboms), color);
 
     if all_matches.is_empty() {
         write_no_matches(
-            &mut out,
+            out,
             if triaged.is_empty() {
                 "Clean workspace — no known vulnerability matches found."
             } else {
@@ -863,7 +936,7 @@ pub fn print_workspace_table(result: &WorkspaceScanResult) {
         .min(22);
 
     for (proj_path, m) in &all_matches {
-        write_finding_card(&mut out, m, Some(proj_path), id_width, color);
+        write_finding_card(out, m, Some(proj_path), id_width, color);
     }
 
     let _ = writeln!(out, "  {}\n", dim(&format!("ⓘ {DISCLAIMER}"), color));

@@ -5,14 +5,17 @@
 //! the core scan pipeline.
 
 use std::cell::{OnceCell, RefCell};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
 
+use jiff::Timestamp;
+
 use crate::cache::Cache;
 use crate::error::{Result, WardError};
 use crate::models::{Completeness, Component, KevEntry, SbomDocument, VulnMatch};
+use crate::nvd::CvssScores;
 use crate::osv::OsvBatchResult;
 use crate::paths::expand_tilde;
 use crate::sbom::cyclonedx::parse_cyclonedx_target;
@@ -35,6 +38,13 @@ pub trait SbomProvider {
 pub trait AdvisoryProvider {
     /// Return advisories keyed by PURL along with any unverified PURLs and warnings.
     fn query_purls(&self, purls: &[String]) -> Result<AdvisoryBatchResult>;
+
+    /// Look for a severity of the findings that have none, and return warnings about failed lookups.
+    ///
+    /// The default leaves them without one.
+    fn rate_unscored(&self, _matches: &mut [VulnMatch]) -> Result<Vec<String>> {
+        Ok(Vec::new())
+    }
 }
 
 /// Loads a CVE-keyed threat-intelligence index (such as CISA KEV).
@@ -297,6 +307,10 @@ impl AdvisoryProvider for OsvAdvisoryProvider<'_> {
     fn query_purls(&self, purls: &[String]) -> Result<AdvisoryBatchResult> {
         osv::query_batch(purls, self.cache)
     }
+
+    fn rate_unscored(&self, matches: &mut [VulnMatch]) -> Result<Vec<String>> {
+        osv::rate_unscored(matches, self.cache)
+    }
 }
 
 /// Default [`ThreatIntelProvider`] backed by the CISA KEV catalog and local SQLite cache.
@@ -347,14 +361,31 @@ impl MatchEnricher for NoopEnricher {
     fn enrich(&self, _matches: &mut [VulnMatch]) {}
 }
 
+/// How many CVEs a warning names. A report comment, for example, has a limited size.
+const NAMED_CVES: usize = 100;
+
 /// Warning for `failed` lookups at an enrichment source, if any.
-fn lookup_warning(source: &str, failed: usize, effect: &str) -> Vec<String> {
-    if failed == 0 {
+fn lookup_warning(source: &str, failed: &BTreeSet<String>, effect: &str) -> Vec<String> {
+    if failed.is_empty() {
         return Vec::new();
     }
+    let named: Vec<&str> = failed.iter().take(NAMED_CVES).map(String::as_str).collect();
+    let more = match failed.len() - named.len() {
+        0 => String::new(),
+        more => format!(" and {more} more"),
+    };
     vec![format!(
-        "{source} lookup failed for {failed} CVE(s); {effect}."
+        "{source} lookup failed for {} CVE(s); {effect}. Not looked up: {}{more}.",
+        failed.len(),
+        named.join(", ")
     )]
+}
+
+/// What is known about the CVEs asked for.
+struct Resolved<T> {
+    found: HashMap<String, T>,
+    /// CVEs that could not be looked up. `found` may have older data for them.
+    failed: BTreeSet<String>,
 }
 
 /// What a source answered for one CVE.
@@ -378,13 +409,13 @@ impl<T> Default for Answers<T> {
 }
 
 impl<T: Clone> Answers<T> {
-    /// Return what is known about `cves` and how many of them could not be looked up. `fetch` gets
+    /// Return what is known about `cves` and which of them could not be looked up. `fetch` gets
     /// the CVEs not asked before, and returns one answer for each in the same order.
     fn resolve(
         &self,
         mut cves: Vec<String>,
         fetch: impl FnOnce(&[String]) -> Vec<Answer<T>>,
-    ) -> (HashMap<String, T>, usize) {
+    ) -> Resolved<T> {
         cves.sort();
         cves.dedup();
         let mut known = self.0.borrow_mut();
@@ -400,7 +431,8 @@ impl<T: Clone> Answers<T> {
         let failed = cves
             .iter()
             .filter(|cve| known.get(*cve).is_none_or(|answer| answer.failed))
-            .count();
+            .cloned()
+            .collect();
         let found = cves
             .into_iter()
             .filter_map(|cve| {
@@ -408,28 +440,51 @@ impl<T: Clone> Answers<T> {
                 Some((cve, value))
             })
             .collect();
-        (found, failed)
+        Resolved { found, failed }
     }
 }
 
-/// Whether enrichment should look for CVSS scores: the advisory has none, or an earlier source did
-/// not score every CVE.
+/// Whether enrichment should look for CVSS scores: an advisory has none, or an earlier source did
+/// not score every CVE. The OSV record of a CVE does not replace a source the user asked for, which may
+/// have a higher score.
 fn needs_cvss(m: &VulnMatch) -> bool {
-    m.cvss_v3.is_none() || m.score_incomplete
+    m.cvss_v3.is_none() || m.score_incomplete || m.score_missing || m.severity_source.is_some()
 }
 
-/// Fill in the highest of `scores`, one per CVE the match covers, and raise the severity when that
-/// score calls for a higher one. A CVE without a score leaves the match marked as incomplete, unless
-/// it is the only one and the advisory states a severity.
-fn apply_scores(m: &mut VulnMatch, scores: &[Option<f64>]) {
-    let valid = |score: &f64| (0.0..=10.0).contains(score);
+/// Add `scores`, one for each CVE the match covers, and raise the severity when they call for a
+/// higher one. Where sources disagree the highest score stays. A CVE without a v3 or v4 score leaves
+/// the match marked as incomplete, unless it is the only one and the advisory states a severity.
+fn apply_scores(m: &mut VulnMatch, scores: &[CvssScores]) {
     let fill = needs_cvss(m);
     let derive = m.severity.is_none() || m.score_incomplete;
-    if fill {
-        let found = scores.iter().flatten().copied().filter(valid);
-        m.cvss_v3 = found.chain(m.cvss_v3).reduce(f64::max);
+    let scored_before = m.severity_source.is_some() && !m.score_incomplete;
+    let before = (m.cvss_v3, m.cvss_v4);
+    // Older scores count as long as an advisory or a CVE has no v3 score, also next to a v4 score.
+    // The score of another OSV record does not replace that of a source the user asked for.
+    let takes_v2 =
+        scores.len() > 1 || m.cvss_v3.is_none() || m.score_missing || m.severity_source.is_some();
+    let highest = |known: Option<f64>, of: fn(&CvssScores) -> Option<f64>| {
+        scores.iter().filter_map(of).chain(known).reduce(f64::max)
+    };
+    m.cvss_v3 = highest(m.cvss_v3, |s| s.v3);
+    m.cvss_v4 = highest(m.cvss_v4, |s| s.v4);
+    if (m.cvss_v3, m.cvss_v4) != before {
+        m.severity_source = None;
     }
-    let Some(from_score) = m.max_cvss().map(matcher::severity_from_cvss) else {
+    if takes_v2 {
+        m.cvss_v2 = highest(m.cvss_v2, |s| s.v2.filter(|_| s.v3.is_none()));
+    }
+    m.score_missing &= !scores.iter().all(CvssScores::is_current);
+    let from_score = m
+        .max_cvss()
+        .map(matcher::severity_from_cvss)
+        .into_iter()
+        .chain(
+            m.cvss_v2
+                .map(|s| matcher::severity_from_cvss_v2(s).to_string()),
+        )
+        .max_by_key(|label| matcher::severity_rank(label));
+    let Some(from_score) = from_score else {
         return;
     };
     // Never understate: a severity the advisory states only stays when it is at least as high.
@@ -439,10 +494,25 @@ fn apply_scores(m: &mut VulnMatch, scores: &[Option<f64>]) {
     if raise {
         m.severity = Some(from_score);
         m.distributor_rating = None;
+        m.severity_source = None;
     }
-    if fill && (derive || raise || scores.len() > 1) {
-        m.score_incomplete = scores.iter().any(|s| !s.as_ref().is_some_and(valid));
+    if fill && !scored_before && (derive || raise || scores.len() > 1) {
+        m.score_incomplete = m.score_lookup_failed || !scores.iter().all(CvssScores::is_current);
     }
+}
+
+/// [`apply_scores`] with what a source answered for `cves`, those of the match. A failed lookup
+/// leaves the match marked, because the missing score may be higher.
+fn apply_answers(m: &mut VulnMatch, answers: &Resolved<CvssScores>, cves: &[String]) {
+    let failed = needs_cvss(m) && cves.iter().any(|cve| answers.failed.contains(cve));
+    m.score_lookup_failed |= failed;
+    let scores: Vec<CvssScores> = cves
+        .iter()
+        .map(|cve| answers.found.get(cve).copied().unwrap_or_default())
+        .collect();
+    apply_scores(m, &scores);
+    // Without any score the match counts as unscored instead.
+    m.score_incomplete |= failed && !m.is_unscored();
 }
 
 pub(crate) fn set_euvd_id(m: &mut VulnMatch, euvd_id: &str) {
@@ -452,65 +522,122 @@ pub(crate) fn set_euvd_id(m: &mut VulnMatch, euvd_id: &str) {
     m.euvd_id = Some(euvd_id.to_string());
 }
 
-/// Apply an ENISA EUVD record to a [`VulnMatch`], backfilling missing `epss`, `cvss_v3`,
-/// and qualitative `severity` derived from `cvss_v3`.
+/// Apply an ENISA EUVD record to a [`VulnMatch`]: identifier, exploitation, missing `epss`, CVSS
+/// scores, and the severity they call for.
 pub fn apply_euvd_record(m: &mut VulnMatch, rec: euvd::EuvdRecord) {
     set_euvd_id(m, &rec.euvd_id);
     m.in_euvd_kev = rec.exploited;
+    m.euvd_exploited_since = rec.exploited_since;
     if m.epss.is_none() {
         m.epss = rec.epss;
     }
-    apply_scores(m, &[rec.base_score]);
+    apply_scores(m, &[rec.scores]);
 }
 
-/// [`MatchEnricher`] that fills missing CVSS v3 scores (and derived severity) from the NVD 2.0 API.
+/// [`MatchEnricher`] that adds CVSS scores (and derived severity) from the NVD 2.0 API to matches
+/// without a v3 score, backed by the local SQLite [`Cache`].
 ///
-/// A match gets the highest score of the CVEs it covers. Each CVE is looked up once per enricher.
-#[derive(Debug, Default)]
-pub struct NvdEnricher {
-    answers: Answers<f64>,
+/// A match gets the highest score of the CVEs it covers. Each CVE is looked up once per enricher,
+/// one after the other within the request limits of NVD and a time limit for all of them.
+#[derive(Default)]
+pub struct NvdEnricher<'a> {
+    cache: Option<&'a Cache>,
+    notice: Option<fn(&str)>,
+    answers: Answers<CvssScores>,
+    client: RefCell<nvd::NvdClient>,
 }
 
-impl NvdEnricher {
+impl<'a> NvdEnricher<'a> {
+    /// Create an enricher that stores the answers in `cache`. `notice` gets the expected duration
+    /// before a long lookup starts. [`Default`] has neither.
+    pub fn new(cache: &'a Cache, notice: Option<fn(&str)>) -> Self {
+        Self {
+            cache: Some(cache),
+            notice,
+            ..Self::default()
+        }
+    }
+
+    /// Answer `cves` from the cache, and the others with `ask`. Those that were never answered come
+    /// first, then the oldest answers, so that repeated scans complete the scores even when the time
+    /// limit cuts each of them short.
+    fn lookup(
+        &self,
+        cves: &[String],
+        mut ask: impl FnMut(&str) -> Option<CvssScores>,
+    ) -> Vec<Answer<CvssScores>> {
+        let cached: Vec<_> = cves
+            .iter()
+            .map(|cve| self.cache?.get_nvd(cve).ok()?)
+            .collect();
+        let mut pending: Vec<usize> = (0..cves.len())
+            .filter(|&n| cached[n].as_ref().is_none_or(|entry| entry.stale))
+            .collect();
+        pending.sort_by_key(|&n| cached[n].as_ref().map(|entry| entry.fetched_at));
+        if let Some(notice) = self.notice
+            && let Some(text) = self.client.borrow().expectation(pending.len())
+        {
+            notice(&text);
+        }
+        let mut answers: Vec<Answer<CvssScores>> = cached
+            .iter()
+            .map(|entry| Answer {
+                value: entry.as_ref().map(|entry| entry.value),
+                failed: false,
+            })
+            .collect();
+        for n in pending {
+            match ask(&cves[n]) {
+                Some(scores) => {
+                    if let Some(cache) = self.cache {
+                        // Without the cache only the next scan has to ask again.
+                        let _ = cache.save_nvd_at(&cves[n], &scores, Timestamp::now());
+                    }
+                    answers[n].value = Some(scores);
+                }
+                None => answers[n].failed = true,
+            }
+        }
+        answers
+    }
+
     fn enrich_via(
         &self,
         matches: &mut [VulnMatch],
-        fetch: impl FnOnce(&[String]) -> Vec<Answer<f64>>,
+        fetch: impl FnOnce(&[String]) -> Vec<Answer<CvssScores>>,
     ) -> Vec<String> {
-        let cves = matches
-            .iter()
+        let mut unscored: Vec<(&mut VulnMatch, Vec<String>)> = matches
+            .iter_mut()
             .filter(|m| needs_cvss(m))
-            .flat_map(match_cves)
+            .map(|m| {
+                let cves = match_cves(m);
+                (m, cves)
+            })
             .collect();
-        let (scores, failed) = self.answers.resolve(cves, fetch);
-        for m in matches {
-            let found: Vec<Option<f64>> = match_cves(m)
-                .iter()
-                .map(|cve| scores.get(cve).copied())
-                .collect();
-            apply_scores(m, &found);
+        let cves = unscored.iter().flat_map(|(_, cves)| cves.clone()).collect();
+        let answers = self.answers.resolve(cves, fetch);
+        for (m, cves) in &mut unscored {
+            apply_answers(m, &answers, cves);
         }
-        lookup_warning("NVD", failed, "their CVSS scores may be missing")
+        let client = self.client.borrow();
+        let effect =
+            "older cached scores were used where available, and a higher score may be missing";
+        let effect = match client.stopped() {
+            Some(reason) => format!("{reason}; {effect}"),
+            None => effect.to_string(),
+        };
+        lookup_warning("NVD", &answers.failed, &effect)
     }
 }
 
-impl MatchEnricher for NvdEnricher {
+impl MatchEnricher for NvdEnricher<'_> {
     fn enrich(&self, matches: &mut [VulnMatch]) {
         self.enrich_with_warnings(matches);
     }
 
     fn enrich_with_warnings(&self, matches: &mut [VulnMatch]) -> Vec<String> {
         self.enrich_via(matches, |cves| {
-            let agent = http::build_agent(http::HTTP_TIMEOUT);
-            cves.iter()
-                .map(|cve| {
-                    let payload = nvd::enrich_cve_with(&agent, cve);
-                    Answer {
-                        failed: payload.is_none(),
-                        value: payload.as_ref().and_then(nvd::cvss_from_nvd),
-                    }
-                })
-                .collect()
+            self.lookup(cves, |cve| self.client.borrow_mut().lookup(cve))
         })
     }
 }
@@ -530,7 +657,10 @@ impl EpssEnricher {
         fetch: impl FnOnce(&[String]) -> Vec<Answer<epss::EpssScore>>,
     ) -> Vec<String> {
         let cves = matches.iter().flat_map(match_cves).collect();
-        let (scores, failed) = self.answers.resolve(cves, fetch);
+        let Resolved {
+            found: scores,
+            failed,
+        } = self.answers.resolve(cves, fetch);
         for m in matches {
             let highest = match_cves(m)
                 .iter()
@@ -542,7 +672,7 @@ impl EpssEnricher {
                 m.epss_percentile = Some(score.percentile);
             }
         }
-        lookup_warning("FIRST EPSS", failed, "their EPSS scores may be missing")
+        lookup_warning("FIRST EPSS", &failed, "their EPSS scores may be missing")
     }
 }
 
@@ -642,19 +772,33 @@ impl MatchEnricher for EuvdEnricher<'_> {
 
     fn enrich_with_warnings(&self, matches: &mut [VulnMatch]) -> Vec<String> {
         let cves = matches.iter().flat_map(match_cves).collect();
-        let (records, failed) = self.answers.resolve(cves, |cves| self.lookup(cves));
+        let Resolved {
+            found: records,
+            failed,
+        } = self.answers.resolve(cves, |cves| self.lookup(cves));
+        let scores = Resolved {
+            found: records
+                .iter()
+                .map(|(cve, record)| (cve.clone(), record.scores))
+                .collect(),
+            failed,
+        };
         for m in matches {
+            let cves = match_cves(m);
             let found: Vec<Option<&euvd::EuvdRecord>> =
-                match_cves(m).iter().map(|cve| records.get(cve)).collect();
+                cves.iter().map(|cve| records.get(cve)).collect();
             // The first CVE is the one the match reports, so only its record names the match.
             if let Some(Some(reported)) = found.first() {
                 set_euvd_id(m, &reported.euvd_id);
             }
             m.in_euvd_kev |= found.iter().flatten().any(|rec| rec.exploited);
+            let dates = found.iter().flatten().filter_map(|r| r.exploited_since);
+            m.euvd_exploited_since = dates.chain(m.euvd_exploited_since).min();
             for status in &mut m.cves {
                 if let Some(rec) = records.get(&status.cve_id) {
                     status.euvd_id = Some(rec.euvd_id.clone());
                     status.in_euvd_kev = rec.exploited;
+                    status.euvd_exploited_since = rec.exploited_since;
                 }
             }
             if m.epss.is_none() {
@@ -664,13 +808,11 @@ impl MatchEnricher for EuvdEnricher<'_> {
                     .filter_map(|r| r.epss)
                     .reduce(f64::max);
             }
-            let scores: Vec<Option<f64>> =
-                found.iter().map(|rec| rec.as_ref()?.base_score).collect();
-            apply_scores(m, &scores);
+            apply_answers(m, &scores, &cves);
         }
         lookup_warning(
             "ENISA EUVD",
-            failed,
+            &scores.failed,
             "cached data was used where available, and EU exploitation flags may be missing",
         )
     }
@@ -773,6 +915,284 @@ mod tests {
         }
     }
 
+    fn v3(score: f64) -> CvssScores {
+        CvssScores {
+            v3: Some(score),
+            ..CvssScores::default()
+        }
+    }
+
+    fn record(id: &str, scores: CvssScores) -> euvd::EuvdRecord {
+        euvd::EuvdRecord {
+            euvd_id: id.to_string(),
+            exploited: false,
+            exploited_since: None,
+            epss: None,
+            scores,
+        }
+    }
+
+    fn temp_cache() -> (tempfile::TempDir, Cache) {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path().join("cache.db")).unwrap();
+        (dir, cache)
+    }
+
+    #[test]
+    fn a_lower_score_of_euvd_never_replaces_the_one_of_nvd() {
+        // CVE-2026-34480 has 6.9 by CVSS 4.0, which is all that EUVD states, and 7.5 by v3.1.
+        let v4 = CvssScores {
+            v4: Some(6.9),
+            ..CvssScores::default()
+        };
+        // For CVE-2024-23334 EUVD has the 5.9 of the vendor and NVD 7.5.
+        for (euvd_scores, nvd_scores, expected_v4) in [
+            (
+                v4,
+                CvssScores {
+                    v3: Some(7.5),
+                    ..v4
+                },
+                Some(6.9),
+            ),
+            (v3(5.9), v3(7.5), None),
+        ] {
+            let (_dir, cache) = temp_cache();
+            let cve = "CVE-2024-0011";
+            let now = Timestamp::now();
+            cache
+                .save_euvd(cve, Some(&record("EUVD-1", euvd_scores)))
+                .unwrap();
+            cache.save_nvd_at(cve, &nvd_scores, now).unwrap();
+            let opts = crate::ScanOptions {
+                target: String::new(),
+                enrich: vec![
+                    crate::models::EnrichProvider::Euvd,
+                    crate::models::EnrichProvider::Nvd,
+                ],
+                sbom_author: None,
+                sbom_supplier: None,
+                hash_download: false,
+                license_lookup: false,
+                scope: crate::scope::Scope::default(),
+                notice: None,
+            };
+            let mut matches = [advisory(&[cve])];
+            for enricher in opts.enrichers(&cache) {
+                assert!(enricher.enrich_with_warnings(&mut matches).is_empty());
+            }
+            let [m] = &matches;
+            assert_eq!((m.cvss_v3, m.cvss_v4), (Some(7.5), expected_v4));
+            assert_eq!(m.severity.as_deref(), Some("HIGH"));
+            assert!(!m.score_incomplete);
+        }
+    }
+
+    #[test]
+    fn a_v4_or_v2_score_is_kept_apart_from_v3() {
+        let mut only_v4 = advisory(&["CVE-2026-59881"]);
+        let scores = CvssScores {
+            v4: Some(6.9),
+            ..CvssScores::default()
+        };
+        apply_scores(&mut only_v4, &[scores]);
+        assert_eq!((only_v4.cvss_v3, only_v4.cvss_v4), (None, Some(6.9)));
+        assert_eq!(only_v4.severity.as_deref(), Some("MEDIUM"));
+        assert!(!only_v4.score_incomplete);
+
+        // The v2 scale has no critical level, so the match must not look finally rated.
+        let mut only_v2 = advisory(&["CVE-2014-0474"]);
+        let scores = CvssScores {
+            v2: Some(10.0),
+            ..CvssScores::default()
+        };
+        apply_scores(&mut only_v2, &[scores]);
+        assert_eq!((only_v2.cvss_v3, only_v2.cvss_v2), (None, Some(10.0)));
+        assert_eq!(only_v2.severity.as_deref(), Some("HIGH"));
+        assert!(only_v2.score_incomplete && !only_v2.is_unscored());
+        apply_scores(&mut only_v2, &[v3(9.8)]);
+        assert_eq!(only_v2.severity.as_deref(), Some("CRITICAL"));
+        assert!(!only_v2.score_incomplete);
+    }
+
+    #[test]
+    fn a_v2_score_counts_next_to_a_v4_score_of_the_advisory() {
+        // CVE-2015-1814 in jenkins-core 1.595.
+        let mut m = advisory(&["CVE-2015-1814"]);
+        m.severity = Some("MEDIUM".to_string());
+        m.cvss_v4 = Some(6.9);
+        let only_v2 = CvssScores {
+            v2: Some(7.5),
+            ..CvssScores::default()
+        };
+        apply_scores(&mut m, &[only_v2]);
+        assert_eq!(m.severity.as_deref(), Some("HIGH"));
+        assert_eq!((m.cvss_v2, m.cvss_v4), (Some(7.5), Some(6.9)));
+        assert!(m.score_incomplete);
+
+        // The same when the v4 score is from NVD too, or the v3 score from another OSV record.
+        let mut m = advisory(&["CVE-2015-1814"]);
+        apply_scores(
+            &mut m,
+            &[CvssScores {
+                v4: Some(6.9),
+                ..only_v2
+            }],
+        );
+        assert_eq!(m.severity.as_deref(), Some("HIGH"));
+        let mut m = advisory(&["CVE-2015-1814"]);
+        m.severity = Some("MEDIUM".to_string());
+        m.cvss_v3 = Some(5.3);
+        m.severity_source = Some("OSV record of CVE-2015-1814".to_string());
+        apply_scores(&mut m, &[only_v2]);
+        assert_eq!(
+            (m.severity.as_deref(), m.cvss_v2),
+            (Some("HIGH"), Some(7.5))
+        );
+    }
+
+    #[test]
+    fn merging_does_not_hide_the_higher_score_of_another_source() {
+        // CVE-2023-45288 in golang.org/x/net: GHSA states 5.3, Go nothing, and NVD and EUVD 7.5.
+        let records = || {
+            vec![
+                serde_json::json!({"id": "GHSA-4v7x-pqxf-cx7m", "aliases": ["CVE-2023-45288"],
+                    "severity": [{"type": "CVSS_V3", "score": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:L"}]}),
+                serde_json::json!({"id": "GO-2024-2687", "aliases": ["CVE-2023-45288"]}),
+            ]
+        };
+        let rows = || matcher::findings("pkg:golang/golang.org/x/net@v0.17.0", records());
+        assert_eq!((rows().len(), rows()[0].cvss_v3), (1, Some(5.3)));
+        let only_v2 = CvssScores {
+            v2: Some(7.5),
+            ..CvssScores::default()
+        };
+        for (scores, v3, v2) in [
+            (self::v3(7.5), Some(7.5), None),
+            (only_v2, Some(5.3), Some(7.5)),
+        ] {
+            let mut rows = rows();
+            NvdEnricher::default().enrich_via(&mut rows, |cves| {
+                assert_eq!(cves, ["CVE-2023-45288"]);
+                vec![answer(Some(scores))]
+            });
+            assert_eq!(rows[0].severity.as_deref(), Some("HIGH"));
+            assert_eq!((rows[0].cvss_v3, rows[0].cvss_v2), (v3, v2));
+        }
+        let mut failed = rows();
+        NvdEnricher::default().enrich_via(&mut failed, |_| {
+            vec![Answer {
+                value: None,
+                failed: true,
+            }]
+        });
+        assert!(failed[0].score_incomplete);
+        // Both advisories have a score, so NVD is not asked.
+        let mut rated = records();
+        rated[1]["severity"] = rated[0]["severity"].clone();
+        let mut rated = matcher::findings("pkg:golang/golang.org/x/net@v0.17.0", rated);
+        NvdEnricher::default().enrich_via(&mut rated, |cves| {
+            assert!(cves.is_empty(), "{cves:?}");
+            Vec::new()
+        });
+    }
+
+    #[test]
+    fn nvd_answers_are_cached_and_missing_ones_are_named() {
+        let (_dir, cache) = temp_cache();
+        let cves = ["CVE-2024-0011", "CVE-2024-0012", "CVE-2024-0013"].map(String::from);
+        let days_ago = |days: i64| Timestamp::now() - jiff::SignedDuration::from_hours(24 * days);
+        cache.save_nvd_at(&cves[0], &v3(5.0), days_ago(2)).unwrap();
+        cache.save_nvd_at(&cves[1], &v3(6.0), days_ago(3)).unwrap();
+        let enricher = NvdEnricher::new(&cache, None);
+        // The unknown one first, then the oldest; the time is up after two.
+        let mut asked = Vec::new();
+        let answers = enricher.lookup(&cves, |cve| {
+            asked.push(cve.to_string());
+            (asked.len() < 3).then(|| v3(8.0))
+        });
+        assert_eq!(asked, [&cves[2][..], &cves[1], &cves[0]]);
+        let summary = |answers: &[Answer<CvssScores>]| -> Vec<_> {
+            answers
+                .iter()
+                .map(|a| (a.value.and_then(|s| s.v3), a.failed))
+                .collect()
+        };
+        let expected = [(Some(5.0), true), (Some(8.0), false), (Some(8.0), false)];
+        assert_eq!(summary(&answers), expected);
+        // The next scan asks only for the rest. No score is an answer too.
+        let answers = enricher.lookup(&cves, |cve| {
+            assert_eq!(cve, cves[0]);
+            Some(CvssScores::default())
+        });
+        assert_eq!(summary(&answers)[0], (None, false));
+        enricher.lookup(&cves, |cve| panic!("{cve} is cached"));
+
+        let mut matches = [advisory(&["CVE-2024-0011"]), advisory(&["CVE-2024-0014"])];
+        matches[0].severity = Some("LOW".to_string());
+        let warnings = enricher.enrich_via(&mut matches, |cves| {
+            let failed = Answer {
+                value: None,
+                failed: true,
+            };
+            vec![failed; cves.len()]
+        });
+        assert!(
+            warnings[0].ends_with("Not looked up: CVE-2024-0011, CVE-2024-0014."),
+            "{warnings:?}"
+        );
+        assert!(matches[0].score_incomplete && !matches[1].score_incomplete);
+        assert!(matches[1].is_unscored());
+        // The score of another source does not make up for the failed lookup.
+        apply_scores(&mut matches[1], &[v3(3.0)]);
+        assert!(matches[1].score_incomplete);
+
+        let many: BTreeSet<String> = (0..150).map(|n| format!("CVE-2024-{n:04}")).collect();
+        let text = lookup_warning("NVD", &many, "x").remove(0);
+        assert!(text.contains("CVE-2024-0099 and 50 more."), "{text}");
+    }
+
+    #[test]
+    fn the_exploitation_date_of_euvd_reaches_the_match_and_its_cves() {
+        let (_dir, cache) = temp_cache();
+        let since = |day: &str| format!("{day}T00:00:00Z").parse::<Timestamp>().ok();
+        let exploited = |id: &str, day: &str| euvd::EuvdRecord {
+            exploited: true,
+            exploited_since: since(day),
+            ..record(id, CvssScores::default())
+        };
+        for (cve, rec) in [
+            ("CVE-2024-0011", record("EUVD-1", CvssScores::default())),
+            ("CVE-2024-0012", exploited("EUVD-2", "2026-10-10")),
+            ("CVE-2024-0013", exploited("EUVD-3", "2025-10-10")),
+        ] {
+            cache.save_euvd(cve, Some(&rec)).unwrap();
+        }
+        let cves = ["CVE-2024-0011", "CVE-2024-0012", "CVE-2024-0013"];
+        let mut matches = [advisory(&cves)];
+        matches[0].cves = cves
+            .iter()
+            .map(|cve| crate::models::CveStatus {
+                cve_id: cve.to_string(),
+                ..Default::default()
+            })
+            .collect();
+        EuvdEnricher::new(&cache).enrich(&mut matches);
+        let [m] = &matches;
+        assert!(m.in_euvd_kev && m.is_exploited());
+        assert_eq!(m.euvd_exploited_since, since("2025-10-10"));
+        let dates: Vec<_> = m
+            .for_each_cve(cves, 3)
+            .map(|one| (one.in_euvd_kev, one.euvd_exploited_since))
+            .collect();
+        let expected = [
+            (false, None),
+            (true, since("2026-10-10")),
+            (true, since("2025-10-10")),
+        ];
+        assert_eq!(dates, expected);
+    }
+
     #[test]
     fn an_advisory_gets_the_highest_nvd_score_of_its_cves() {
         let mut matches = [
@@ -783,8 +1203,8 @@ mod tests {
         let warnings = NvdEnricher::default().enrich_via(&mut matches, |cves| {
             cves.iter()
                 .map(|cve| match cve.as_str() {
-                    "CVE-2024-0011" => answer(Some(3.1)),
-                    "CVE-2024-0012" => answer(Some(9.8)),
+                    "CVE-2024-0011" => answer(Some(v3(3.1))),
+                    "CVE-2024-0012" => answer(Some(v3(9.8))),
                     "CVE-2024-0013" => answer(None),
                     _ => Answer {
                         value: None,
@@ -808,17 +1228,17 @@ mod tests {
     fn a_severity_stated_by_the_advisory_is_kept() {
         let mut stated = advisory(&["CVE-2024-0011", "CVE-2024-0012"]);
         stated.severity = Some("HIGH".to_string());
-        apply_scores(&mut stated, &[Some(3.1), None]);
+        apply_scores(&mut stated, &[v3(3.1), CvssScores::default()]);
         assert_eq!(stated.severity.as_deref(), Some("HIGH"));
         // The next source is asked for the missing score, which may be higher.
         assert!(stated.score_incomplete);
-        apply_scores(&mut stated, &[Some(3.1), Some(9.8)]);
+        apply_scores(&mut stated, &[v3(3.1), v3(9.8)]);
         assert_eq!(stated.severity.as_deref(), Some("CRITICAL"));
         assert!(!stated.score_incomplete);
 
         let mut single = advisory(&["CVE-2024-0011"]);
         single.severity = Some("HIGH".to_string());
-        apply_scores(&mut single, &[None]);
+        apply_scores(&mut single, &[CvssScores::default()]);
         assert!(!single.score_incomplete);
     }
 
@@ -827,13 +1247,13 @@ mod tests {
         let mut stated = advisory(&["CVE-2024-0011"]);
         stated.severity = Some("HIGH".to_string());
         stated.cvss_v4 = Some(8.7);
-        apply_scores(&mut stated, &[Some(9.8)]);
+        apply_scores(&mut stated, &[v3(9.8)]);
         assert_eq!(stated.severity.as_deref(), Some("CRITICAL"));
         assert!(!stated.score_incomplete);
 
         let mut partly = advisory(&["CVE-2024-0011", "CVE-2024-0012"]);
         partly.severity = Some("LOW".to_string());
-        apply_scores(&mut partly, &[Some(7.5), None]);
+        apply_scores(&mut partly, &[v3(7.5), CvssScores::default()]);
         assert_eq!(partly.severity.as_deref(), Some("HIGH"));
         assert!(partly.score_incomplete);
     }
@@ -845,13 +1265,17 @@ mod tests {
         let record = |id: &str, score, epss| euvd::EuvdRecord {
             euvd_id: id.to_string(),
             exploited: false,
+            exploited_since: None,
             epss: Some(epss),
-            base_score: score,
+            scores: score,
         };
         let save = |cve: &str, rec| cache.save_euvd(cve, Some(&rec)).unwrap();
-        save("CVE-2024-0011", record("EUVD-1", Some(3.1), 0.1));
-        save("CVE-2024-0012", record("EUVD-2", Some(9.8), 0.7));
-        save("CVE-2024-0013", record("EUVD-3", None, 0.2));
+        save("CVE-2024-0011", record("EUVD-1", v3(3.1), 0.1));
+        save("CVE-2024-0012", record("EUVD-2", v3(9.8), 0.7));
+        save(
+            "CVE-2024-0013",
+            record("EUVD-3", CvssScores::default(), 0.2),
+        );
         let mut matches = [
             advisory(&["CVE-2024-0011", "CVE-2024-0012"]),
             advisory(&["CVE-2024-0011", "CVE-2024-0013"]),
@@ -866,7 +1290,7 @@ mod tests {
 
         NvdEnricher::default().enrich_via(&mut matches, |cves| {
             assert_eq!(cves, ["CVE-2024-0011", "CVE-2024-0013"]);
-            vec![answer(Some(3.1)), answer(Some(7.5))]
+            vec![answer(Some(v3(3.1))), answer(Some(v3(7.5)))]
         });
         assert_eq!(matches[1].severity.as_deref(), Some("HIGH"));
         assert!(!matches[1].score_incomplete);
@@ -935,5 +1359,34 @@ mod tests {
             assert_eq!(index.warnings.len(), 1);
         }
         assert_eq!(attempts, 1);
+    }
+
+    #[test]
+    fn an_asked_source_still_counts_for_a_severity_from_another_osv_record() {
+        let row = || -> VulnMatch {
+            serde_json::from_value(serde_json::json!({
+                "purl": "pkg:golang/stdlib@1.21.0", "cve_id": "CVE-2024-1", "severity": "MEDIUM",
+                "cvss_v3": 5.0, "severity_source": "OSV record of CVE-2024-1",
+            }))
+            .expect("row")
+        };
+        let after = |score: Option<f64>| {
+            let mut m = row();
+            assert!(needs_cvss(&m));
+            let v3 = score;
+            apply_scores(
+                &mut m,
+                &[CvssScores {
+                    v3,
+                    ..Default::default()
+                }],
+            );
+            assert!(!m.score_incomplete);
+            (m.severity.unwrap(), m.cvss_v3, m.severity_source.is_some())
+        };
+        assert_eq!(after(Some(9.8)), ("CRITICAL".into(), Some(9.8), false));
+        assert_eq!(after(Some(6.0)), ("MEDIUM".into(), Some(6.0), false));
+        assert_eq!(after(Some(3.0)), ("MEDIUM".into(), Some(5.0), true));
+        assert_eq!(after(None), ("MEDIUM".into(), Some(5.0), true));
     }
 }

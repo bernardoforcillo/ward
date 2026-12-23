@@ -958,6 +958,74 @@ fn read_pnpm_json(document: &str) -> Result<PnpmLines, String> {
     Ok(out)
 }
 
+/// The text of a double-quoted YAML scalar, given from behind its opening quote. An escape that YAML
+/// does not know stays as written.
+fn double_quoted(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(c) = rest.chars().next() {
+        rest = &rest[c.len_utf8()..];
+        if c == '"' {
+            break;
+        }
+        let Some(escape) = rest.chars().next().filter(|_| c == '\\') else {
+            out.push(c);
+            continue;
+        };
+        let code = |digits: &str| -> Option<u32> {
+            let is_hex = digits.bytes().all(|b| b.is_ascii_hexdigit());
+            u32::from_str_radix(digits, 16).ok().filter(|_| is_hex)
+        };
+        let (decoded, length) = match escape {
+            '0' => (Some('\0'), 1),
+            'a' => (Some('\x07'), 1),
+            'b' => (Some('\x08'), 1),
+            't' | '\t' => (Some('\t'), 1),
+            'n' => (Some('\n'), 1),
+            'v' => (Some('\x0b'), 1),
+            'f' => (Some('\x0c'), 1),
+            'r' => (Some('\r'), 1),
+            'e' => (Some('\x1b'), 1),
+            ' ' | '"' | '/' | '\\' => (Some(escape), 1),
+            'N' => (Some('\u{85}'), 1),
+            '_' => (Some('\u{a0}'), 1),
+            'L' => (Some('\u{2028}'), 1),
+            'P' => (Some('\u{2029}'), 1),
+            'x' => (rest.get(1..3).and_then(code).and_then(char::from_u32), 3),
+            'U' => (rest.get(1..9).and_then(code).and_then(char::from_u32), 9),
+            'u' => match rest.get(1..5).and_then(code) {
+                // JSON writes a character beyond U+FFFF as two of these.
+                Some(high @ 0xd800..=0xdbff) => {
+                    let low = rest.get(5..11).and_then(|next| next.strip_prefix("\\u"));
+                    match low.and_then(code) {
+                        Some(low @ 0xdc00..=0xdfff) => {
+                            let pair = 0x10000 + ((high - 0xd800) << 10) + (low - 0xdc00);
+                            (char::from_u32(pair), 11)
+                        }
+                        _ => (Some(char::REPLACEMENT_CHARACTER), 5),
+                    }
+                }
+                Some(0xdc00..=0xdfff) => (Some(char::REPLACEMENT_CHARACTER), 5),
+                single => (single.and_then(char::from_u32), 5),
+            },
+            _ => (None, 1),
+        };
+        match decoded {
+            Some(decoded) => {
+                out.push(decoded);
+                rest = &rest[length..];
+            }
+            None => out.push(c),
+        }
+    }
+    out
+}
+
+/// Whether the line break behind `line` of a double-quoted scalar is escaped.
+fn escapes_line_break(line: &str) -> bool {
+    line.bytes().rev().take_while(|b| *b == b'\\').count() % 2 == 1
+}
+
 /// The text of a YAML scalar, given as written with its lines joined by spaces, or `None` when it
 /// is empty, null or `false`.
 fn yaml_message(raw: &str) -> Option<String> {
@@ -969,7 +1037,7 @@ fn yaml_message(raw: &str) -> Option<String> {
             let text = raw[1..].strip_suffix('\'').unwrap_or(&raw[1..]);
             text.replace("''", "'")
         }
-        '"' => serde_json::from_str(raw).unwrap_or_else(|_| raw.trim_matches('"').to_string()),
+        '"' => double_quoted(&raw[1..]),
         _ if matches!(raw, "false" | "null" | "~") => return None,
         _ if raw == "true" => return Some(String::new()),
         _ => raw.to_string(),
@@ -981,6 +1049,7 @@ fn read_pnpm_lines(content: &str) -> PnpmLines {
     let mut out = PnpmLines::default();
     // Indentation of the `deprecated:` field being read, whose message can span lines.
     let mut message: Option<usize> = None;
+    let mut continues = false;
     // Enclosing keys of the current line, with their indentation.
     let mut path: Vec<(usize, String)> = Vec::new();
     for raw_line in content.lines() {
@@ -991,8 +1060,13 @@ fn read_pnpm_lines(content: &str) -> PnpmLines {
         let mut indent = raw_line.len() - raw_line.trim_start().len();
         if message.is_some_and(|field| indent > field) {
             if let Some(text) = out.packages.last_mut().and_then(|p| p.deprecated.as_mut()) {
-                text.push(' ');
+                if continues {
+                    text.pop();
+                } else {
+                    text.push(' ');
+                }
                 text.push_str(trimmed);
+                continues = text.starts_with('"') && escapes_line_break(raw_line);
             }
             continue;
         }
@@ -1065,6 +1139,7 @@ fn read_pnpm_lines(content: &str) -> PnpmLines {
                     ["deprecated"] => {
                         package.deprecated = Some(written.to_string());
                         message = Some(indent);
+                        continues = written.starts_with('"') && escapes_line_break(raw_line);
                     }
                     ["version"] => package.version = Some(value.to_string()),
                     ["resolution", "integrity"] => package.integrity = Some(value.to_string()),
@@ -2138,6 +2213,38 @@ snapshots:
             row("d", "plain text that goes on: here"),
         ];
         assert_eq!(stated(pnpm), expected);
+
+        let escaped = PnpmLockParser.parse(
+            r#"lockfileVersion: '9.0'
+packages:
+  a@1.0.0:
+    deprecated: "caf\xe9\_au lait\N\L\P\0x \U0001F600 \uD83D\uDE00 \u00fc \e[31mred\/"
+  b@1.0.0:
+    deprecated: "use pack\
+      age c,\
+      \ or\ d,
+
+      or \\
+      e" # comment
+  c@1.0.0:
+    deprecated: "\q \xZ1 \x+1 \U00110000 \ud800 \x"
+  d@1.0.0:
+    deprecated: "https://u:SEC\x01RET\x40h/x"
+  e@1.0.0:
+    deprecated: "\x"#,
+        );
+        let expected = [
+            row(
+                "a",
+                "caf\u{e9} au lait x \u{1F600} \u{1F600} \u{fc} [31mred/",
+            ),
+            row("b", "use package c, or d, or \\ e"),
+            // What YAML does not know stays as written, and half a pair is no character.
+            row("c", "\\q \\xZ1 \\x+1 \\U00110000 \u{fffd} \\x"),
+            row("d", "https://h/x"),
+            row("e", "\\x"),
+        ];
+        assert_eq!(stated(escaped), expected);
 
         let v13 = PnpmLockParser.parse(
             r#"{"lockfileVersion": 13, "packages": {"a@1.0.0": {"deprecated": "old"}, "b@1.0.0": {}}}"#,

@@ -21,6 +21,7 @@ use crate::sbom::native::LockfileParser;
 use crate::sbom::native::os_packages::{
     RawOsStanza, detect_os_distro, os_release_value, resolve_os_stanzas,
 };
+use crate::sbom::native::owners::{FileDigest, Owners, WantedFiles};
 use crate::sbom::purl::{normalize_purl, percent_encode, split_source_rpm};
 
 /// Largest RPM database Ward reads. A database takes about 40 KiB per package.
@@ -103,15 +104,34 @@ pub(crate) fn read_database(
     bytes: &[u8],
     os_release: Option<&str>,
 ) -> (Vec<Component>, Option<String>) {
+    let (wanted, mut owners) = (WantedFiles::default(), Owners::default());
+    read_database_with_files(path, bytes, os_release, &wanted, &mut owners)
+}
+
+/// [`read_database`] that also notes in `owners` which packages list the `wanted` files.
+pub(crate) fn read_database_with_files(
+    path: &str,
+    bytes: &[u8],
+    os_release: Option<&str>,
+    wanted: &WantedFiles,
+    owners: &mut Owners,
+) -> (Vec<Component>, Option<String>) {
     let mut packages = Packages::default();
     let read = if path.ends_with("container-manifest-2") {
         std::str::from_utf8(bytes)
             .map_err(|_| "not valid UTF-8".to_string())
             .and_then(|text| read_manifest(text, &mut packages))
     } else {
-        read_binary(bytes, &mut packages)
+        read_binary(bytes, wanted, &mut packages)
     };
     let (found, incomplete) = components(&packages, os_release);
+    for (package, component) in packages.list.iter().filter(|p| !p.is_key()).zip(&found) {
+        for (path, digest) in &package.files {
+            // Without a PURL nothing can be looked up for the owner.
+            let digest = digest.filter(|_| component.purl.is_some());
+            owners.add(path, digest, component.purl.as_deref().unwrap_or_default());
+        }
+    }
     let problem = read
         .err()
         .or(incomplete)
@@ -166,9 +186,16 @@ struct Package {
     module: Option<String>,
     requires: Vec<String>,
     provides: Vec<String>,
+    /// Those of its files whose package is wanted.
+    files: Vec<(String, Option<FileDigest>)>,
 }
 
 impl Package {
+    /// Whether this is a key that `rpm --import` stores as if it were a package.
+    fn is_key(&self) -> bool {
+        self.name == "gpg-pubkey"
+    }
+
     /// Estimate of the memory the package takes, with the component made of it.
     fn memory(&self) -> usize {
         const COMPONENT: usize = 1024;
@@ -181,6 +208,8 @@ impl Package {
         ];
         let text: usize = optional.into_iter().flatten().map(String::len).sum();
         let names = self.requires.iter().chain(&self.provides);
+        let files = self.files.iter().map(|(path, _)| path);
+        let names = names.chain(files);
         // The PURL is kept twice, and encoding may make a text three times as long.
         COMPONENT
             + 8 * (self.name.len() + self.version.len() + text)
@@ -243,14 +272,18 @@ fn read_manifest(text: &str, packages: &mut Packages) -> Result<(), String> {
     Ok(())
 }
 
-fn read_binary(bytes: &[u8], packages: &mut Packages) -> Result<(), String> {
+fn read_binary(bytes: &[u8], wanted: &WantedFiles, packages: &mut Packages) -> Result<(), String> {
     // Damaged references may name the same bytes many times, which a real database never does.
     let mut left = bytes.len();
     let mut add = |header: &[u8]| {
         left = left
             .checked_sub(header.len())
             .ok_or("its packages are larger than the database")?;
-        packages.add(parse_header(header)?)
+        let files = wanted_files(header, wanted).unwrap_or_default();
+        packages.add(Package {
+            files,
+            ..parse_header(header)?
+        })
     };
     if bytes.starts_with(b"SQLite format 3\0") {
         read_sqlite(bytes, MAX_SQLITE_TIME, &mut add)
@@ -586,7 +619,58 @@ fn parse_header(header: &[u8]) -> Result<Package, String> {
         module: string(MODULARITY_LABEL)?,
         requires: names(REQUIRE_NAME)?,
         provides: names(PROVIDE_NAME)?,
+        files: Vec::new(),
     })
+}
+
+/// The `wanted` files that a package header lists, with their digests: the names of the folders, and
+/// for each file its folder, its name and its digest. `None` when it lists none or is damaged.
+fn wanted_files(header: &[u8], wanted: &WantedFiles) -> Option<Vec<(String, Option<FileDigest>)>> {
+    const DIGESTS: u32 = 1035;
+    const DIR_INDEXES: u32 = 1116;
+    const BASE_NAMES: u32 = 1117;
+    const DIR_NAMES: u32 = 1118;
+    const INT32: u32 = 4;
+    const STRING_ARRAY: u32 = 8;
+    if wanted.is_empty() {
+        return None;
+    }
+    let index_end = (u32_be(header, 0)? as usize)
+        .checked_mul(16)?
+        .checked_add(8)?;
+    let index = header.get(8..index_end)?.as_chunks::<16>().0;
+    let value = |tag: u32, kind: u32| {
+        let entry = index.iter().find(|entry| u32_be(*entry, 0) == Some(tag))?;
+        let data = header[index_end..].get(u32_be(entry, 8)? as usize..)?;
+        (u32_be(entry, 4) == Some(kind)).then_some((data, u32_be(entry, 12)? as usize))
+    };
+    let texts = |tag: u32| {
+        let (data, count) = value(tag, STRING_ARRAY)?;
+        Some(data.split(|b| *b == 0).take(count))
+    };
+    let mut dirs = Vec::new();
+    for dir in texts(DIR_NAMES)? {
+        let dir = std::str::from_utf8(dir).ok();
+        let dir = dir.map(|dir| dir.trim_start_matches('/').trim_end_matches('/'));
+        dirs.push(dir.and_then(|dir| Some((dir, wanted.in_dir(dir)?))));
+    }
+    if dirs.iter().all(Option::is_none) {
+        return None;
+    }
+    let (places, _) = value(DIR_INDEXES, INT32)?;
+    let places = places.as_chunks::<4>().0.iter();
+    let mut out = Vec::new();
+    for ((name, digest), place) in texts(BASE_NAMES)?.zip(texts(DIGESTS)?).zip(places) {
+        let Some(Some((dir, names))) = dirs.get(u32::from_be_bytes(*place) as usize) else {
+            continue;
+        };
+        if let Ok(name) = std::str::from_utf8(name)
+            && names.contains(name)
+        {
+            out.push((format!("{dir}/{name}"), FileDigest::from_hex(digest)));
+        }
+    }
+    Some(out)
 }
 
 /// PURL namespace and `distro` qualifier of the distribution that `os_release` describes.
@@ -641,8 +725,7 @@ fn components(packages: &Packages, os_release: Option<&str>) -> (Vec<Component>,
     }
     let mut stanzas: Vec<RawOsStanza> = packages
         .iter()
-        // Keys that `rpm --import` stores as if they were packages.
-        .filter(|p| p.name != "gpg-pubkey")
+        .filter(|p| !p.is_key())
         .map(|p| {
             let purl = rpm_purl(p, distribution.as_ref(), &source_epochs);
             RawOsStanza {
@@ -747,6 +830,7 @@ pub(crate) mod tests {
     enum Value<'a> {
         Text(&'a [&'a str]),
         Number(u32),
+        Numbers(&'a [u32]),
     }
 
     fn header(values: &[(u32, Value)]) -> Vec<u8> {
@@ -764,6 +848,10 @@ pub(crate) mod tests {
                 Value::Number(number) => {
                     data.extend_from_slice(&number.to_be_bytes());
                     (4, 1)
+                }
+                Value::Numbers(numbers) => {
+                    data.extend(numbers.iter().flat_map(|number| number.to_be_bytes()));
+                    (4, numbers.len() as u32)
                 }
             };
             for field in [*tag, kind, offset, count] {
@@ -835,6 +923,61 @@ pub(crate) mod tests {
     /// `rpmdb.sqlite` with `glibc` and `openssl-libs` of Rocky Linux 9.
     pub(crate) fn rocky_database() -> Vec<u8> {
         sqlite_of(&headers())
+    }
+
+    /// `rpmdb.sqlite` with `python3-urllib3` 1.26.5-11.el9_9 of Red Hat, which lists the files of a
+    /// folder with these digests.
+    pub(crate) fn urllib3_database(dir: &str, files: &[(&str, &str)]) -> Vec<u8> {
+        use Value::{Numbers, Text};
+        let (names, digests): (Vec<&str>, Vec<&str>) = files.iter().copied().unzip();
+        let folder = format!("/{dir}/");
+        sqlite_of(&[header(&[
+            (1000, Text(&["python3-urllib3"])),
+            (1001, Text(&["1.26.5"])),
+            (1002, Text(&["11.el9_9"])),
+            (1011, Text(&["Red Hat, Inc."])),
+            (1022, Text(&["noarch"])),
+            (1035, Text(&digests)),
+            (1044, Text(&["python-urllib3-1.26.5-11.el9_9.src.rpm"])),
+            (1116, Numbers(&vec![1; files.len()])),
+            (1117, Text(&names)),
+            (1118, Text(&["/usr/share/doc/", &folder])),
+        ])])
+    }
+
+    #[test]
+    fn a_damaged_file_list_has_no_files() {
+        const DIR: &str = "usr/lib/a.dist-info";
+        let path = format!("{DIR}/METADATA");
+        let mut wanted = WantedFiles::default();
+        wanted.add(&path);
+        let of = |header: &[u8]| wanted_files(header, &wanted).unwrap_or_default();
+        let list = |names: &[&str], places: &[u32]| {
+            header(&[
+                (1035, Value::Text(&["", &"ab".repeat(32)])),
+                (1116, Value::Numbers(places)),
+                (1117, Value::Text(names)),
+                (1118, Value::Text(&["/etc/", "/usr/lib/a.dist-info/"])),
+            ])
+        };
+        let good = list(&["a", "METADATA"], &[0, 1]);
+        let digest = FileDigest::from_hex("ab".repeat(32).as_bytes());
+        assert!(digest.is_some());
+        assert_eq!(of(&good), [(path.clone(), digest)]);
+        // A ghost file has no digest, and the folder may be another or none.
+        assert_eq!(
+            of(&list(&["METADATA", "a"], &[1, 1])),
+            [(path.clone(), None)]
+        );
+        for places in [&[0, 0][..], &[0, 7], &[0, u32::MAX], &[0]] {
+            assert_eq!(of(&list(&["a", "METADATA"], places)), []);
+        }
+        for at in 0..good.len() {
+            let _ = of(&good[..at]);
+            let mut damaged = good.clone();
+            damaged[at] = 0xff;
+            let _ = of(&damaged);
+        }
     }
 
     fn ndb_of(headers: &[Vec<u8>]) -> Vec<u8> {

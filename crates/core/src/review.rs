@@ -57,12 +57,130 @@ fn package(component: &Component) -> String {
     }
 }
 
+/// The findings of each package, by project and package.
+#[derive(Default)]
+struct ById<'a>(BTreeMap<(&'a str, String), OfPackage<'a>>);
+
+/// The findings of one package, with their CVEs, and their positions by what they are found by. An
+/// advisory such as a USN can be merged into hundreds of them, so findings that name a CVE are only
+/// found by its name where the other one has no CVE.
+#[derive(Default)]
+struct OfPackage<'a> {
+    findings: Vec<(&'a VulnMatch, Vec<String>)>,
+    /// By their own ID and their CVEs.
+    by_problem: BTreeMap<String, Vec<usize>>,
+    /// By every name.
+    by_name: BTreeMap<String, Vec<usize>>,
+    /// The same for those without a CVE.
+    bare_by_name: BTreeMap<String, Vec<usize>>,
+}
+
+fn own_id(m: &VulnMatch) -> &str {
+    let id = m.osv_id.as_deref().or(m.cve_id.as_deref());
+    id.unwrap_or("unknown")
+}
+
+fn all_ids(m: &VulnMatch) -> BTreeSet<String> {
+    let merged = m.merged_advisories.iter().map(|other| other.id.clone());
+    let mut ids: BTreeSet<String> = match_cves(m).into_iter().collect();
+    ids.extend(merged.chain(m.aliases.iter().cloned()));
+    ids.insert(own_id(m).to_string());
+    ids
+}
+
+/// Whether two findings with different IDs, of which one names no CVE, stand for the same advisory.
+/// An advisory of a distribution that both only include does not count: it can cover many problems.
+fn share_a_name(a: &VulnMatch, b: &VulnMatch) -> bool {
+    let includes = |a: &VulnMatch, b: &VulnMatch| {
+        a.aliases
+            .iter()
+            .any(|id| id == own_id(b) || b.aliases.contains(id))
+            || a.merged_advisories
+                .iter()
+                .any(|other| other.id == own_id(b))
+    };
+    includes(a, b) || includes(b, a)
+}
+
+impl<'a> ById<'a> {
+    fn add(&mut self, project: &'a str, m: &'a VulnMatch) {
+        let package = (project, comparable_purl(&m.purl));
+        let known = self.0.entry(package).or_default();
+        let at = known.findings.len();
+        let cves = match_cves(m);
+        let problems: BTreeSet<&str> = cves.iter().map(String::as_str).chain([own_id(m)]).collect();
+        for id in problems {
+            let same = known.by_problem.entry(id.to_string()).or_default();
+            same.push(at);
+        }
+        for id in all_ids(m) {
+            if cves.is_empty() {
+                known.bare_by_name.entry(id.clone()).or_default().push(at);
+            }
+            known.by_name.entry(id).or_default().push(at);
+        }
+        known.findings.push((m, cves));
+    }
+
+    /// The findings here about the same problem as `m`, with their CVEs: those with its ID, or else
+    /// those that name one of its CVEs or, when one side names none, the same advisory.
+    fn related(&self, key: &Identity<'a>, m: &VulnMatch) -> Vec<&(&'a VulnMatch, Vec<String>)> {
+        let Some(known) = self.0.get(&(key.0, key.1.clone())) else {
+            return Vec::new();
+        };
+        let cves = match_cves(m);
+        let problems = cves.iter().map(String::as_str).chain([own_id(m)]);
+        let mut found: BTreeSet<usize> = problems
+            .filter_map(|id| known.by_problem.get(id))
+            .flatten()
+            .copied()
+            .collect();
+        let by_name = match cves.is_empty() {
+            true => &known.by_name,
+            false => &known.bare_by_name,
+        };
+        let names = all_ids(m);
+        let named: BTreeSet<usize> = names
+            .iter()
+            .filter_map(|id| by_name.get(id))
+            .flatten()
+            .copied()
+            .collect();
+        found.extend(
+            named
+                .into_iter()
+                .filter(|at| share_a_name(m, known.findings[*at].0)),
+        );
+        found.into_iter().map(|at| &known.findings[at]).collect()
+    }
+
+    /// Whether the findings here already say what `m` does, maybe under another ID. Each of its CVEs
+    /// has to be named.
+    fn covers(&self, key: &Identity<'a>, m: &VulnMatch) -> bool {
+        let related = self.related(key, m);
+        if related.iter().any(|(other, _)| own_id(other) == own_id(m)) {
+            return true;
+        }
+        if related.is_empty()
+            || m.is_malicious() && !related.iter().any(|(other, _)| other.is_malicious())
+        {
+            return false;
+        }
+        let named: BTreeSet<&String> = related.iter().flat_map(|(_, cves)| cves).collect();
+        related.iter().any(|(_, cves)| cves.is_empty())
+            || match_cves(m).iter().all(|cve| named.contains(cve))
+    }
+}
+
 #[derive(Default)]
 struct Index<'a> {
     components: BTreeSet<Identity<'a>>,
     /// With the package as the report spells it.
     licenses: BTreeMap<Identity<'a>, Key<'a>>,
     matches: BTreeMap<Identity<'a>, &'a VulnMatch>,
+    open: ById<'a>,
+    /// Open and triaged ones.
+    found: ById<'a>,
     triaged: Vec<(Identity<'a>, &'a VulnMatch)>,
     skipped: usize,
     unverified: usize,
@@ -83,10 +201,13 @@ impl<'a> Index<'a> {
             let version = c.version.as_deref().unwrap_or_default();
             self.components.insert((project, package, version));
         }
-        let key = |m: &'a VulnMatch| {
-            let id = m.osv_id.as_deref().or(m.cve_id.as_deref());
-            (project, comparable_purl(&m.purl), id.unwrap_or("unknown"))
-        };
+        let key = |m: &'a VulnMatch| (project, comparable_purl(&m.purl), own_id(m));
+        for m in &scan.matches {
+            self.open.add(project, m);
+        }
+        for m in scan.all_findings() {
+            self.found.add(project, m);
+        }
         self.matches
             .extend(scan.matches.iter().map(|m| (key(m), m)));
         self.triaged
@@ -149,16 +270,22 @@ fn was_exploited(before: &VulnMatch, cve: &str) -> bool {
         .any(|c| c.cve_id.eq_ignore_ascii_case(cve) && is_exploited(c))
 }
 
-/// Whether `now` is exploited in a way the baseline finding `before` was not, and by which of its
-/// CVEs. One advisory may cover several, and each can become exploited on its own.
+/// Whether `now` is exploited in a way the baseline findings `before` about the same problem were not,
+/// and by which of its CVEs. One advisory may cover several, and each can become exploited on its own.
 fn newly_exploited<'a>(
     now: &'a VulnMatch,
-    before: Option<&VulnMatch>,
+    before: &[&(&VulnMatch, Vec<String>)],
 ) -> Option<Vec<&'a CveStatus>> {
+    // An old report may not say which CVE of another advisory was the exploited one.
+    let before: Vec<_> = before
+        .iter()
+        .filter(|(b, cves)| own_id(b) == own_id(now) || !b.cves.is_empty() || cves.len() < 2)
+        .map(|(before, _)| *before)
+        .collect();
     let exploited: Vec<_> = now.cves.iter().filter(|c| is_exploited(c)).collect();
     if exploited.is_empty() {
         // A single CVE, or a flag that does not say which CVE it is about.
-        let known = before.is_some_and(|before| match &now.cve_id {
+        let known = before.iter().any(|before| match &now.cve_id {
             Some(cve) if now.cves.is_empty() => was_exploited(before, cve),
             _ => before.is_exploited(),
         });
@@ -166,7 +293,7 @@ fn newly_exploited<'a>(
     }
     let new: Vec<_> = exploited
         .into_iter()
-        .filter(|c| !before.is_some_and(|before| was_exploited(before, &c.cve_id)))
+        .filter(|c| !before.iter().any(|before| was_exploited(before, &c.cve_id)))
         .collect();
     (!new.is_empty()).then_some(new)
 }
@@ -211,14 +338,15 @@ pub struct Review<'a> {
     pub triaged: Vec<Finding<'a>>,
 }
 
-/// Compare by project, versioned PURL in its normalized spelling and OSV identifier (falling back to CVE).
+/// Compare by project, versioned PURL in its normalized spelling and OSV identifier (falling back to
+/// CVE). A finding whose CVEs the other report names under another identifier counts as the same one.
 pub fn review<'a>(current: &'a Report, base: Option<&'a Report>) -> Review<'a> {
     let now = Index::from_report(current);
     let old = base.map(Index::from_report).unwrap_or_default();
     let mut changes: Vec<_> = now
         .matches
         .iter()
-        .filter(|(k, _)| !old.matches.contains_key(*k))
+        .filter(|(key, m)| !old.open.covers(key, m))
         .map(|(key, m)| Finding::new(key, m))
         .collect();
     changes.sort_by_key(|row| !row.finding.is_exploited());
@@ -227,7 +355,7 @@ pub fn review<'a>(current: &'a Report, base: Option<&'a Report>) -> Review<'a> {
         .iter()
         .filter(|_| base.is_some())
         .filter_map(|(key, m)| {
-            let cves = newly_exploited(m, old.matches.get(key).copied())?;
+            let cves = newly_exploited(m, &old.open.related(key, m))?;
             Some(Finding {
                 newly_exploited_cves: cves,
                 ..Finding::new(key, m)
@@ -237,8 +365,7 @@ pub fn review<'a>(current: &'a Report, base: Option<&'a Report>) -> Review<'a> {
     let removed = old
         .matches
         .iter()
-        .filter(|(k, _)| !now.matches.contains_key(*k))
-        .filter(|(k, _)| !now.triaged.iter().any(|(triaged, _)| triaged == *k))
+        .filter(|(key, m)| !now.found.covers(key, m))
         .map(|(key, m)| Finding::new(key, m))
         .collect();
     let triaged = now
@@ -426,5 +553,99 @@ mod tests {
             review.added_licenses,
             [(".", "pkg:pypi/Zope.interface@5.0", "ZPL-2.1")]
         );
+    }
+
+    /// How many findings are new, newly exploited and removed.
+    fn counts(now: Value, before: Value) -> (usize, usize, usize) {
+        let (now, before) = (report(now), report(before));
+        let review = review(&now, Some(&before));
+        (
+            review.changes.len(),
+            review.newly_exploited.len(),
+            review.removed.len(),
+        )
+    }
+
+    fn row(id: &str, cves: &[&str], merged: &[&str]) -> Value {
+        let merged: Vec<Value> = merged.iter().map(|id| json!({"id": id})).collect();
+        json!({
+            "purl": "pkg:deb/debian/x@1", "osv_id": id, "cve_id": cves.first(), "upstream": cves,
+            "merged_advisories": merged,
+        })
+    }
+
+    #[test]
+    fn a_known_finding_under_another_id_is_not_new() {
+        // An older report has a row for each advisory.
+        let separate = json!([
+            row("PYSEC-1", &["CVE-2024-1"], &[]),
+            row("GHSA-1", &["CVE-2024-1"], &[])
+        ]);
+        let merged = json!([row("GHSA-1", &["CVE-2024-1"], &["PYSEC-1"])]);
+        assert_eq!(counts(merged.clone(), separate.clone()), (0, 0, 0));
+        assert_eq!(counts(separate, merged.clone()), (0, 0, 0));
+        assert_eq!(
+            counts(merged, json!([row("PYSEC-1", &["CVE-2024-1"], &[])])),
+            (0, 0, 0)
+        );
+
+        // The old report had only the advisory for both CVEs.
+        let dsa = json!([row("DSA-1", &["CVE-2024-1", "CVE-2024-2"], &[])]);
+        let one = row("DEBIAN-CVE-2024-1", &["CVE-2024-1"], &["DSA-1"]);
+        let two = row("DEBIAN-CVE-2024-2", &["CVE-2024-2"], &["DSA-1"]);
+        assert_eq!(counts(json!([one, two]), dsa.clone()), (0, 0, 0));
+        // Half of it is gone, or half of it is new.
+        assert_eq!(counts(json!([one]), dsa.clone()), (0, 0, 1));
+        assert_eq!(counts(dsa, json!([one])), (1, 0, 0));
+        // An advisory they share does not make a different CVE known.
+        assert_eq!(counts(json!([two]), json!([one])), (1, 0, 1));
+
+        // Without a CVE, the names count.
+        let bare = |id: &str, aliases: &[&str]| json!({"purl": "pkg:cargo/x@1", "osv_id": id, "aliases": aliases});
+        let known = json!([bare("RUSTSEC-1", &["GHSA-1"])]);
+        assert_eq!(
+            counts(json!([bare("GHSA-1", &[])]), known.clone()),
+            (0, 0, 0)
+        );
+        assert_eq!(counts(json!([bare("GHSA-2", &[])]), known), (1, 0, 1));
+    }
+
+    #[test]
+    fn many_findings_that_share_advisories_are_compared_quickly() {
+        let notices: Vec<String> = (0..60).map(|n| format!("USN-{n}")).collect();
+        let notices: Vec<&str> = notices.iter().map(String::as_str).collect();
+        let rows: Vec<Value> = (0..2000)
+            .map(|n| {
+                let cve = format!("CVE-2024-{n}");
+                row(&format!("UBUNTU-{cve}"), &[&cve], &notices)
+            })
+            .collect();
+        let report = report(json!(rows));
+        let index = Index::from_report(&report);
+        // Every finding of the package shares its notices, but only one is about the same CVE.
+        let compared: usize = index
+            .matches
+            .iter()
+            .map(|(key, m)| index.open.related(key, m).len())
+            .sum();
+        assert_eq!(compared, 2000);
+        let start = std::time::Instant::now();
+        assert!(review(&report, Some(&report)).changes.is_empty());
+        assert!(start.elapsed().as_secs() < 30, "{:?}", start.elapsed());
+    }
+
+    #[test]
+    fn malware_and_exploitation_are_new_under_another_id() {
+        let known = json!([row("GHSA-1", &["CVE-2024-1"], &[])]);
+        let mut malware = row("MAL-1", &["CVE-2024-1"], &["GHSA-1"]);
+        assert_eq!(counts(json!([malware]), known.clone()).0, 1);
+        malware["in_kev"] = json!(true);
+        assert_eq!(counts(json!([malware]), known).1, 1);
+        // The old report says that one of two CVEs is exploited, but not which.
+        let mut dsa = row("DSA-1", &["CVE-2024-1", "CVE-2024-2"], &[]);
+        dsa["in_kev"] = json!(true);
+        let mut two = row("DEBIAN-CVE-2024-2", &["CVE-2024-2"], &["DSA-1"]);
+        two["in_kev"] = json!(true);
+        assert_eq!(counts(json!([two]), json!([dsa])), (0, 1, 1));
     }
 }

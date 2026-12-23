@@ -10,6 +10,9 @@ use ureq::tls::{RootCerts, TlsConfig};
 /// Default timeout for API requests (10 seconds).
 pub const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How long a server may take to start its answer. Without it a silent one would block a scan.
+const RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
+
 static CRYPTO_PROVIDER_INIT: Once = Once::new();
 
 #[allow(deprecated)]
@@ -41,6 +44,7 @@ pub fn build_agent(timeout: Duration) -> ureq::Agent {
         .build();
     ureq::Agent::config_builder()
         .timeout_connect(Some(HTTP_TIMEOUT))
+        .timeout_recv_response(Some(RESPONSE_TIMEOUT))
         .timeout_recv_body(Some(timeout))
         .timeout_send_body(Some(HTTP_TIMEOUT))
         .user_agent(user_agent())
@@ -160,6 +164,12 @@ mod tests {
         let agent = build_agent(HTTP_TIMEOUT);
         assert!(agent.config().max_idle_connections() >= concurrency());
         assert!(agent.config().max_idle_connections_per_host() >= concurrency());
+    }
+
+    #[test]
+    fn a_silent_server_does_not_block_forever() {
+        let timeouts = build_agent(HTTP_TIMEOUT).config().timeouts();
+        assert_eq!(timeouts.recv_response, Some(RESPONSE_TIMEOUT));
     }
 
     #[test]

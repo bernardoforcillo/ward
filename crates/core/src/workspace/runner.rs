@@ -8,12 +8,10 @@ use jiff::Timestamp;
 use crate::ScanOptions;
 use crate::cache::Cache;
 use crate::error::Result;
-use crate::models::{EnrichProvider, SbomDocument, UnreadInput};
+use crate::models::{SbomDocument, UnreadInput};
 use crate::paths::expand_tilde;
 use crate::pipeline::{ScanPipeline, partition_components};
-use crate::providers::{
-    CisaKevProvider, EpssEnricher, EuvdEnricher, NvdEnricher, OsvAdvisoryProvider, SbomProvider,
-};
+use crate::providers::{CisaKevProvider, OsvAdvisoryProvider, SbomProvider};
 use crate::sbom::NativeSbomScanner;
 use crate::sbom::native::{ScanContext, input_label};
 use crate::workspace::discover::discover_workspace_scoped;
@@ -52,9 +50,7 @@ pub fn scan_projects(
     let advisory_provider = OsvAdvisoryProvider::new(cache);
     // One instance each for all projects: they remember what was loaded or looked up.
     let kev_provider = CisaKevProvider::new(cache, false);
-    let nvd_enricher = NvdEnricher::default();
-    let epss_enricher = EpssEnricher::default();
-    let euvd_enricher = EuvdEnricher::new(cache);
+    let enrichers = opts.enrichers(cache);
 
     // Phase 1: read every project's lockfiles in parallel. Lockfiles are attributed to their
     // owning project by excluding nested project directories, so nothing is counted twice.
@@ -125,18 +121,8 @@ pub fn scan_projects(
         let sbom_provider = PrecomputedSbomProvider { document };
 
         let mut pipeline = ScanPipeline::new(&sbom_provider, &advisory_provider, &kev_provider);
-        for provider in [
-            EnrichProvider::Epss,
-            EnrichProvider::Euvd,
-            EnrichProvider::Nvd,
-        ] {
-            if opts.enrich.contains(&provider) {
-                pipeline = match provider {
-                    EnrichProvider::Epss => pipeline.with_enricher(&epss_enricher),
-                    EnrichProvider::Euvd => pipeline.with_enricher(&euvd_enricher),
-                    EnrichProvider::Nvd => pipeline.with_enricher(&nvd_enricher),
-                };
-            }
+        for enricher in &enrichers {
+            pipeline = pipeline.with_enricher(enricher.as_ref());
         }
 
         let target_str = project.path.to_string_lossy().to_string();

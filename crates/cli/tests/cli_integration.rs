@@ -1811,7 +1811,54 @@ fn a_known_malicious_package_fails_the_default_threshold() {
         }
         let out = command.output().expect("run scan");
         assert_eq!(out.status.code(), Some(code), "{threshold:?}");
-        assert!(String::from_utf8_lossy(&out.stdout).contains("CRITICAL"));
+        let (stdout, stderr) = (
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+        assert!(stdout.contains("CRITICAL"));
+        // In the header and in the line that ends the scan.
+        let named = "1 known malicious package (evil 1.0.0, MAL-2024-1)";
+        assert_eq!(stdout.matches(named).count(), 2, "{stdout}");
+        let failure = format!("--fail-on {}: {named}.", threshold.unwrap_or("kev"));
+        assert_eq!(stderr.contains(&failure), code == 1, "{stderr}");
+    }
+    let markdown = ward_in(dir.path(), &["report", "--format", "markdown"]);
+    let markdown = String::from_utf8_lossy(&markdown.stdout);
+    assert!(markdown.contains("**Malicious packages: 1**"), "{markdown}");
+}
+
+/// Every write to `/dev/full` fails as on a full disk.
+#[cfg(target_os = "linux")]
+#[test]
+fn output_that_cannot_be_written_exits_2() {
+    let dir = tempdir().expect("tempdir");
+    vulnerable_workspace(dir.path());
+    let run = |args: &[&str]| {
+        let full = fs::OpenOptions::new().write(true).open("/dev/full");
+        let mut command = Command::new(ward_bin());
+        command
+            .env("WARD_HOME", dir.path())
+            .current_dir(dir.path())
+            .args(args)
+            .stdout(full.expect("/dev/full"));
+        command.output().expect("run ward")
+    };
+    for target in ["mono", "mono/a"] {
+        for args in [
+            &["scan", target, "--fail-on", "none"][..],
+            &["scan", target, "--quiet", "--format", "json"],
+            &["report"],
+            &["report", "--quiet"],
+            &["report", "--format", "json"],
+        ] {
+            let out = run(args);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(2), "{args:?}: {stderr}");
+            assert!(stderr.contains("No space left"), "{args:?}: {stderr}");
+        }
+        // Prints no table, so that nothing is lost: the exit code is that of the gate.
+        let quiet = run(&["scan", target, "--quiet"]);
+        assert_eq!(quiet.status.code(), Some(1));
     }
 }
 
@@ -2395,8 +2442,12 @@ fn a_finding_that_is_only_partly_scored_is_warned_about() {
     let record = |score| ward_core::euvd::EuvdRecord {
         euvd_id: "EUVD-1".to_string(),
         exploited: false,
+        exploited_since: None,
         epss: None,
-        base_score: score,
+        scores: ward_core::nvd::CvssScores {
+            v3: score,
+            ..Default::default()
+        },
     };
     cache
         .save_euvd("CVE-2024-0011", Some(&record(Some(3.1))))
@@ -2417,7 +2468,7 @@ fn a_finding_that_is_only_partly_scored_is_warned_about() {
         let (code, stdout, stderr) = scan(&home, &sbom, &args);
         assert_eq!(code, Some(expected), "{stdout}{stderr}");
         assert_eq!(
-            stderr.contains("1 finding(s) cover CVEs without a known score"),
+            stderr.contains("1 finding(s) cover CVEs whose CVSS v3 or v4 score is missing"),
             score.is_none(),
             "{stderr}"
         );
@@ -3068,7 +3119,8 @@ fn a_reader_that_leaves_changes_neither_the_result_nor_the_exit_code() {
     let first = ["scan", "mono", "--format", "json", "--output", "scan.json"];
     assert_eq!(ward_in(dir.path(), &first).status.code(), Some(1));
     let gate = [&["scan", "mono"][..], &["--fail-on", "none"]].concat();
-    let cases: [(&[&str], i32); 9] = [
+    let cases: [(&[&str], i32); 10] = [
+        (&["report"], 0),
         (&["scan", "mono"], 1),
         (&["scan", "mono/a"], 1),
         (&["scan", "mono", "--format", "json"], 1),

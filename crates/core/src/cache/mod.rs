@@ -4,6 +4,7 @@ mod euvd;
 mod hashes;
 mod kev;
 mod licenses;
+mod nvd;
 mod osv;
 mod scans;
 
@@ -21,8 +22,11 @@ pub const OSV_TTL_HOURS: i64 = 12;
 /// Time-to-live for cached ENISA EUVD lookups (24 hours).
 pub const EUVD_TTL_HOURS: i64 = 24;
 
+/// Time-to-live for cached NVD scores (24 hours).
+pub const NVD_TTL_HOURS: i64 = 24;
+
 /// Version of the cached content, stored as SQLite `user_version`.
-const CACHE_VERSION: i64 = 2;
+const CACHE_VERSION: i64 = 3;
 
 /// Local SQLite cache for CISA KEV, OSV advisories, and scan history.
 pub struct Cache {
@@ -68,6 +72,8 @@ impl Cache {
     /// and an empty KEV catalog could have replaced a good one.
     /// Version 2: RPM packages were looked up by PURL, for which OSV has no Rocky Linux advisories
     /// and those of other distributions only under the source package.
+    /// Version 3: Go modules with an upper-case letter were looked up by PURL only, which finds nothing
+    /// for most of them.
     fn migrate(&self) -> Result<()> {
         let db = |e: rusqlite::Error| WardError::Cache(e.to_string());
         let version: i64 = self
@@ -114,10 +120,18 @@ impl Cache {
                     fetched_at TEXT NOT NULL,
                     vuln_json TEXT NOT NULL
                 );
-                CREATE TABLE IF NOT EXISTS euvd_cache (
+                -- Rows of versions that missed the exploitation flag and misread scores. A new
+                -- table also keeps out what such a version writes into a shared cache later.
+                DROP TABLE IF EXISTS euvd_cache;
+                CREATE TABLE IF NOT EXISTS euvd_records (
                     cve_id TEXT PRIMARY KEY,
                     fetched_at TEXT NOT NULL,
                     record_json TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS nvd_cache (
+                    cve_id TEXT PRIMARY KEY,
+                    fetched_at TEXT NOT NULL,
+                    scores_json TEXT NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS artifact_hashes (
                     purl TEXT PRIMARY KEY,
@@ -151,13 +165,46 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn euvd_rows_of_older_versions_are_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cache.db");
+        let cache = Cache::open(&path).unwrap();
+        cache
+            .conn
+            .execute_batch(
+                r#"CREATE TABLE euvd_cache (cve_id TEXT PRIMARY KEY, fetched_at TEXT NOT NULL,
+                       record_json TEXT NOT NULL);
+                   INSERT INTO euvd_cache VALUES ('CVE-2026-40478', '2999-01-01T00:00:00Z',
+                       '{"euvd_id":"EUVD-2026-23573","exploited":false,"epss":1.23,"base_score":9.1}');"#,
+            )
+            .unwrap();
+        drop(cache);
+        let cache = Cache::open(&path).unwrap();
+        assert!(
+            cache
+                .get_euvd_with_meta("CVE-2026-40478", true)
+                .unwrap()
+                .is_none()
+        );
+        let tables: i64 = cache
+            .conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE name = 'euvd_cache'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(tables, 0);
+    }
+
+    #[test]
     fn upgrading_drops_incomplete_advisories_and_an_empty_kev_catalog() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("cache.db");
         let purl = "pkg:deb/debian/liblog4j2-java@2.0";
         let good = json!({"vulnerabilities": [{"cveID": "CVE-2021-44228"}]});
         let empty = json!({"vulnerabilities": null});
-        for (version, catalog, kept) in [(0, &good, true), (0, &empty, false), (1, &good, true)] {
+        for (version, catalog, kept) in [(0, &good, true), (0, &empty, false), (2, &good, true)] {
             let cache = Cache::open(&path).unwrap();
             cache.save_osv(purl, &[]).unwrap();
             cache.save_kev_catalog(catalog).unwrap();

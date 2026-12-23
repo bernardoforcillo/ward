@@ -28,6 +28,7 @@ pub mod julia;
 pub(crate) mod msbuild;
 pub mod opkg;
 pub mod os_packages;
+pub(crate) mod owners;
 pub mod perl;
 pub mod platformio;
 pub mod python;

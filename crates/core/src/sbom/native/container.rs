@@ -30,7 +30,9 @@ use sha2::{Digest as _, Sha256, Sha512};
 
 use crate::error::{Result, WardError};
 use crate::http::{self, HTTP_TIMEOUT};
-use crate::models::{Component, SbomDocument, SbomMetadata, SbomTool, UnreadInput};
+use crate::models::{
+    Component, DISTRIBUTION_PACKAGE_PROP, SbomDocument, SbomMetadata, SbomTool, UnreadInput,
+};
 use crate::sbom::native::binaries::{
     go_buildinfo_blob_from_reader, inspect_binary_bytes, is_executable_magic,
 };
@@ -46,6 +48,7 @@ use crate::sbom::native::os_packages::{
     detect_os_distro, os_release_value, parse_apk_installed_for_release,
     parse_dpkg_status_for_release,
 };
+use crate::sbom::native::owners::{self, Content, FileDigest, Owners, WantedFiles};
 use crate::sbom::native::python::{RequirementsTxtParser, is_prose};
 use crate::sbom::native::rpm;
 use crate::sbom::native::util::{EdgeBudget, encode_hex, label_stubs, resolve_components};
@@ -494,6 +497,9 @@ fn is_interesting_os_file(path: &str) -> bool {
         || path == "var/lib/dpkg/status"
         || path.starts_with("var/lib/dpkg/status.d/")
         || path == "lib/apk/db/installed"
+        || matches!(path, owners::APK_REPOSITORIES | owners::APK_WORLD)
+        || owners::md5sums_package(path).is_some()
+        || owners::is_installer(path)
 }
 
 fn is_candidate_binary_path(path: &str) -> bool {
@@ -659,6 +665,31 @@ fn parse_whiteout(path: &str) -> Option<Whiteout> {
         },
         opaque: false,
     })
+}
+
+/// Property with the SHA-256 of the executable or archive that a list of components was found in, on
+/// the first of them. It does not leave this module.
+const FILE_DIGEST_PROP: &str = "ward:file:sha256";
+
+fn record_file_digest(components: &mut [Component], digest: impl AsRef<[u8]>) {
+    if let Some(first) = components.first_mut() {
+        let digest = encode_hex(digest.as_ref());
+        first.properties.insert(FILE_DIGEST_PROP.into(), digest);
+    }
+}
+
+/// Reader that hashes what is read through it.
+struct HashingReader<R> {
+    inner: R,
+    hasher: Sha256,
+}
+
+impl<R: Read> Read for HashingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.hasher.update(&buf[..n]);
+        Ok(n)
+    }
 }
 
 /// Content of a layer file that matters for the SBOM.
@@ -862,7 +893,10 @@ fn read_layer_archive(
         // The file list of a ZIP archive is at its end.
         let mut bytes = Vec::new();
         entry.read_to_end(&mut bytes)?;
-        read_archive(&mut io::Cursor::new(bytes), path, &budget.archives)
+        let digest = Sha256::digest(&bytes);
+        let mut archive = read_archive(&mut io::Cursor::new(bytes), path, &budget.archives);
+        record_file_digest(&mut archive.components, digest);
+        archive
     };
     budget.retain("", archive_size(&archive))?;
     Ok(LayerFile::Archive(archive))
@@ -954,15 +988,27 @@ fn read_layer_file(
         )));
     }
     let mut reader = head.as_slice().chain(entry);
-    // Large (typically Go) binaries are streamed for a compact BuildInfo summary.
-    let bytes = if size <= MAX_BINARY_FILE_BYTES {
+    let mut components;
+    if size <= MAX_BINARY_FILE_BYTES {
         let mut bytes = Vec::new();
         reader.read_to_end(&mut bytes)?;
-        Some(bytes)
+        components = inspect_binary_bytes(&bytes);
+        if !components.is_empty() {
+            record_file_digest(&mut components, Sha256::digest(&bytes));
+        }
     } else {
-        go_buildinfo_blob_from_reader(reader)?
-    };
-    let components = bytes.map_or_else(Vec::new, |b| inspect_binary_bytes(&b));
+        // Large (typically Go) binaries are streamed for a compact BuildInfo summary.
+        let mut reader = HashingReader {
+            inner: reader,
+            hasher: Sha256::new(),
+        };
+        let summary = go_buildinfo_blob_from_reader(&mut reader)?;
+        components = summary.map_or_else(Vec::new, |b| inspect_binary_bytes(&b));
+        if !components.is_empty() {
+            io::copy(&mut reader, &mut io::sink())?;
+            record_file_digest(&mut components, reader.hasher.finalize());
+        }
+    }
     budget.retain("", components_size(&components))?;
     Ok(Some(LayerFile::Binary(components)))
 }
@@ -1055,6 +1101,122 @@ pub fn split_image_name_version(raw: &str) -> (String, Option<String>) {
     (trimmed.to_string(), None)
 }
 
+/// Finds the distribution packages that installed the language packages of an image.
+struct Ownership<'a> {
+    wanted: WantedFiles<'a>,
+    owners: Owners,
+    /// Where the components of each file start in the list of all.
+    starts: Vec<(&'a str, usize)>,
+    /// Whether every package of `apk` is one of Alpine Linux.
+    is_plain_alpine: bool,
+}
+
+impl<'a> Ownership<'a> {
+    fn of_files(files: &BTreeMap<&'a str, &'a LayerFile>, release: Option<&str>) -> Self {
+        let mut wanted = WantedFiles::default();
+        for (path, file) in files {
+            let holds_packages = match file {
+                LayerFile::Text(_) => installed_kind(path).is_some() || owners::is_installer(path),
+                LayerFile::Binary(components) => !components.is_empty(),
+                LayerFile::Archive(archive) => !archive.components.is_empty(),
+                LayerFile::Unsupported | LayerFile::Link { .. } => false,
+            };
+            if holds_packages {
+                wanted.add(path);
+            }
+        }
+        let text = |path: &str| match files.get(path) {
+            Some(LayerFile::Text(bytes)) => std::str::from_utf8(bytes).ok(),
+            _ => None,
+        };
+        let (repositories, world) = (text(owners::APK_REPOSITORIES), text(owners::APK_WORLD));
+        Self {
+            wanted,
+            owners: Owners::default(),
+            starts: Vec::new(),
+            is_plain_alpine: release
+                .is_some_and(|release| owners::is_plain_alpine(release, repositories, world)),
+        }
+    }
+
+    /// Whether the file at `path` only matters here.
+    fn reads(path: &str) -> bool {
+        matches!(path, owners::APK_REPOSITORIES | owners::APK_WORLD)
+            || owners::md5sums_package(path).is_some()
+            || owners::is_installer(path)
+    }
+
+    fn start(&mut self, path: &'a str, at: usize) {
+        self.starts.push((path, at));
+    }
+
+    /// Record on the components found in a file of a distribution package which one that is.
+    fn assign(mut self, files: &BTreeMap<&str, &LayerFile>, components: &mut [Component]) {
+        for component in components.iter_mut() {
+            component.properties.remove(FILE_DIGEST_PROP);
+        }
+        if self.wanted.is_empty() {
+            return;
+        }
+        let mut packages: HashMap<&str, Vec<&str>> = HashMap::new();
+        for component in components.iter() {
+            if let Some(purl) = component.purl.as_deref()
+                && (purl.starts_with("pkg:deb/") || purl.starts_with("pkg:apk/"))
+            {
+                packages.entry(&component.name).or_default().push(purl);
+            }
+        }
+        for (path, file) in files {
+            let LayerFile::Text(bytes) = file else {
+                continue;
+            };
+            let text = || String::from_utf8_lossy(bytes);
+            if let Some(name) = owners::md5sums_package(path) {
+                self.owners
+                    .add_md5sums(name, &text(), &packages, &self.wanted);
+            } else if *path == "lib/apk/db/installed" && self.is_plain_alpine {
+                self.owners.add_apk(&text(), &packages, &self.wanted);
+            }
+        }
+        let owner_of = |path: &str| match files.get(path)? {
+            LayerFile::Text(bytes) => self.owners.of(path, Content::Bytes(bytes)),
+            LayerFile::Binary(found) => self.owner_by_digest(path, found),
+            LayerFile::Archive(archive) => self.owner_by_digest(path, &archive.components),
+            LayerFile::Unsupported | LayerFile::Link { .. } => None,
+        };
+        let mut found = Vec::new();
+        for (i, (path, start)) in self.starts.iter().enumerate() {
+            let end = self
+                .starts
+                .get(i + 1)
+                .map_or(components.len(), |next| next.1);
+            let Some(owner) = owner_of(path) else {
+                continue;
+            };
+            let installer = owners::installer_of(path).filter(|p| files.contains_key(p.as_str()));
+            if installer.is_none_or(|file| owner_of(&file) == Some(owner)) {
+                found.push((*start..end, owner.to_string()));
+            }
+        }
+        if found.is_empty() {
+            return;
+        }
+        for (range, owner) in found {
+            for component in &mut components[range] {
+                let property = DISTRIBUTION_PACKAGE_PROP.to_string();
+                component.properties.insert(property, owner.clone());
+            }
+        }
+        owners::keep_certain(components);
+    }
+
+    fn owner_by_digest(&self, path: &str, components: &[Component]) -> Option<&str> {
+        let digest = components.first()?.properties.get(FILE_DIGEST_PROP)?;
+        let digest = FileDigest::from_hex(digest.as_bytes())?;
+        self.owners.of(path, Content::Digest(digest))
+    }
+}
+
 fn analyze_layer_files(
     image_name: &str,
     image_version: Option<&str>,
@@ -1088,8 +1250,10 @@ fn analyze_layer_files(
     let mut prose: Vec<String> = Vec::new();
     // Ecosystems locked by a file directly inside each directory.
     let mut locked: HashSet<(&str, &str)> = HashSet::new();
+    let mut ownership = Ownership::of_files(files, release.as_deref());
 
     for (path, file) in files {
+        ownership.start(path, raw_components.len());
         let bytes = match file {
             LayerFile::Binary(components) => {
                 raw_components.extend(components.iter().cloned());
@@ -1127,7 +1291,7 @@ fn analyze_layer_files(
             LayerFile::Text(bytes) => bytes,
         };
         // Read below, for the packages that are installed.
-        if debian_copyright::package_of(path).is_some() {
+        if debian_copyright::package_of(path).is_some() || Ownership::reads(path) {
             continue;
         }
         if rpm::is_write_ahead_log(path) {
@@ -1139,7 +1303,12 @@ fn analyze_layer_files(
         if let Some(root) = rpm::database_root(path) {
             if !bytes.is_empty() {
                 let os_release = os_release_text.filter(|_| root.is_empty());
-                let (found, problem) = rpm::read_database(path, bytes, os_release);
+                let (found, problem) = if root.is_empty() {
+                    let (wanted, owners) = (&ownership.wanted, &mut ownership.owners);
+                    rpm::read_database_with_files(path, bytes, os_release, wanted, owners)
+                } else {
+                    rpm::read_database(path, bytes, os_release)
+                };
                 if let Some(reason) = problem.or_else(|| find_undecodable(&found)) {
                     unread_inputs.push(UnreadInput::new(path, &reason));
                 }
@@ -1259,6 +1428,7 @@ fn analyze_layer_files(
         }
     }
 
+    ownership.assign(files, &mut raw_components);
     let (mut components, unread_stubs) = resolve_components(raw_components, edges);
     unread_inputs.extend(unread_stubs);
     let problem = debian_copyright::add_licenses(&mut components, |package| {
@@ -3037,6 +3207,89 @@ mod tests {
     }
 
     #[test]
+    fn language_packages_name_the_distribution_package_that_installed_them() {
+        const SITE: &str = "usr/lib/python3.9/site-packages";
+        const RHEL: &[u8] = b"ID=\"rhel\"\nVERSION_ID=\"9.9\"\n";
+        const OWNER: &str = "pkg:rpm/redhat/python3-urllib3@1.26.5-11.el9_9?arch=noarch&distro=rhel-9.9&upstream=python-urllib3";
+        const METADATA: &[u8] = b"Name: urllib3\nVersion: 1.26.5\n\n";
+        let owner = |layers: &[&[(&str, &[u8])]]| -> Option<String> {
+            let mut registry = FakeRegistry::default();
+            let layers: Vec<Value> = layers.iter().map(|l| registry.put(tar_of(l))).collect();
+            let manifest = registry.put(json!({ "layers": layers }).to_string().into_bytes());
+            let doc = registry.scan(manifest["digest"].as_str().expect("digest"));
+            let doc = doc.expect("scan");
+            let mut found = doc.components.iter().filter(|c| c.name == "urllib3");
+            let component = found.next().expect("urllib3");
+            assert_eq!(found.count(), 0);
+            assert!(!component.properties.contains_key(FILE_DIGEST_PROP));
+            component.properties.get(DISTRIBUTION_PACKAGE_PROP).cloned()
+        };
+        let some = |purl: &str| Some(purl.to_string());
+
+        let info = format!("{SITE}/urllib3-1.26.5.dist-info");
+        let metadata = format!("{info}/METADATA");
+        let installer = format!("{info}/INSTALLER");
+        let (metadata, installer) = (metadata.as_str(), installer.as_str());
+        let digests = [sha256(METADATA), sha256(b"rpm")];
+        let digests = digests.map(|d| d.strip_prefix("sha256:").unwrap_or(&d).to_string());
+        let listed = [
+            ("METADATA", digests[0].as_str()),
+            ("INSTALLER", digests[1].as_str()),
+        ];
+        let database = rpm::tests::urllib3_database(&info, &listed);
+        let base: &[(&str, &[u8])] = &[
+            ("etc/os-release", RHEL),
+            ("usr/lib/sysimage/rpm/rpmdb.sqlite", &database),
+            (metadata, METADATA),
+            (installer, b"rpm"),
+        ];
+        assert_eq!(owner(&[base]), some(OWNER));
+        // Replaced, installed again by pip with the same metadata, and a second copy of pip's own.
+        let changed: &[u8] = b"Name: urllib3\nVersion: 1.26.5\nLicense: MIT\n\n";
+        let copy = "opt/venv/lib/python3.9/site-packages/urllib3-1.26.5.dist-info/METADATA";
+        for later in [(metadata, changed), (installer, b"pip"), (copy, METADATA)] {
+            assert_eq!(owner(&[base, &[later]]), None, "{}", later.0);
+        }
+
+        // The digests are the MD5 and the SHA-1 of the metadata.
+        let status: &[u8] = b"Package: python3-urllib3\nStatus: install ok installed\nMaintainer: Debian Python Team <team+python@tracker.debian.org>\nArchitecture: all\nSource: python-urllib3\nVersion: 1.26.12-1+deb12u1\n";
+        let deb = "pkg:deb/debian/python3-urllib3@1.26.12-1+deb12u1?arch=all&distro=debian-12&upstream=python-urllib3";
+        let sums = format!("b3933bba4cd9d53d19cad1c9fca54a35  {metadata}\n");
+        for database in ["var/lib/dpkg/info", "var/lib/dpkg/status.d"] {
+            let image: &[(&str, &[u8])] = &[
+                ("etc/os-release", b"ID=debian\nVERSION_ID=12\n"),
+                ("var/lib/dpkg/status", status),
+                (
+                    &format!("{database}/python3-urllib3.md5sums"),
+                    sums.as_bytes(),
+                ),
+                (metadata, METADATA),
+            ];
+            assert_eq!(owner(&[image]), some(deb));
+            assert_eq!(owner(&[image, &[(metadata, changed)]]), None);
+        }
+
+        let apk = format!(
+            "P:py3-urllib3\nV:1.26.18-r1\nA:noarch\nF:{info}\nR:METADATA\nZ:Q1mqOIvgUnSgKk1J6Pn9/rq5a8Xfc=\n"
+        );
+        let image = |repository: &str| -> Option<String> {
+            owner(&[&[
+                ("etc/os-release", b"ID=alpine\nVERSION_ID=3.20.3\n"),
+                ("lib/apk/db/installed", apk.as_bytes()),
+                ("etc/apk/world", b"py3-urllib3\n"),
+                ("etc/apk/repositories", repository.as_bytes()),
+                (metadata, METADATA),
+            ]])
+        };
+        let purl = "pkg:apk/alpine/py3-urllib3@1.26.18-r1?arch=noarch&distro=alpine-3.20.3";
+        assert_eq!(
+            image("https://dl-cdn.alpinelinux.org/alpine/v3.20/main\n"),
+            some(purl)
+        );
+        assert_eq!(image("https://example.org/v3.20/main\n"), None);
+    }
+
+    #[test]
     fn hard_links_to_symlinks_are_ignored_like_symlinks() {
         let mut layer = tar::Builder::new(Vec::new());
         append(&mut layer, "app/requirements.txt", b"flask==3.0.0\n");
@@ -3363,6 +3616,30 @@ mod tests {
             let unmapped = &doc.components[0].properties["ward:debian:unmapped_licenses"];
             assert_eq!(unmapped, "custom");
             assert_eq!(doc.unread_inputs, []);
+        }
+    }
+
+    #[test]
+    fn the_libraries_of_an_archive_name_the_rpm_package_that_installed_it() {
+        let jar = library();
+        let digest = sha256(&jar);
+        let digest = digest.strip_prefix("sha256:").unwrap_or(&digest);
+        for (listed, is_owned) in [(digest, true), (&"0".repeat(64), false)] {
+            let files = [("log4j.jar", listed), ("other", digest)];
+            let database = rpm::tests::urllib3_database("usr/share/java", &files);
+            let layer = tar_of(&[
+                ("etc/os-release", b"ID=rhel\nVERSION_ID=9.9\n"),
+                ("usr/lib/sysimage/rpm/rpmdb.sqlite", &database),
+                ("usr/share/java/log4j.jar", &jar),
+            ]);
+            let doc = scan_docker(&docker_archive_of(&layer)).expect("scan");
+            let mut found = doc.components.iter().filter(|c| {
+                let purl = c.purl.as_deref().unwrap_or_default();
+                purl.starts_with("pkg:maven/")
+            });
+            let library = found.next().expect("library");
+            let owner = library.properties.get(DISTRIBUTION_PACKAGE_PROP);
+            assert_eq!(owner.is_some(), is_owned);
         }
     }
 

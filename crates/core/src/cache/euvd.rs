@@ -32,7 +32,7 @@ impl Cache {
         let row: Option<(String, String)> = self
             .conn
             .query_row(
-                "SELECT fetched_at, record_json FROM euvd_cache WHERE cve_id = ?1",
+                "SELECT fetched_at, record_json FROM euvd_records WHERE cve_id = ?1",
                 params![key],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
@@ -81,7 +81,7 @@ impl Cache {
         let serialized = serde_json::to_string(&record)?;
         self.conn
             .execute(
-                "INSERT INTO euvd_cache (cve_id, fetched_at, record_json)
+                "INSERT INTO euvd_records (cve_id, fetched_at, record_json)
                  VALUES (?1, ?2, ?3)
                  ON CONFLICT(cve_id) DO UPDATE SET fetched_at = excluded.fetched_at,
                                                    record_json = excluded.record_json",

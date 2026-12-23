@@ -11,8 +11,11 @@ use crate::cache::Cache;
 use crate::error::{Result, WardError};
 use crate::http::{self, HTTP_TIMEOUT};
 use crate::kev::extract_cves;
+use crate::matcher::rate_from_cves;
+use crate::models::VulnMatch;
+use crate::providers::match_cves;
 use crate::sbom::purl::{
-    OsSourcePackage, is_os_package_without_release, os_source_package, rpm_lookups,
+    OsSourcePackage, is_os_package_without_release, os_source_package, percent_decode, rpm_lookups,
 };
 
 /// OSV batch query endpoint.
@@ -119,19 +122,127 @@ impl Advisories {
     }
 }
 
+/// What OSV answers to the request for one record.
+enum Record {
+    Found(Value),
+    /// OSV has no record with this ID.
+    Missing,
+    Failed,
+}
+
+fn fetch_record(agent: &ureq::Agent, id: &str) -> Record {
+    let url = format!("{OSV_VULN}/{id}");
+    match http::with_retry(|| agent.get(&url).call()) {
+        Ok(mut answer) => match answer.body_mut().read_json::<Value>() {
+            Ok(record) if record.is_object() => Record::Found(record),
+            _ => Record::Failed,
+        },
+        Err(ureq::Error::StatusCode(404)) => Record::Missing,
+        Err(_) => Record::Failed,
+    }
+}
+
 /// Fetch advisory details in parallel, with retry. `None` for those that could not be fetched.
 fn fetch_details(ids: &[String]) -> Vec<Option<Value>> {
     if ids.is_empty() {
         return Vec::new();
     }
     let agent = http::build_agent(HTTP_TIMEOUT);
-    http::parallel_map(ids, |vid| {
-        let url = format!("{OSV_VULN}/{vid}");
-        http::with_retry(|| agent.get(&url).call())
-            .ok()
-            .and_then(|mut resp| resp.body_mut().read_json::<Value>().ok())
-            .filter(Value::is_object)
+    http::parallel_map(ids, |vid| match fetch_record(&agent, vid) {
+        Record::Found(record) => Some(record),
+        Record::Missing | Record::Failed => None,
     })
+}
+
+/// Whether the OSV record of the CVE counts too: no advisory of the finding states a severity, or one
+/// of several does not.
+fn has_unrated_advisory(m: &VulnMatch) -> bool {
+    m.is_unscored() || m.merged_advisories.iter().any(|a| a.severity.is_none())
+}
+
+/// Give the findings with an unrated advisory the severity of the OSV records of their CVEs, unless
+/// theirs is higher, and return a warning when some of those could not be fetched. A CVE without a
+/// rated record leaves a finding as it is.
+pub(crate) fn rate_unscored(matches: &mut [VulnMatch], cache: &Cache) -> Result<Vec<String>> {
+    rate_unscored_with(matches, cache, |ids| {
+        let agent = http::build_agent(HTTP_TIMEOUT);
+        http::parallel_map(ids, |id| fetch_record(&agent, id))
+    })
+}
+
+fn rate_unscored_with(
+    matches: &mut [VulnMatch],
+    cache: &Cache,
+    fetch: impl FnOnce(&[String]) -> Vec<Record>,
+) -> Result<Vec<String>> {
+    // The ID becomes part of a URL.
+    let is_id = |id: &String| id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    let cves_of = |m: &VulnMatch| match_cves(m).into_iter().filter(is_id).collect::<Vec<_>>();
+    let mut records: HashMap<String, Option<Value>> = HashMap::new();
+    let mut missing: BTreeSet<String> = BTreeSet::new();
+    let unrated = matches.iter().filter(|m| has_unrated_advisory(m));
+    for cve in unrated.flat_map(cves_of) {
+        if records.contains_key(&cve) || missing.contains(&cve) {
+            continue;
+        }
+        match cache.get_osv_vuln(&cve)? {
+            Some(record) => {
+                records.insert(cve, Some(record));
+            }
+            None => {
+                missing.insert(cve);
+            }
+        }
+    }
+    if records.is_empty() && missing.is_empty() {
+        return Ok(Vec::new());
+    }
+    let missing: Vec<String> = missing.into_iter().collect();
+    let fetched = if missing.is_empty() {
+        Vec::new()
+    } else {
+        fetch(&missing)
+    };
+    let db = |e: rusqlite::Error| WardError::Cache(e.to_string());
+    let tx = cache.conn.unchecked_transaction().map_err(db)?;
+    let mut failed = 0usize;
+    for (cve, answer) in missing.into_iter().zip(fetched) {
+        let record = match answer {
+            Record::Found(record) => Some(record),
+            // Remember that there is none, so that the next scan does not ask again.
+            Record::Missing => Some(json!({ "id": cve })),
+            Record::Failed => None,
+        };
+        let record = match record {
+            Some(record) => {
+                cache.save_osv_vuln(&cve, &record)?;
+                Some(record)
+            }
+            None => {
+                failed += 1;
+                // An expired rating is better than none.
+                cache.get_osv_vuln_with_meta(&cve, true)?.map(|e| e.value)
+            }
+        };
+        records.insert(cve, record);
+    }
+    tx.commit().map_err(db)?;
+    for m in matches.iter_mut().filter(|m| has_unrated_advisory(m)) {
+        let of_cves: Vec<(String, Option<&Value>)> = match_cves(m)
+            .into_iter()
+            .map(|cve| {
+                let record = records.get(&cve).and_then(Option::as_ref);
+                (cve, record)
+            })
+            .collect();
+        rate_from_cves(m, &of_cves);
+    }
+    if failed == 0 {
+        return Ok(Vec::new());
+    }
+    Ok(vec![format!(
+        "The OSV records of {failed} CVE(s) could not be fetched, so findings may lack a severity or have one that is too low or out of date."
+    )])
 }
 
 /// Complete the advisories at `stubs`, which all have the same ID, with its detail record.
@@ -156,7 +267,8 @@ struct ChunkOutcome<'a> {
 }
 
 /// Build the OSV queries for `purl`: by source package and release for OS packages, else by PURL.
-/// Some RPM distributions need a second one for the name of the binary package.
+/// Some RPM distributions need a second one for the name of the binary package, and Go modules with an
+/// upper-case letter one for the name as it is written.
 ///
 /// The query depends on the PURL alone, so the PURL (with its `distro` and `upstream` qualifiers)
 /// is also a sufficient cache key.
@@ -164,7 +276,9 @@ fn osv_queries(purl: &str) -> Vec<Value> {
     let mut packages = rpm_lookups(purl);
     packages.extend(os_source_package(purl));
     if packages.is_empty() {
-        return vec![json!({ "package": { "purl": purl } })];
+        let mut queries = vec![json!({ "package": { "purl": purl } })];
+        queries.extend(go_query(purl));
+        return queries;
     }
     let query = |source: OsSourcePackage| {
         json!({
@@ -173,6 +287,26 @@ fn osv_queries(purl: &str) -> Vec<Value> {
         })
     };
     packages.into_iter().map(query).collect()
+}
+
+/// The query by name for a Go module with an upper-case letter in its path.
+///
+/// OSV reads the module path of a PURL in lower case, but most of its records have the path as the
+/// module spells it, and it does not find these. Other records have it in lower case, for which the
+/// query by PURL is still needed.
+fn go_query(purl: &str) -> Option<Value> {
+    let path = purl.strip_prefix("pkg:golang/")?.split(['?', '#']).next()?;
+    let (name, version) = path.rsplit_once('@').unwrap_or((path, ""));
+    let name = percent_decode(name);
+    if !name.bytes().any(|b| b.is_ascii_uppercase()) {
+        return None;
+    }
+    let version = percent_decode(version);
+    let mut query = json!({ "package": { "ecosystem": "Go", "name": name } });
+    if !version.is_empty() {
+        query["version"] = json!(version.strip_prefix('v').unwrap_or(&version));
+    }
+    Some(query)
 }
 
 /// Send one `querybatch` request and return its JSON body, or a description of the failure.
@@ -729,6 +863,134 @@ mod tests {
             json!({"upstream": ["CVE-2021-44228"]}),
         );
         assert_eq!(merged["upstream"], json!(["CVE-2021-44228"]));
+    }
+
+    #[test]
+    fn go_modules_with_upper_case_letters_are_also_looked_up_by_name() {
+        let by_name = |purl: &str| {
+            let queries = osv_queries(purl);
+            assert_eq!(queries[0], json!({"package": {"purl": purl}}));
+            queries.get(1).cloned()
+        };
+        assert_eq!(
+            by_name("pkg:golang/github.com/AdguardTeam/AdGuardHome@v0.95.0?type=module"),
+            Some(json!({
+                "package": {"ecosystem": "Go", "name": "github.com/AdguardTeam/AdGuardHome"},
+                "version": "0.95.0",
+            }))
+        );
+        assert_eq!(
+            by_name("pkg:golang/github.com/%41zure/x@v1.0.0%2Bincompatible").unwrap()["version"],
+            "1.0.0+incompatible"
+        );
+        assert_eq!(by_name("pkg:golang/golang.org/x/crypto@v0.1.0"), None);
+        assert_eq!(by_name("pkg:npm/Haraka@1.0.0"), None);
+
+        // What either query finds is reported.
+        let (_dir, cache) = open_cache();
+        let purl = "pkg:golang/github.com/Masterminds/goutils@v1.1.0".to_string();
+        let post = |_: &Value| {
+            Ok(
+                json!({"results": [{}, {"vulns": [{"id": "GHSA-x", "aliases": ["CVE-2021-4238"]}]}]}),
+            )
+        };
+        let result =
+            query_batch_with(std::slice::from_ref(&purl), &cache, post, no_details).unwrap();
+        assert_eq!(ids(&result, &purl), ["GHSA-x"]);
+        assert!(result.unverified_purls.is_empty());
+    }
+
+    #[test]
+    fn a_missing_severity_comes_from_the_record_of_the_cve() {
+        use crate::matcher::{findings, real_record};
+        let (_dir, cache) = open_cache();
+        let stdlib = || {
+            findings(
+                "pkg:golang/stdlib@1.21.0",
+                vec![real_record("GO-2024-2887")],
+            )
+        };
+        let found = |ids: &[String]| {
+            assert_eq!(ids, ["CVE-2024-24790"]);
+            vec![Record::Found(real_record("CVE-2024-24790"))]
+        };
+        let mut rows = stdlib();
+        assert!(rows[0].is_unscored());
+        assert!(
+            rate_unscored_with(&mut rows, &cache, found)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(rows[0].severity.as_deref(), Some("CRITICAL"));
+        assert_eq!(rows[0].cvss_v3, Some(9.8));
+        let source = rows[0].severity_source.as_deref();
+        assert_eq!(source, Some("OSV record of CVE-2024-24790"));
+        assert!(!rows[0].score_incomplete);
+        // The cache answers the next time.
+        let mut again = stdlib();
+        rate_unscored_with(&mut again, &cache, |_| panic!("asked again")).unwrap();
+        assert_eq!(again[0].severity.as_deref(), Some("CRITICAL"));
+    }
+
+    #[test]
+    fn the_record_of_the_cve_raises_a_finding_with_an_unrated_advisory() {
+        use crate::matcher::{findings, real_record};
+        let after = |label: &str| {
+            let (_dir, cache) = open_cache();
+            let rated = json!({"id": "GHSA-1", "aliases": ["CVE-2024-24790"],
+                "database_specific": {"severity": label}});
+            let records = vec![rated, real_record("GO-2024-2887")];
+            let mut rows = findings("pkg:golang/stdlib@1.21.0", records);
+            assert_eq!(rows.len(), 1);
+            let found = |_: &[String]| vec![Record::Found(real_record("CVE-2024-6119"))];
+            rate_unscored_with(&mut rows, &cache, found).unwrap();
+            let m = rows.remove(0);
+            (m.severity.unwrap(), m.severity_source.is_some())
+        };
+        // The record is one with a high severity.
+        assert_eq!(after("MEDIUM"), ("HIGH".to_string(), true));
+        assert_eq!(after("CRITICAL"), ("CRITICAL".to_string(), false));
+    }
+
+    #[test]
+    fn a_cve_without_a_rating_stays_visible() {
+        use crate::matcher::{findings, real_record};
+        let advisory = json!({"id": "SUSE-1", "upstream": ["CVE-2024-6119", "CVE-2024-0001"]});
+        let rows = || findings("pkg:rpm/opensuse/x@1", vec![advisory.clone()]);
+        // One of two is known: its rating is only a lower bound.
+        for (other, warnings) in [(Record::Missing, 0), (Record::Failed, 1)] {
+            let (_dir, cache) = open_cache();
+            let mut rows = rows();
+            let answer = vec![other, Record::Found(real_record("CVE-2024-6119"))];
+            let warned = rate_unscored_with(&mut rows, &cache, |_| answer).unwrap();
+            assert_eq!(warned.len(), warnings);
+            assert_eq!(rows[0].severity.as_deref(), Some("HIGH"));
+            assert!(rows[0].score_incomplete);
+        }
+        let (_dir, cache) = open_cache();
+        let mut unrated = rows();
+        let none = |_: &[String]| vec![Record::Failed, Record::Failed];
+        assert_eq!(
+            rate_unscored_with(&mut unrated, &cache, none)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(unrated[0].is_unscored() && unrated[0].severity_source.is_none());
+        // A failure is not remembered, a missing record is.
+        let mut ids = Vec::new();
+        let missing = |asked: &[String]| {
+            ids = asked.to_vec();
+            vec![Record::Missing, Record::Missing]
+        };
+        assert!(
+            rate_unscored_with(&mut unrated, &cache, missing)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(ids.len(), 2);
+        rate_unscored_with(&mut unrated, &cache, |_| panic!("asked again")).unwrap();
+        assert!(unrated[0].is_unscored());
     }
 }
 

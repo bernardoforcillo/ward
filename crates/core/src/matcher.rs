@@ -6,7 +6,9 @@ use std::str::FromStr;
 
 use serde_json::Value;
 
+use crate::fixes::fixed_versions;
 use crate::kev::extract_cves;
+use crate::merge::merge_same_problem;
 use crate::models::{Component, CveStatus, DistributorRating, KevEntry, VulnMatch};
 use crate::rpm_advisory::InstalledRpms;
 
@@ -32,7 +34,16 @@ pub(crate) fn severity_rank(label: &str) -> u8 {
     }
 }
 
-/// Map a numeric CVSS base score to its qualitative severity label.
+/// Map a CVSS v2.0 base score to the severity label NVD uses for it.
+pub(crate) fn severity_from_cvss_v2(score: f64) -> &'static str {
+    match score {
+        s if s >= 7.0 => "HIGH",
+        s if s >= 4.0 => "MEDIUM",
+        _ => "LOW",
+    }
+}
+
+/// Map a numeric CVSS v3 or v4 base score to its qualitative severity label.
 pub fn severity_from_cvss(score: f64) -> String {
     if score >= 9.0 {
         "CRITICAL"
@@ -155,8 +166,64 @@ fn distributor_rating(id: &str, summary: &str) -> Option<(&'static str, Distribu
     Some((severity, stated))
 }
 
+/// The highest Ubuntu priority of a record. Ubuntu rates its CVEs itself, and some have no score.
+fn ubuntu_priority(vuln: &Value) -> Option<(&'static str, DistributorRating)> {
+    let items = vuln.get("severity").and_then(Value::as_array)?;
+    let ubuntu = items.iter().filter(|item| item["type"] == "Ubuntu");
+    ubuntu
+        .filter_map(|item| {
+            let priority = item["score"].as_str()?;
+            let severity = match priority.to_ascii_lowercase().as_str() {
+                "critical" => "CRITICAL",
+                "high" => "HIGH",
+                "medium" => "MEDIUM",
+                "low" | "negligible" => "LOW",
+                _ => return None,
+            };
+            let stated = DistributorRating {
+                distributor: "Ubuntu".to_string(),
+                rating: priority.to_string(),
+            };
+            Some((severity, stated))
+        })
+        .max_by_key(|(severity, _)| severity_rank(severity))
+}
+
+/// Give a finding the highest severity of `records`, the OSV records of the CVEs it covers, unless its
+/// own is at least as high. `None` stands for a CVE without a record.
+pub(crate) fn rate_from_cves(m: &mut VulnMatch, records: &[(String, Option<&Value>)]) {
+    let mut unrated = 0;
+    let mut highest: Option<(u8, f64, &str)> = None;
+    for (cve, record) in records {
+        let record = record.filter(|r| r.get("withdrawn").is_none_or(Value::is_null));
+        let (severity, v3, v4) = record.map(extract_severity).unwrap_or_default();
+        let Some(severity) = severity else {
+            unrated += 1;
+            continue;
+        };
+        let score = v3.into_iter().chain(v4).fold(0.0, f64::max);
+        let rank = severity_rank(&severity);
+        let own = (m.severity_rank(), m.max_cvss().unwrap_or(0.0));
+        if !m.is_unscored() && highest.is_none() && (rank, score) <= own {
+            continue;
+        }
+        m.cvss_v3 = v3.into_iter().chain(m.cvss_v3).reduce(f64::max);
+        m.cvss_v4 = v4.into_iter().chain(m.cvss_v4).reduce(f64::max);
+        if highest.is_none_or(|(known, best, _)| (rank, score) > (known, best)) {
+            highest = Some((rank, score, cve));
+            m.severity = Some(severity);
+        }
+    }
+    if let Some((_, _, cve)) = highest {
+        m.severity_source = Some(format!("OSV record of {cve}"));
+        m.distributor_rating = None;
+        m.score_incomplete = unrated > 0;
+    }
+}
+
 /// Merge component PURLs, OSV advisories, and the CISA KEV index into deduplicated [`VulnMatch`] rows.
 ///
+/// Advisories of one package about the same problem become one row, see [`VulnMatch::merged_advisories`].
 /// Advisories of RPM packages whose own record shows that the package is not affected are left out.
 pub fn merge_matches<V: Borrow<Value>>(
     components: &[Component],
@@ -164,7 +231,7 @@ pub fn merge_matches<V: Borrow<Value>>(
     kev_index: &HashMap<String, KevEntry>,
 ) -> Vec<VulnMatch> {
     let mut matches = Vec::new();
-    let mut seen: HashSet<(String, String)> = HashSet::new();
+    let mut seen: HashSet<&str> = HashSet::new();
     let rpms = InstalledRpms::new(components);
 
     for component in components {
@@ -174,6 +241,11 @@ pub fn merge_matches<V: Borrow<Value>>(
         let Some(vulns) = osv_by_purl.get(purl) else {
             continue;
         };
+        if !seen.insert(purl) {
+            continue;
+        }
+        let mut rows = Vec::new();
+        let mut known: HashSet<String> = HashSet::new();
         for vuln in vulns {
             let vuln = vuln.borrow();
             if rpms.rules_out(purl, vuln) {
@@ -217,7 +289,7 @@ pub fn merge_matches<V: Borrow<Value>>(
                 cve_id.clone().unwrap_or_default()
             };
 
-            if !seen.insert((purl.clone(), dedup_id)) {
+            if !known.insert(dedup_id) {
                 continue;
             }
 
@@ -241,6 +313,7 @@ pub fn merge_matches<V: Borrow<Value>>(
             let mut stated = None;
             if severity.is_none()
                 && let Some((label, rating)) = distributor_rating(&osv_id, summary.unwrap_or(""))
+                    .or_else(|| ubuntu_priority(vuln))
             {
                 severity = Some(label.to_string());
                 stated = Some(rating);
@@ -255,16 +328,22 @@ pub fn merge_matches<V: Borrow<Value>>(
                 } else {
                     Some(osv_id)
                 },
+                merged_advisories: Vec::new(),
                 cve_id,
                 severity,
                 distributor_rating: stated,
+                severity_source: None,
                 cvss_v3,
                 cvss_v4,
+                cvss_v2: None,
                 score_incomplete: false,
+                score_lookup_failed: false,
+                score_missing: false,
                 epss: None,
                 epss_percentile: None,
                 euvd_id: None,
                 in_euvd_kev: false,
+                euvd_exploited_since: None,
                 in_kev: false,
                 kev_due_date: None,
                 kev_added_at: None,
@@ -289,79 +368,31 @@ pub fn merge_matches<V: Borrow<Value>>(
                 found.malicious = true;
                 found.severity = Some("CRITICAL".to_string());
             }
-            matches.push(found);
+            rows.push(found);
         }
+        matches.extend(merge_same_problem(rows));
     }
 
     matches
 }
 
-// Restrict hints to simple stable releases. A fixed event on another branch,
-// package or git range is not evidence that an upgrade applies here.
-fn fixed_versions(advisory: &Value, purl: &str) -> Vec<String> {
-    fn stable(raw: &str) -> Option<[u64; 3]> {
-        let mut parts = raw.strip_prefix('v').unwrap_or(raw).split('.');
-        let mut version = [0; 3];
-        for part in &mut version {
-            let digits = parts.next()?;
-            if !digits.bytes().all(|c| c.is_ascii_digit())
-                || (digits.len() > 1 && digits.starts_with('0'))
-            {
-                return None;
-            }
-            *part = digits.parse().ok()?;
-        }
-        parts.next().is_none().then_some(version)
-    }
-    let Some((package, current)) = purl
-        .rsplit_once('@')
-        .and_then(|(p, v)| Some((p, stable(v)?)))
-    else {
-        return vec![];
-    };
-    let mut fixes = std::collections::BTreeSet::new();
-    for affected in advisory["affected"].as_array().into_iter().flatten() {
-        if affected["package"]["purl"].as_str() != Some(package) {
-            continue;
-        }
-        for range in affected["ranges"].as_array().into_iter().flatten() {
-            if range["type"] != "SEMVER" {
-                continue;
-            }
-            let mut active = false;
-            for event in range["events"].as_array().into_iter().flatten() {
-                if let Some(start) = event["introduced"].as_str() {
-                    active = start == "0" || stable(start).is_some_and(|v| v <= current);
-                } else {
-                    if active
-                        && let Some(end) = event["fixed"].as_str()
-                        && stable(end).is_some_and(|v| v > current)
-                    {
-                        fixes.insert(end.to_owned());
-                    }
-                    active = false;
-                }
-            }
-        }
-    }
-    fixes.into_iter().collect()
+/// Real records of OSV, shortened to the fields and entries the tests need.
+#[cfg(test)]
+pub(crate) fn real_record(id: &str) -> Value {
+    let records = include_str!("../tests/fixtures/osv/records.json");
+    let mut records: Value = serde_json::from_str(records).expect("records");
+    let record = records[id].take();
+    assert!(record.is_object(), "no record {id}");
+    record
 }
 
-#[test]
-fn hints_require_matching_package_and_interval() {
-    let advisory = serde_json::json!({"affected":[{"package":{"purl":"pkg:npm/demo"},"ranges":[
-        {"type":"SEMVER","events":[{"introduced":"0"},{"fixed":"1.0.0"},{"introduced":"2.0.0"},{"fixed":"2.1.1"}]},
-        {"type":"GIT","events":[{"introduced":"0"},{"fixed":"4.0.0"}]}
-    ]}]});
-    assert_eq!(fixed_versions(&advisory, "pkg:npm/demo@2.1.0"), ["2.1.1"]);
-    for p in [
-        "pkg:npm/demo@1.2.0",
-        "pkg:npm/demo@2.1.1",
-        "pkg:npm/other@2.1.0",
-        "pkg:npm/demo@2.1.0-beta",
-    ] {
-        assert!(fixed_versions(&advisory, p).is_empty());
-    }
+/// The findings of the package `purl` for these records.
+#[cfg(test)]
+pub(crate) fn findings(purl: &str, records: Vec<Value>) -> Vec<VulnMatch> {
+    let component: Component =
+        serde_json::from_value(serde_json::json!({"name": "x", "purl": purl})).expect("component");
+    let answers = HashMap::from([(purl.to_string(), records)]);
+    merge_matches(&[component], &answers, &HashMap::new())
 }
 
 #[cfg(test)]
@@ -544,5 +575,24 @@ mod tests {
         let found = merge(json!({"id": "GHSA-1"}), json!([]));
         assert!(!found.malicious);
         assert!(found.severity.is_none());
+    }
+
+    #[test]
+    fn the_ubuntu_priority_counts_when_there_is_no_score() {
+        let purl = "pkg:deb/ubuntu/libtirpc3@1.3.2-2?distro=ubuntu-22.04&upstream=libtirpc";
+        let rated = |record: Value| findings(purl, vec![record]).remove(0);
+        let m = rated(real_record("UBUNTU-CVE-2026-141999"));
+        assert_eq!(m.severity.as_deref(), Some("MEDIUM"));
+        let stated = m.distributor_rating.expect("rating");
+        assert_eq!(
+            (stated.distributor.as_str(), stated.rating.as_str()),
+            ("Ubuntu", "medium")
+        );
+        // A score decides when there is one.
+        let m = rated(real_record("UBUNTU-CVE-2024-45490"));
+        assert_eq!(m.severity.as_deref(), Some("CRITICAL"));
+        assert!(m.distributor_rating.is_none());
+        let unknown = serde_json::json!({"id": "UBUNTU-CVE-1", "severity": [{"type": "Ubuntu", "score": "untriaged"}]});
+        assert!(rated(unknown).is_unscored());
     }
 }

@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use jiff::Timestamp;
 
+use crate::distribution::Handover;
 use crate::error::Result;
 use crate::matcher;
 use crate::models::{Component, SbomDocument, ScanResult};
@@ -192,10 +193,25 @@ impl<'a> ScanPipeline<'a> {
 
         let mut matches =
             matcher::merge_matches(&document.components, &batch.advisories, &kev.entries);
+        warnings.extend(self.advisories.rate_unscored(&mut matches)?);
+
+        let epochs = epochs_of(&document);
+        let scanned_by_ward = document.scanned_by_ward;
+        let is_looked_up = |component: &Component| {
+            let own = component.purl.as_deref();
+            own.is_some_and(|purl| !unverified_purls.contains(purl))
+                && !lookup_plan(component, scanned_by_ward, &epochs)
+                    .0
+                    .is_empty()
+        };
+        let query = |purls: &[String]| self.advisories.query_purls(purls);
+        let (handover, notes) = Handover::of_fixed(&document, &mut matches, is_looked_up, query)?;
+        warnings.extend(notes);
 
         for enricher in &self.enrichers {
             warnings.extend(enricher.enrich_with_warnings(&mut matches));
         }
+        warnings.extend(handover.finish(&mut document, &mut matches));
 
         Ok(ScanResult {
             target: target.to_string(),

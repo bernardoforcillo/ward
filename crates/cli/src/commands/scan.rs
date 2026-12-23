@@ -45,7 +45,7 @@ impl ScanOutcome {
         Ok(())
     }
 
-    fn print_table(&self) {
+    fn print_table(&self) -> io::Result<()> {
         match self {
             Self::Single(res) => render::print_table(res),
             Self::Workspace(ws) => render::print_workspace_table(ws),
@@ -191,6 +191,25 @@ impl ScanOutcome {
             Self::Single(res) => res.fails(threshold),
             Self::Workspace(ws) => ws.fails(threshold),
         }
+    }
+
+    /// Known malicious packages when they are why the scan fails `threshold`, and whether it would
+    /// fail without them too.
+    fn malicious_reason(&self, threshold: FailOn) -> Option<String> {
+        let others_fail = |res: &ScanResult| {
+            let mut others = res.clone();
+            others.matches.retain(|m| !m.is_malicious());
+            others.fails(threshold)
+        };
+        let (packages, others) = match self {
+            Self::Single(res) => (res.malicious_packages(), others_fail(res)),
+            Self::Workspace(ws) => (
+                ws.malicious_packages(),
+                ws.projects.iter().any(|p| others_fail(&p.result)),
+            ),
+        };
+        let others = if others { ", and other findings" } else { "" };
+        render::malicious_text(&packages).map(|text| format!("{text}{others}"))
     }
 
     fn license_violations(&self, deny: &[String]) -> Vec<ward_core::licenses::Violation> {
@@ -542,6 +561,7 @@ pub fn run(args: ScanArgs, log: LogArgs) -> ExitCode {
         sbom_supplier,
         hash_download: args.enrichment.hashes(),
         license_lookup: args.enrichment.licenses(),
+        notice: (!log.quiet).then_some(|text: &str| eprintln!("ward: {text}")),
     };
 
     let outcome = if let Some(projects) = workspace {
@@ -673,8 +693,10 @@ pub fn run(args: ScanArgs, log: LogArgs) -> ExitCode {
 
     match stdout_format {
         Some(OutputFormat::Table) => {
-            if !log.quiet {
-                outcome.print_table();
+            if !log.quiet
+                && let Err(err) = outcome.print_table()
+            {
+                return exit_with(2, Some(&format!("cannot write to stdout: {err}")));
             }
         }
         Some(fmt) => match outcome.no_document(fmt) {
@@ -921,18 +943,20 @@ pub fn run(args: ScanArgs, log: LogArgs) -> ExitCode {
         let incomplete = outcome.count_matches(|m| m.score_incomplete);
         if incomplete > 0 {
             eprintln!(
-                "warn: {incomplete} finding(s) cover CVEs without a known score, so --fail-on {} may underestimate them.",
+                "warn: {incomplete} finding(s) cover CVEs whose CVSS v3 or v4 score is missing or could not be looked up, so --fail-on {} may underestimate them.",
                 fail_on.as_str()
             );
         }
     }
     if outcome.fails(fail_on) {
+        let reason = outcome.malicious_reason(fail_on);
         return exit_with(
             1,
             Some(&format!(
-                "{} failed --fail-on {}.",
+                "{} failed --fail-on {}{}.",
                 outcome.label(),
-                fail_on.as_str()
+                fail_on.as_str(),
+                reason.map_or_else(String::new, |reason| format!(": {reason}"))
             )),
         );
     }

@@ -9,8 +9,9 @@ use std::collections::HashMap;
 
 use serde_json::Value;
 
+use crate::fixes::states_fixes;
 use crate::models::Component;
-use crate::sbom::purl::{RpmPackage, rpm_ecosystem, rpm_package, without_epoch};
+use crate::sbom::purl::{RpmPackage, rpm_ecosystem, rpm_lookups, rpm_package, without_epoch};
 
 /// `distro`, source package and its version: one build of a source package.
 type Build = (Option<String>, String, String);
@@ -75,7 +76,7 @@ impl InstalledRpms {
             return module.is_some_and(|label| is_for_another_stream(title, label))
                 || is_fixed(&package, &entries);
         }
-        false
+        all_of(&["Red Hat"]) && is_for_another_red_hat(&package, &entries)
     }
 
     /// The range of these records gives one version for the source package, which is sometimes that
@@ -133,6 +134,63 @@ fn all_named(entries: &[&Value], names: &[&str], holds: impl Fn(&Value) -> bool)
     named.peek().is_some() && named.all(|entry| holds(entry))
 }
 
+/// Whether the entries for the package, or for its source package, are all for products of another
+/// major release than the one the package states. OSV was asked for all releases of the package.
+fn is_for_another_red_hat(package: &RpmPackage, entries: &[&Value]) -> bool {
+    let distro = package.distro.as_deref().unwrap_or_default();
+    let distro = distro.to_ascii_lowercase();
+    let release = distro
+        .strip_prefix("rhel-")
+        .or_else(|| distro.strip_prefix("redhat-"));
+    let Some(major) = release.and_then(|r| r.split('.').next()?.parse::<u32>().ok()) else {
+        return false;
+    };
+    all_named(entries, &[&package.name, &package.source], |entry| {
+        match red_hat_product(ecosystem(entry)) {
+            Product::Release(other) => other != major,
+            // Hummingbird images have packages of their own, which say so in their release.
+            Product::Hummingbird => !package.version.contains(".hum"),
+            Product::Unknown => false,
+        }
+    })
+}
+
+/// The product of an ecosystem such as `Red Hat:rhel_eus:9.0::baseos`.
+enum Product {
+    /// For this major release of Red Hat Enterprise Linux.
+    Release(u32),
+    Hummingbird,
+    /// Nothing says for which release it is.
+    Unknown,
+}
+
+fn red_hat_product(ecosystem: &str) -> Product {
+    const RHEL: [&str; 9] = [
+        "enterprise_linux",
+        "enterprise_linux_eus",
+        "rhel_eus",
+        "rhel_eus_long_life",
+        "rhel_e4s",
+        "rhel_aus",
+        "rhel_tus",
+        "rhel_els",
+        "rhel_mission_critical",
+    ];
+    let mut parts = ecosystem.split(':').skip(1);
+    let name = parts.next().unwrap_or_default();
+    let version = parts.next().unwrap_or_default();
+    if name == "hummingbird" {
+        return Product::Hummingbird;
+    }
+    let release = if RHEL.contains(&name) {
+        version.split('.').next().and_then(|r| r.parse().ok())
+    } else {
+        // Other products have versions of their own, and may name the release: `openshift:4.12::el8`.
+        parts.find_map(|part| part.strip_prefix("el")?.parse().ok())
+    };
+    release.map_or(Product::Unknown, Product::Release)
+}
+
 /// Whether the title, such as `Important: php:8.4 security update`, names the module of `label`,
 /// `<module>:<stream>:<version>:<context>`, but only with other streams.
 fn is_for_another_stream(title: &str, label: &str) -> bool {
@@ -159,6 +217,27 @@ fn is_for_another_stream(title: &str, label: &str) -> bool {
                 // `go-toolset:Rocky Linux8` stands for the stream `rhel8`.
                 && !other.eq_ignore_ascii_case("rocky")
         })
+}
+
+/// Whether `advisory` is about the module stream that the package of `purl` comes from, going by the
+/// title: `nodejs:18` for a package of that stream, and no stream for one of none. The builds of
+/// two streams cannot be compared, so that a higher version says nothing about a fix.
+pub(crate) fn names_module_of(purl: &str, advisory: &Value) -> bool {
+    let Some(package) = rpm_package(purl) else {
+        return !purl.starts_with("pkg:rpm/");
+    };
+    let title = advisory["summary"].as_str().unwrap_or_default();
+    let mut streams = title
+        .split_whitespace()
+        .filter_map(|word| word.trim_end_matches(',').split_once(':'))
+        .filter(|(name, stream)| !name.is_empty() && !stream.is_empty())
+        .peekable();
+    let label = package.module.unwrap_or_default();
+    let mut label = label.split(':');
+    match (label.next().filter(|name| !name.is_empty()), label.next()) {
+        (Some(module), Some(own)) => streams.any(|stream| stream == (module, own)),
+        _ => streams.peek().is_none(),
+    }
 }
 
 /// Whether the entries of an AlmaLinux or Rocky Linux record for the package, or for its source
@@ -205,6 +284,74 @@ fn has_fixes(entry: &Value, holds: impl Fn(&str) -> bool) -> bool {
                 _ => false,
             }
         })
+}
+
+/// Whether the installed build `purl` of a package for Enterprise Linux has the fixes that `advisory`
+/// states for it. `None` when it states none for the package in its release.
+///
+/// The version of a fix must be the installed one, and the release tag the one of the image, such as
+/// `el9`. Red Hat also fixes older minor releases, whose builds say nothing about newer ones, so only
+/// the entries for the current one count. Other distributions have no tag that every build carries.
+pub(crate) fn has_fix(purl: &str, advisory: &Value) -> Option<bool> {
+    let package = rpm_package(purl)?;
+    let (_, release) = package.distro.as_deref()?.rsplit_once('-')?;
+    let major: u32 = release.split('.').next()?.parse().ok()?;
+    let ecosystems: Vec<String> = rpm_lookups(purl).into_iter().map(|p| p.ecosystem).collect();
+    let is_own = |entry: &Value, name: &str| {
+        let ecosystem = ecosystem(entry);
+        let is_release = ecosystem.starts_with("Red Hat:enterprise_linux:")
+            && matches!(red_hat_product(ecosystem), Product::Release(of) if of == major);
+        entry["package"]["name"] == name
+            && (ecosystems.iter().any(|own| own == ecosystem)
+                || is_release && purl.starts_with("pkg:rpm/redhat/"))
+    };
+    let has = |installed: &str, fix: &str| {
+        let (Some(a), Some(b)) = (parse_evr(installed), parse_evr(fix)) else {
+            return false;
+        };
+        let (Some(own), Some(fixed)) = (split_release(a.2), split_release(b.2)) else {
+            return false;
+        };
+        let order = compare(own.1, fixed.1).then_with(|| compare(own.2, fixed.2));
+        (a.0, a.1) == (b.0, b.1) && (own.0, fixed.0) == (major, major) && order != Ordering::Less
+    };
+    let binary = states_fixes(
+        advisory,
+        |entry| is_own(entry, &package.name),
+        |fix| has(&package.version, fix),
+    );
+    binary.or_else(|| {
+        states_fixes(
+            advisory,
+            |entry| is_own(entry, &package.source),
+            |fix| has(&package.source_version, fix),
+        )
+    })
+}
+
+/// The major release in the tag of a release such as `3.el9_4.1` or `5.module+el8.10.0+20345+671a55aa.1`,
+/// and what is before and after it: `3` and `1`. The minor release in it says nothing about the
+/// changes in the build.
+fn split_release(release: &str) -> Option<(u32, &str, &str)> {
+    let at = release.find(".el").or_else(|| release.find("+el"))?;
+    let rest = &release[at + 3..];
+    let end = rest.find(|c: char| !c.is_ascii_digit());
+    let (major, rest) = rest.split_at(end.unwrap_or(rest.len()));
+    let major = major.parse().ok()?;
+    if let Some(before) = release[..at].strip_suffix(".module") {
+        let after = rest.rsplit_once('.').map_or("", |(_, after)| after);
+        let is_number = after.bytes().all(|b| b.is_ascii_digit());
+        return Some((major, before, if is_number { after } else { "" }));
+    }
+    let minor = |c: char| c.is_ascii_digit() || c == '_';
+    let rest = if rest.starts_with('_') {
+        rest.trim_start_matches(minor)
+    } else {
+        rest
+    };
+    // `3.el9ost` is for another product.
+    let is_plain = rest.is_empty() || rest.starts_with(['.', '+']);
+    is_plain.then_some((major, &release[..at], rest))
 }
 
 /// Epoch, version and release. `None` when the text does not give a version and a release.
@@ -312,6 +459,59 @@ mod tests {
     fn ruled_out(purls: &[&str], advisory: &Value) -> bool {
         let components: Vec<Component> = purls.iter().map(|purl| component(purl)).collect();
         InstalledRpms::new(&components).rules_out(purls[0], advisory)
+    }
+
+    #[test]
+    fn a_build_has_a_fix_for_its_release_of_the_same_version() {
+        let main = "Red Hat:enterprise_linux:9::appstream";
+        let of = |installed: &str, ecosystem: &str, fix: &str| {
+            let purl = format!("pkg:rpm/redhat/x@{installed}?distro=rhel-9.4");
+            super::has_fix(&purl, &json!({"affected": [entry(ecosystem, "x", fix)]}))
+        };
+        for (installed, fix, expected) in [
+            ("1.26.5-11.el9_9", "0:1.26.5-8.el9_8", true),
+            ("1.26.5-8.el9_8", "0:1.26.5-8.el9_8", true),
+            ("1.26.5-8.el9_8", "0:1.26.5-11.el9_9", false),
+            // The fix came as an update of the older minor release.
+            ("1.26.5-3.el9_4", "0:1.26.5-3.el9_2.2", false),
+            ("1.26.5-3.el9_4.2", "0:1.26.5-3.el9_2.2", true),
+            ("1.27.0-1.el9", "0:1.26.5-3.el9", false),
+            ("1.26.5-3.el9", "1:1.26.5-3.el9", false),
+            ("1.26.5-9.el10", "0:1.26.5-3.el9", false),
+            ("1.26.5-9.el9", "0:1.26.5-3.el8", false),
+            ("1.26.5-9.fc40", "0:1.26.5-3.el9", false),
+            (
+                "8-6.module%2Bel9.4.0%2B1%2Bab",
+                "0:8-5.module+el9.5.0+2+cd.1",
+                true,
+            ),
+            (
+                "8-5.module%2Bel9.5.0%2B9%2Bab",
+                "0:8-5.module+el9.5.0+2+cd.1",
+                false,
+            ),
+        ] {
+            assert_eq!(
+                of(installed, main, fix),
+                Some(expected),
+                "{installed} {fix}"
+            );
+        }
+        // Another release, and an older minor release that Red Hat still fixes.
+        for other in [
+            "Red Hat:enterprise_linux:8::appstream",
+            "Red Hat:rhel_eus:9.2::appstream",
+        ] {
+            assert_eq!(of("1.26.5-9.el9_4", other, "0:1.26.5-3.el9_2.2"), None);
+        }
+        let alma = "pkg:rpm/almalinux/x@1.0-3.el9?distro=almalinux-9.4";
+        let advisory = |ecosystem| json!({"affected": [entry(ecosystem, "x", "1.0-2.el9")]});
+        assert_eq!(super::has_fix(alma, &advisory("AlmaLinux:9")), Some(true));
+        assert_eq!(super::has_fix(alma, &advisory("AlmaLinux:8")), None);
+        let open = json!({"affected": [{"package": {"ecosystem": main, "name": "x"},
+            "ranges": [{"type": "ECOSYSTEM", "events": [{"introduced": "0"}]}]}]});
+        let purl = "pkg:rpm/redhat/x@1.0-3.el9?distro=rhel-9.4";
+        assert_eq!(super::has_fix(purl, &open), Some(false));
     }
 
     fn entry(ecosystem: &str, name: &str, fixed: &str) -> Value {
@@ -545,5 +745,51 @@ mod tests {
             }
             assert!(!ruled_out(&[&fixed], &record), "{change}");
         }
+    }
+
+    #[test]
+    fn red_hat_advisories_for_other_releases_only_are_left_out() {
+        let glibc =
+            |distro: &str| format!("pkg:rpm/redhat/glibc@2.28-251.el8_10.55.1?distro={distro}");
+        let real = crate::matcher::real_record("RHSA-2024:3339");
+        assert!(ruled_out(&[&glibc("rhel-8.10")], &real));
+        // The same release, or none known.
+        assert!(!ruled_out(&[&glibc("rhel-9.4")], &real));
+        assert!(!ruled_out(
+            &["pkg:rpm/redhat/glibc@2.28-251.el8_10.55.1"],
+            &real
+        ));
+
+        let on = |ecosystems: &[&str]| {
+            let entries: Vec<Value> = ecosystems
+                .iter()
+                .map(|e| entry(e, "glibc", "0:2.34-1"))
+                .collect();
+            ruled_out(
+                &[&glibc("rhel-8.10")],
+                &json!({"id": "RHSA-1", "affected": entries}),
+            )
+        };
+        let other = [
+            "Red Hat:enterprise_linux:10.2",
+            "Red Hat:rhel_eus:9.0::baseos",
+            "Red Hat:hummingbird:1",
+        ];
+        assert!(on(&other));
+        for applies in [
+            "Red Hat:enterprise_linux:8::baseos",
+            "Red Hat:rhel_eus:8.6::baseos",
+            "Red Hat:openshift:4.12::el8",
+            // Says nothing about the release.
+            "Red Hat:some_product:9",
+            "Red Hat",
+        ] {
+            assert!(!on(&[other[0], applies]), "{applies}");
+        }
+        // Without an entry for the package nothing shows what the record is for.
+        assert!(!ruled_out(
+            &[&glibc("rhel-8.10")],
+            &json!({"id": "RHSA-1", "affected": [entry(other[0], "x", "1")]})
+        ));
     }
 }

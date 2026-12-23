@@ -10,6 +10,9 @@
 //!
 //! A distribution advisory can cover several CVEs. A statement on one of them says nothing about
 //! the others, so such a finding stays until all its CVEs, or the advisory itself, are covered.
+//!
+//! A finding can stand for several advisories. A statement on any of them counts for it, but one that
+//! names an advisory only as an alias of another CVE does not.
 
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
@@ -178,6 +181,7 @@ fn keep_open_cves(m: &mut VulnMatch, open: &[String]) {
     m.cves.retain(|c| open.contains(c.cve_id.as_str()));
     if euvd_explained {
         m.in_euvd_kev = m.cves.iter().any(|c| c.in_euvd_kev);
+        m.euvd_exploited_since = m.cves.iter().filter_map(|c| c.euvd_exploited_since).min();
     }
     let before = m.cve_id.clone();
     m.report_most_urgent_cve();
@@ -451,11 +455,27 @@ impl VexInput {
             .filter(|id| cves.is_empty() || !(id.starts_with("euvd-") || lower_cves.contains(id)))
             .collect();
         // A statement on one CVE may list the advisory as an alias: what counts is its name, which
-        // comes first.
+        // comes first. One on an advisory that is also about other CVEs has to name that of the match.
+        let merged: HashSet<String> = m
+            .merged_advisories
+            .iter()
+            .filter(|other| !other.covers_others)
+            .map(|other| other.id.to_ascii_lowercase())
+            .collect();
+        // A statement that names CVEs is about these only.
+        let names_no_other_cve = |a: &Assertion| {
+            let mut cves = a.ids.iter().filter(|id| id.starts_with("cve-")).peekable();
+            cves.peek().is_none() || cves.any(|id| own_ids.contains(id))
+        };
+        let names_merged = |a: &Assertion| {
+            a.ids.first().is_some_and(|name| merged.contains(name)) && names_no_other_cve(a)
+        };
         let names_all = |a: &Assertion| {
-            a.ids.first().is_some_and(|name| own_ids.contains(name))
+            names_merged(a)
+                || a.ids.first().is_some_and(|name| own_ids.contains(name))
                 || a.ids.iter().any(|id| own_ids.contains(id))
                     && !a.ids.iter().any(|id| lower_cves.contains(id))
+                    && (m.merged_advisories.is_empty() || names_no_other_cve(a))
         };
         // Statements on the whole advisory, and those on single CVEs of it.
         let mut on_all: Vec<&'v Assertion> = Vec::new();
@@ -1212,5 +1232,84 @@ mod tests {
     fn unknown_documents_are_rejected() {
         assert!(VexInput::parse("{}").is_err());
         assert!(VexInput::parse("not json").is_err());
+    }
+
+    #[test]
+    fn a_decision_on_a_vulnerability_leaves_malware_open() {
+        let purl = "pkg:npm/x@1.0.0";
+        let records = vec![
+            json!({"id": "GHSA-aaaa-aaaa-aaaa", "aliases": ["CVE-2024-1111"]}),
+            json!({"id": "MAL-2024-1", "aliases": ["CVE-2024-1111"]}),
+        ];
+        let vex = json!({
+            "@context": "https://openvex.dev/ns/v0.2.0", "statements": [{
+                "vulnerability": {"name": "GHSA-aaaa-aaaa-aaaa"}, "status": "not_affected",
+                "justification": "vulnerable_code_not_present", "products": [{"@id": purl}],
+            }],
+        });
+        let mut result = result(crate::matcher::findings(purl, records));
+        let vex = VexInput::parse(&vex.to_string()).expect("vex");
+        assert_eq!(vex.apply(&mut result), 1);
+        assert!(result.matches.len() == 1 && result.matches[0].is_malicious());
+    }
+
+    #[test]
+    fn a_decision_on_another_cve_does_not_count_through_an_alias_of_a_merged_advisory() {
+        let purl = "pkg:pypi/x@1.0.0";
+        let left = |name: &str, aliases: &[&str]| {
+            let records = vec![
+                json!({"id": "GHSA-aaaa-aaaa-aaaa", "aliases": ["CVE-2024-2222"]}),
+                json!({"id": "PYSEC-2024-1", "aliases": ["CVE-2024-2222", "GHSA-bbbb-bbbb-bbbb"]}),
+            ];
+            let vex = json!({
+                "@context": "https://openvex.dev/ns/v0.2.0", "statements": [{
+                    "vulnerability": {"name": name, "aliases": aliases}, "status": "not_affected",
+                    "justification": "vulnerable_code_not_present", "products": [{"@id": purl}],
+                }],
+            });
+            let mut result = result(crate::matcher::findings(purl, records));
+            assert_eq!(result.matches.len(), 1);
+            let vex = VexInput::parse(&vex.to_string()).expect("vex");
+            vex.apply(&mut result);
+            result.matches.len()
+        };
+        assert_eq!(left("CVE-2024-1111", &["GHSA-bbbb-bbbb-bbbb"]), 1);
+        assert_eq!(left("CVE-2024-2222", &["GHSA-bbbb-bbbb-bbbb"]), 0);
+        assert_eq!(left("PYSEC-2024-1", &[]), 0);
+    }
+
+    #[test]
+    fn a_decision_on_a_merged_advisory_counts_only_for_the_problem_it_names() {
+        let purl = "pkg:deb/debian/x@1";
+        let row = |cve: &str| -> VulnMatch {
+            serde_json::from_value(json!({
+                "purl": purl, "osv_id": format!("DEBIAN-{cve}"), "cve_id": cve, "upstream": [cve],
+                "merged_advisories": [
+                    {"id": "DSA-1", "covers_others": true}, {"id": format!("DLA-{cve}")},
+                ],
+            }))
+            .expect("row")
+        };
+        let open_after = |name: &str, aliases: &[&str]| {
+            let vex = json!({
+                "@context": "https://openvex.dev/ns/v0.2.0", "statements": [{
+                    "vulnerability": {"name": name, "aliases": aliases}, "status": "not_affected",
+                    "justification": "vulnerable_code_not_present", "products": [{"@id": purl}],
+                }],
+            });
+            let mut result = result(vec![row("CVE-2024-1"), row("CVE-2024-2")]);
+            let vex = VexInput::parse(&vex.to_string()).expect("vex");
+            vex.apply(&mut result);
+            let open = result.matches.into_iter().filter_map(|m| m.cve_id);
+            open.collect::<Vec<_>>()
+        };
+        // Nobody decided on the CVEs of an advisory that is about several.
+        assert_eq!(open_after("DSA-1", &[]).len(), 2);
+        assert!(open_after("DSA-1", &["CVE-2024-1", "CVE-2024-2"]).is_empty());
+        assert_eq!(open_after("DLA-CVE-2024-1", &[]), ["CVE-2024-2"]);
+        assert_eq!(open_after("DSA-1", &["CVE-2024-1"]), ["CVE-2024-2"]);
+        assert_eq!(open_after("CVE-2024-1", &["DSA-1"]), ["CVE-2024-2"]);
+        assert_eq!(open_after("DEBIAN-CVE-2024-2", &[]), ["CVE-2024-1"]);
+        assert_eq!(open_after("CVE-2024-3", &["DSA-1"]).len(), 2);
     }
 }

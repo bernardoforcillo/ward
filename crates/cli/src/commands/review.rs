@@ -57,7 +57,7 @@ fn newly_exploited(rows: &[Finding<'_>], mut out: impl Write) -> io::Result<()> 
     }
     writeln!(
         out,
-        "### Newly exploited since the baseline (showing up to 25)\n\nProject | Package | Advisory | Source | Added to KEV\n---|---|---|---|---"
+        "### Newly exploited since the baseline (showing up to 25)\n\nProject | Package | Advisory | Source | Added to KEV | Exploited since (EUVD)\n---|---|---|---|---|---"
     )?;
     // One line for each CVE of an advisory that covers several.
     let lines = rows.iter().flat_map(|row| {
@@ -71,25 +71,27 @@ fn newly_exploited(rows: &[Finding<'_>], mut out: impl Write) -> io::Result<()> 
                     with_status(&c.cve_id, c.vex_status.as_deref()),
                     c.in_kev,
                     c.in_euvd_kev,
-                    c.kev_added_at,
+                    [c.kev_added_at, c.euvd_exploited_since],
                 )
             })
             .collect();
         if lines.is_empty() {
-            lines.push((row, advisory(row), m.in_kev, m.in_euvd_kev, m.kev_added_at));
+            let dates = [m.kev_added_at, m.euvd_exploited_since];
+            lines.push((row, advisory(row), m.in_kev, m.in_euvd_kev, dates));
         }
         lines
     });
-    for (row, id, in_kev, in_euvd_kev, added) in lines.take(25) {
+    for (row, id, in_kev, in_euvd_kev, dates) in lines.take(25) {
         let source = match (in_kev, in_euvd_kev) {
             (true, true) => "CISA KEV, ENISA EUVD",
             (true, false) => "CISA KEV",
             _ => "ENISA EUVD",
         };
-        let added = added.map_or_else(|| "—".to_string(), |t| t.strftime("%Y-%m-%d").to_string());
+        let [added, since] = dates
+            .map(|d| d.map_or_else(|| "—".to_string(), |t| t.strftime("%Y-%m-%d").to_string()));
         writeln!(
             out,
-            "{} | {} | {id} | {source} | {added}",
+            "{} | {} | {id} | {source} | {added} | {since}",
             cell(row.project),
             cell(&row.finding.purl),
         )?;

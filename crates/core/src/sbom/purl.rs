@@ -570,6 +570,37 @@ pub(crate) fn with_source_epoch(purl: &str, epochs: &HashMap<String, u32>) -> Op
     Some(format!("{start}?{}", pairs.join("&")))
 }
 
+/// The PURL of an OS package of the same distribution release in a version older than any fix, for
+/// which OSV returns every advisory it has about the package. `None` for Alpine: the version of its
+/// packages does not show the branch they are from, so that the fixes cannot be compared with it.
+pub(crate) fn before_every_fix(purl: &str) -> Option<String> {
+    let version = match purl.strip_prefix("pkg:")?.split_once('/')?.0 {
+        "rpm" => "0-0",
+        "deb" => "0",
+        _ => return None,
+    };
+    let (start, qualifiers) = purl.split('#').next()?.split_once('?')?;
+    let (name, _) = start.rsplit_once('@')?;
+    let source = match qualifier(purl, "upstream") {
+        // Syft gives the file name of the source package.
+        Some(source) => match split_source_rpm(&source) {
+            Some((name, _)) => Some(name.to_string()),
+            None => source.split('@').next().map(str::to_string),
+        },
+        None => None,
+    };
+    let mut pairs: Vec<String> = qualifiers
+        .split('&')
+        .filter(|pair| !pair.starts_with("epoch=") && !pair.starts_with("upstream="))
+        .map(str::to_string)
+        .collect();
+    // In alphabetical order, as in every PURL Ward writes.
+    pairs.extend(source.map(|source| format!("upstream={}", percent_encode(&source))));
+    let first = normalize_purl(Some(&format!("{name}@{version}?{}", pairs.join("&"))))?;
+    let is_known = !rpm_lookups(&first).is_empty() || os_source_package(&first).is_some();
+    is_known.then_some(first)
+}
+
 /// What to look up in OSV for an RPM package; empty without a known ecosystem.
 ///
 /// The OSV schema files all these advisories under the source package. The records of AlmaLinux

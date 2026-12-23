@@ -2,14 +2,17 @@
 
 pub mod bundle;
 pub mod cache;
+mod distribution;
 pub mod epss;
 pub mod error;
 pub mod euvd;
+mod fixes;
 pub mod hashfetch;
 pub mod http;
 pub mod kev;
 pub mod licenses;
 pub mod matcher;
+mod merge;
 pub mod models;
 pub mod nvd;
 pub mod osv;
@@ -30,7 +33,7 @@ use crate::error::Result;
 use crate::models::{EnrichProvider, SbomEntity, ScanResult};
 use crate::pipeline::ScanPipeline;
 use crate::providers::{
-    CisaKevProvider, EpssEnricher, EuvdEnricher, NativeSbomProvider, NvdEnricher,
+    CisaKevProvider, EpssEnricher, EuvdEnricher, MatchEnricher, NativeSbomProvider, NvdEnricher,
     OsvAdvisoryProvider,
 };
 
@@ -51,6 +54,26 @@ pub struct ScanOptions {
     pub license_lookup: bool,
     /// Exclusions and project selection inside the target directory.
     pub scope: scope::Scope,
+    /// Gets what the user should know while the scan runs, such as how long a lookup takes.
+    pub notice: Option<fn(&str)>,
+}
+
+impl ScanOptions {
+    /// The requested enrichers of findings, in a fixed order. NVD comes before EUVD: the score of
+    /// EUVD can be lower, and NVD is only asked for findings without a score.
+    pub(crate) fn enrichers<'a>(&self, cache: &'a Cache) -> Vec<Box<dyn MatchEnricher + 'a>> {
+        let mut enrichers: Vec<Box<dyn MatchEnricher + 'a>> = Vec::new();
+        if self.enrich.contains(&EnrichProvider::Epss) {
+            enrichers.push(Box::new(EpssEnricher::default()));
+        }
+        if self.enrich.contains(&EnrichProvider::Nvd) {
+            enrichers.push(Box::new(NvdEnricher::new(cache, self.notice)));
+        }
+        if self.enrich.contains(&EnrichProvider::Euvd) {
+            enrichers.push(Box::new(EuvdEnricher::new(cache)));
+        }
+        enrichers
+    }
 }
 
 /// Fill missing licenses from deps.dev when `--enrich licenses` is on.
@@ -96,24 +119,11 @@ pub fn run_scan(opts: &ScanOptions, cache: &Cache) -> Result<ScanResult> {
     let sbom_provider = NativeSbomProvider::new().with_excluded_dirs(excluded);
     let advisory_provider = OsvAdvisoryProvider::new(cache);
     let kev_provider = CisaKevProvider::new(cache, false);
-    let nvd_enricher = NvdEnricher::default();
-    let epss_enricher = EpssEnricher::default();
-    let euvd_enricher = EuvdEnricher::new(cache);
+    let enrichers = opts.enrichers(cache);
 
     let mut pipeline = ScanPipeline::new(&sbom_provider, &advisory_provider, &kev_provider);
-    // Fixed order (EPSS, EUVD, NVD) regardless of how the providers were requested.
-    for provider in [
-        EnrichProvider::Epss,
-        EnrichProvider::Euvd,
-        EnrichProvider::Nvd,
-    ] {
-        if opts.enrich.contains(&provider) {
-            pipeline = match provider {
-                EnrichProvider::Epss => pipeline.with_enricher(&epss_enricher),
-                EnrichProvider::Euvd => pipeline.with_enricher(&euvd_enricher),
-                EnrichProvider::Nvd => pipeline.with_enricher(&nvd_enricher),
-            };
-        }
+    for enricher in &enrichers {
+        pipeline = pipeline.with_enricher(enricher.as_ref());
     }
 
     let mut result = pipeline.execute(&opts.target)?;

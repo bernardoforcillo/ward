@@ -1,6 +1,6 @@
 //! Canonical scan, SBOM, and KEV data models.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
@@ -215,6 +215,13 @@ pub const LIFECYCLE_STATUS_PROP: &str = "ward:lifecycle:status";
 /// Property with the message or the suggested replacement that the lockfile gives with it.
 pub const LIFECYCLE_NOTE_PROP: &str = "ward:lifecycle:note";
 
+/// Property with the PURL of the distribution package whose file list names the file that a language
+/// package was found by, or several PURLs with spaces between them, for as many copies.
+pub const DISTRIBUTION_PACKAGE_PROP: &str = "ward:distribution:package";
+/// Property with the vulnerabilities that were found for the version of a language package, but are
+/// left to the advisories of the distribution package that installed it.
+pub const DISTRIBUTION_ANSWERED_PROP: &str = "ward:distribution:answered";
+
 /// Normalized software component from an SBOM.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Component {
@@ -303,6 +310,9 @@ pub struct CveStatus {
     /// Whether ENISA EUVD marks this CVE as actively exploited.
     #[serde(default)]
     pub in_euvd_kev: bool,
+    /// Since when, as EUVD states it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub euvd_exploited_since: Option<Timestamp>,
     /// Whether this CVE appears in the CISA KEV catalog.
     #[serde(default)]
     pub in_kev: bool,
@@ -332,10 +342,30 @@ pub struct DistributorRating {
     pub rating: String,
 }
 
+/// Another advisory about the problem of a finding, which has no row of its own.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergedAdvisory {
+    /// OSV advisory identifier.
+    pub id: String,
+    /// Severity this advisory states.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub severity: Option<String>,
+    /// Fixed releases this advisory states.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fixed_versions: Vec<String>,
+    /// Its summary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    /// Whether it is about several CVEs, of which that of the finding is only one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub covers_others: bool,
+}
+
 /// A matched vulnerability for a component, enriched with CISA KEV status.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VulnMatch {
-    /// Fixed releases reported by OSV for the matching package and SemVer interval.
+    /// Fixed releases that the OSV records of the finding state for this package and version, and for
+    /// this release of a distribution. Several when they differ or the branch is not certain.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fixed_versions: Vec<String>,
     /// Component Package URL.
@@ -349,6 +379,10 @@ pub struct VulnMatch {
     /// OSV advisory identifier.
     #[serde(default)]
     pub osv_id: Option<String>,
+    /// The other advisories for this package about the same problem. One that covers several CVEs is
+    /// in the row of each.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub merged_advisories: Vec<MergedAdvisory>,
     /// Primary CVE identifier, if present.
     #[serde(default)]
     pub cve_id: Option<String>,
@@ -359,16 +393,32 @@ pub struct VulnMatch {
     /// advisory has no score.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub distributor_rating: Option<DistributorRating>,
+    /// Where [`Self::severity`] and the scores come from when an advisory of the finding states none
+    /// and the others none that is as high, e.g. `OSV record of CVE-2024-24790`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub severity_source: Option<String>,
     /// CVSS v3 base score, if available.
     #[serde(default)]
     pub cvss_v3: Option<f64>,
     /// CVSS v4.0 base score, if the advisory carries a `CVSS:4.0/…` vector.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cvss_v4: Option<f64>,
-    /// Whether enrichment found no score for some of the CVEs this match covers, so the real
-    /// severity may be higher than the one shown.
+    /// CVSS v2.0 base score of a CVE for which enrichment found no newer one. Its scale has no
+    /// critical level.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cvss_v2: Option<f64>,
+    /// Whether some of the CVEs this match covers have no known v3 or v4 score, or the lookup of one
+    /// failed, so the real severity may be higher than the one shown.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub score_incomplete: bool,
+    /// Whether a score lookup failed, so that the scores of other sources do not make the match
+    /// complete. Only needed while enriching.
+    #[serde(skip)]
+    pub score_lookup_failed: bool,
+    /// Whether one of the advisories merged into this match has no v3 score, although the match has
+    /// that of another. Only needed while enriching, which then still looks for a higher one.
+    #[serde(skip)]
+    pub score_missing: bool,
     /// Optional EPSS exploit probability (`0.0..=1.0`).
     #[serde(default)]
     pub epss: Option<f64>,
@@ -381,6 +431,9 @@ pub struct VulnMatch {
     /// Whether ENISA EUVD marks this vulnerability as actively exploited.
     #[serde(default)]
     pub in_euvd_kev: bool,
+    /// Since when, as EUVD states it: the earliest date of the CVEs this match covers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub euvd_exploited_since: Option<Timestamp>,
     /// Whether this CVE appears in the CISA KEV catalog.
     #[serde(default)]
     pub in_kev: bool,
@@ -482,6 +535,7 @@ impl VulnMatch {
                 one.kev_ransomware.clone_from(&status.kev_ransomware);
                 if euvd_explained {
                     one.in_euvd_kev = status.in_euvd_kev;
+                    one.euvd_exploited_since = status.euvd_exploited_since;
                 }
                 if status.vex_status.is_some() {
                     one.vex_status.clone_from(&status.vex_status);
@@ -500,6 +554,13 @@ impl VulnMatch {
     /// in either CISA KEV or ENISA EUVD.
     pub fn is_exploited(&self) -> bool {
         self.in_kev || self.in_euvd_kev
+    }
+
+    /// Whether the CISA due date has passed at `now`. It is a day (in UTC), and still allows for a
+    /// remediation on that day.
+    pub fn is_kev_overdue(&self, now: Timestamp) -> bool {
+        let day = |time: Timestamp| time.to_zoned(jiff::tz::TimeZone::UTC).date();
+        self.in_kev && self.kev_due_date.is_some_and(|due| day(due) < day(now))
     }
 
     /// Return `true` when the package is known malware (a `MAL-*` advisory) rather than
@@ -524,8 +585,14 @@ impl VulnMatch {
                 .is_some_and(|s| s.eq_ignore_ascii_case("NONE"))
     }
 
+    /// IDs of the advisories behind this finding, the shown one first.
+    pub fn advisory_ids(&self) -> impl Iterator<Item = &str> {
+        let merged = self.merged_advisories.iter().map(|other| other.id.as_str());
+        self.osv_id.as_deref().into_iter().chain(merged)
+    }
+
     /// Severity from 4 (critical) to 1 (low), or 0 when unknown or none.
-    fn severity_rank(&self) -> u8 {
+    pub(crate) fn severity_rank(&self) -> u8 {
         match self
             .severity
             .as_deref()
@@ -825,6 +892,13 @@ impl ScanResult {
         self.matches.iter().filter(|m| m.is_exploited()).collect()
     }
 
+    /// Each package known to be malicious once, with its first advisory.
+    pub fn malicious_packages(&self) -> Vec<&VulnMatch> {
+        let mut seen = HashSet::new();
+        let malicious = self.matches.iter().filter(|m| m.is_malicious());
+        malicious.filter(|m| seen.insert(&m.purl)).collect()
+    }
+
     /// Evaluate whether this scan result triggers the configured `--fail-on` threshold.
     ///
     /// A known malicious package fails every threshold except [`FailOn::None`].
@@ -837,9 +911,7 @@ impl ScanResult {
             FailOn::Kev => self.matches.iter().any(VulnMatch::is_exploited),
             FailOn::KevOverdue => {
                 let now = Timestamp::now();
-                self.matches
-                    .iter()
-                    .any(|m| m.in_kev && m.kev_due_date.is_some_and(|due| due < now))
+                self.matches.iter().any(|m| m.is_kev_overdue(now))
             }
             FailOn::Critical | FailOn::High => {
                 let cutoff = if threshold == FailOn::Critical { 4 } else { 3 };
@@ -916,6 +988,14 @@ mod kev_overdue_tests {
         assert!(!result_with(Some(future), true).fails(FailOn::KevOverdue));
         assert!(!result_with(None, true).fails(FailOn::KevOverdue));
         assert!(!result_with(Some(past), false).fails(FailOn::KevOverdue));
+        // The day itself, which the catalog states without a time, is not past.
+        let due = Some("2026-12-23T00:00:00Z".parse().unwrap());
+        let overdue =
+            |now: &str| result_with(due, true).matches[0].is_kev_overdue(now.parse().unwrap());
+        assert!(!overdue("2026-12-22T23:59:59Z"));
+        assert!(!overdue("2026-12-23T07:00:00Z"));
+        assert!(!overdue("2026-12-23T23:59:59Z"));
+        assert!(overdue("2026-12-24T00:00:00Z"));
         // Plain `kev` still fails on a not-yet-due finding.
         assert!(result_with(Some(future), true).fails(FailOn::Kev));
     }
@@ -990,7 +1070,11 @@ mod malicious_tests {
                 assert!(result.fails(level), "{level:?}");
             }
             assert!(!result.fails(FailOn::None));
+            assert_eq!(result.malicious_packages().len(), 1);
         }
+        let mut twice = scan(serde_json::json!({"purl": "pkg:npm/a@1.0.0", "osv_id": "MAL-1"}));
+        twice.matches.extend(twice.matches.clone());
+        assert_eq!(twice.malicious_packages().len(), 1);
     }
 
     #[test]

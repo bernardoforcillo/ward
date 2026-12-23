@@ -15,7 +15,7 @@ All notable changes to this project will be documented here.
 - Check trends via `ward history` and MCP, with searchable findings and baseline license changes.
 - Compare historical check IDs and select named baselines.
 - Offline `ward review` for current and baseline JSON, with project-aware findings,
-  license changes, coverage gaps and fixed releases from matching OSV SemVer ranges.
+  license changes, coverage gaps and fixed releases from the matching OSV ranges.
 - GitHub job summaries, numeric Action outputs, optional Markdown and CycloneDX files,
   example pull request and GitLab pipelines, a Rust benchmark runner and a read-only MCP server.
 - `ward set-baseline` accepts a check ID from `ward history`, also with the S3 backend. `--save-check` prints the ID of the saved check on `stderr` and records the Git commit, also without the `git` program.
@@ -101,6 +101,14 @@ All notable changes to this project will be documented here.
   looked up, until a person has accepted that.
 - `ward-core`: `sbom::{SbomFile, SbomDiff, diff_sboms}`, `sanitize::without_credentials`, and
   `looked_up` on `ScanResult` and `WorkspaceScanResult`.
+- `--enrich euvd` keeps the date since when ENISA EUVD states that a CVE is exploited: `euvd_exploited_since`
+  in JSON, SARIF and MCP, `ward:euvd-exploited-since` in CycloneDX VEX, and in the table and `ward review`.
+- NVD answers are cached for 24 hours. `WARD_NVD_MAX_MINUTES` limits how long a scan asks NVD (default 10
+  minutes).
+- Libraries in container images name the rpm, dpkg or apk package that installed them in the property
+  `ward:distribution:package`, when the file and its digest are in the package database.
+- Known malicious packages are named with version and advisory in the table header, the summary and the
+  `--fail-on` failure line, and counted in Markdown.
 
 ### Changed
 - `Wrote ...` messages of `--output` are printed on `stderr` instead of `stdout`.
@@ -141,7 +149,7 @@ All notable changes to this project will be documented here.
   components instead of being left out. Maven version ranges and dependencies with an unresolved
   group are treated the same way.
 - Workspace scans load and refresh the CISA KEV catalog once instead of once per project, and look up each CVE once per enrichment source. License, EUVD and NVD lookups reuse their connections.
-- `ward-core`: `NvdEnricher` and `EpssEnricher` are created with `default()`, `KevIndex::entries` is an `Arc`, `VulnMatch` has the field `score_incomplete`, and `fetch_epss_batch_counted` is replaced by `fetch_epss_batch_reporting`, which returns the CVEs that failed.
+- `ward-core`: `EpssEnricher` is created with `default()`, `KevIndex::entries` is an `Arc`, `VulnMatch` has the field `score_incomplete`, and `fetch_epss_batch_counted` is replaced by `fetch_epss_batch_reporting`, which returns the CVEs that failed.
 - A scan without open or triaged findings writes no OpenVEX or CSAF document, and a regular file from an
   earlier scan at the same `--output` path is removed. A file behind a link stays, and Ward says so. The
   bundle then has no `vex.csaf.json`.
@@ -207,6 +215,31 @@ All notable changes to this project will be documented here.
 - When an advisory detail cannot be fetched, the summary and severity of an expired one describe the finding.
   Its CVEs and affected versions are not used, as they may be outdated. The package still counts as not
   verified.
+- Advisories about the same problem of a package, such as GHSA and PYSEC or `DEBIAN-CVE-...` and a DSA, are one
+  finding. The others are listed in `merged_advisories`. The number of findings can therefore drop. `ward
+  review` recognizes findings of older reports under their other ID, and VEX decisions on them still apply. A
+  decision on an advisory for several CVEs closes the finding of a single CVE only when it names that CVE.
+- Findings with an advisory that states no severity take a higher one from the OSV record of their CVE, named in
+  `severity_source`. `--fail-on high` and `critical` can therefore fail for Go standard library, openSUSE, SUSE
+  and Drupal findings that passed before with a warning.
+- Findings for a library that a distribution package installed, such as `urllib3` from `python3-urllib3`, are
+  left to that package when it lists the same CVEs with a severity that is not lower, or when its version shows
+  that the installed build has the distribution's fix (Debian, Ubuntu, Red Hat, AlmaLinux and Rocky Linux). A
+  warning counts them and the property `ward:distribution:answered` names the CVEs. Scans of such images can
+  report fewer findings than before.
+- `--enrich nvd` keeps to the public request limits of NVD (5 requests in 30 seconds without an API key, 50
+  with one), waits as long as NVD asks, and says beforehand how long the lookup takes. Scans with many CVEs
+  without a CVSS v3 score take longer than before, but get their scores.
+- Warnings about failed EUVD, EPSS and NVD lookups name the CVEs (up to 100).
+- A CVE with only a CVSS v2 score is no longer shown as CVSS v3. The score is in `cvss_v2` and gives HIGH at
+  most, and the finding carries `score_incomplete` when its severity comes from it.
+- `ward review` has the column `Exploited since (EUVD)` in the list of newly exploited findings.
+- `ward-core`: `NvdEnricher::new` takes the cache and a notice function, `EuvdRecord` has `scores` and
+  `exploited_since` instead of `base_score`, `nvd::scores_from_nvd` and `nvd::NvdClient` replace
+  `cvss_from_nvd`, `enrich_cve` and `enrich_cve_with`, `ScanOptions` has the field `notice`, `VulnMatch` has
+  `merged_advisories`, `severity_source`, `cvss_v2`, `euvd_exploited_since`, `score_lookup_failed` and
+  `score_missing`, `CveStatus` has `euvd_exploited_since`, and `AdvisoryProvider` has `rate_unscored` with a
+  default.
 
 ### Fixed
 - `ward scan . | head` and other commands panicked with exit code 101 when the reader closed the pipe. Ward
@@ -310,8 +343,35 @@ All notable changes to this project will be documented here.
   `GPL-3.0-only` is on the list. It passed before.
 - CycloneDX: a component with several licenses, one of them an expression, is written as one combined
   expression. The former output was invalid against the CycloneDX 1.6 schema.
+- Go modules with an upper-case letter in their path, such as `github.com/Masterminds/goutils`, were reported
+  without findings although OSV has advisories for them. They are now also looked up by name.
+- Fixed releases are shown for all ecosystems whose OSV records state them, including PyPI, Maven, Packagist,
+  scoped npm packages, Go and RustSec records whose range starts with a pre-release, and the packages of
+  distributions. When the branch cannot be decided, all candidates are listed, or none.
+- SBOM files with packages of Red Hat Enterprise Linux no longer get findings from advisories that are only for
+  another major release.
+- Ubuntu advisories without a CVSS score use the Ubuntu priority.
+- **CVEs that only ENISA EUVD marks as exploited passed `--fail-on kev`.** Ward read a field that the service
+  does not send. Run scans with `--enrich euvd` or `all` again; cached EUVD answers of older versions are
+  dropped. `ward review` may list such findings as newly exploited once.
+- EPSS scores from EUVD were 100 times too high, because EUVD states percent. Scores from `--enrich epss` were
+  right.
+- An answer in which EUVD reports too many requests is no longer taken for "no record".
+- `--enrich all` could show a lower severity than `--enrich nvd`, because a score from EUVD kept Ward from
+  asking NVD.
+- EUVD records without a score were stored as CVSS 0.0 with severity NONE.
+- NVD scores: the highest score of a CVSS version counts instead of the first one listed, CVSS v4.0 scores are
+  read, and v4.0 scores from EUVD are no longer shown as v3.
+- Without an API key most NVD lookups of a larger scan failed at the request limit.
+- A KEV finding counted as overdue on the due date itself. It is overdue from the next day (UTC).
+- A server that accepts a request but never answers no longer blocks a scan.
+- `ward report` and `ward scan` exited with 0 or the gate's code when the table could not be written, for example
+  on a full disk. They now exit with 2, like the other formats. A closed pipe still keeps the exit code.
+- Deprecation messages in `pnpm-lock.yaml` with escapes that JSON does not know, such as `\xNN`, `\_`, `\e` or an
+  escaped line break, were shown undecoded.
 
 ### Security
+- Control characters are removed from the deprecation messages of lockfiles before they are recorded.
 - Control characters in package names, paths, licenses and advisory text are replaced in terminal output, so a scanned repository can no longer send escape codes or forge CI log commands. Markdown reports no longer pass on HTML or links from such values.
 - `ward sbom verify` accepted a signed SBOM altered with duplicate JSON keys. Such documents are now rejected.
 - `ward review` and `ward mcp` ignore files in the check history that Ward did not name or that are dated in the future, so a planted file cannot outrank every real check.

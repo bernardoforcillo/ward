@@ -169,10 +169,12 @@ fn build_sarif_document(entries: &[(String, &VulnMatch)]) -> Value {
                 "severity": m.severity,
                 "cvss_v3": m.cvss_v3,
                 "cvss_v4": m.cvss_v4,
+                "cvss_v2": m.cvss_v2,
                 "epss": m.epss,
                 "epss_percentile": m.epss_percentile,
                 "euvd_id": m.euvd_id,
                 "in_euvd_kev": m.in_euvd_kev,
+                "euvd_exploited_since": m.euvd_exploited_since,
                 "in_kev": m.in_kev,
                 "fixed_versions": m.fixed_versions,
                 "vex_status": m.vex_status,
@@ -180,6 +182,12 @@ fn build_sarif_document(entries: &[(String, &VulnMatch)]) -> Value {
         });
         if let Some(stated) = &m.distributor_rating {
             result["properties"]["distributor_rating"] = json!(stated);
+        }
+        if let Some(source) = &m.severity_source {
+            result["properties"]["severity_source"] = json!(source);
+        }
+        if !m.merged_advisories.is_empty() {
+            result["properties"]["merged_advisories"] = json!(m.merged_advisories);
         }
         let cves: Vec<Value> = cves_with_status(m)
             .map(|c| json!({ "cve_id": c.cve_id, "vex_status": c.vex_status }))
@@ -246,6 +254,30 @@ pub fn render_workspace_sarif(result: &WorkspaceScanResult) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn all_formats_name_the_merged_advisories_and_the_source_of_the_severity() {
+        use crate::report::{render_csaf, render_markdown, render_vex};
+        let result: ScanResult = serde_json::from_value(json!({
+            "target": ".", "scanned_at": "2026-01-01T00:00:00Z", "sbom": {},
+            "matches": [{
+                "purl": "pkg:golang/stdlib@1.21.0", "osv_id": "GO-1", "cve_id": "CVE-2024-1",
+                "merged_advisories": [{"id": "GHSA-1"}], "severity": "CRITICAL", "cvss_v3": 9.8,
+                "severity_source": "OSV record of CVE-2024-1",
+            }],
+        }))
+        .unwrap();
+        let sarif = render_sarif(&result).to_string();
+        let vex = render_vex(&result).to_string();
+        let csaf = render_csaf(&result).to_string();
+        let markdown = render_markdown(&result);
+        for text in [&sarif, &vex, &markdown] {
+            assert!(text.contains("OSV record of CVE-2024-1"), "{text}");
+        }
+        for text in [&sarif, &csaf] {
+            assert!(text.contains("GHSA-1"), "{text}");
+        }
+    }
 
     #[test]
     fn message_names_the_fixed_version() {

@@ -179,6 +179,7 @@ fn call(
                         ]
                         .into_iter()
                         .flatten()
+                        .chain(item.merged_advisories.iter().map(|other| other.id.as_str()))
                         .chain(row.newly_exploited_cves.iter().map(|c| c.cve_id.as_str()))
                         .any(|value| value.to_ascii_lowercase().contains(&query))
                 })
@@ -197,12 +198,19 @@ fn call(
                         "severity": item.severity,
                         "in_kev": item.in_kev,
                         "in_euvd_kev": item.in_euvd_kev,
+                        "euvd_exploited_since": item.euvd_exploited_since,
                         "kev_added_at": item.kev_added_at,
                         "fixed_versions": item.fixed_versions,
                         "vex_status": item.vex_status
                     });
                     if let Some(stated) = &item.distributor_rating {
                         value["distributor_rating"] = json!(stated);
+                    }
+                    if let Some(source) = &item.severity_source {
+                        value["severity_source"] = json!(source);
+                    }
+                    if !item.merged_advisories.is_empty() {
+                        value["merged_advisories"] = json!(item.merged_advisories);
                     }
                     if let Some(triage) = &item.triage {
                         value["triage"] = json!(triage);

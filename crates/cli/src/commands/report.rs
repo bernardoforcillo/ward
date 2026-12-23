@@ -40,11 +40,14 @@ pub fn run(args: ReportArgs, log: LogArgs) -> ExitCode {
         );
     }
     if format == OutputFormat::Table {
-        match &report {
+        let printed = match &report {
             Report::Single(scan) => render::print_table(scan),
             Report::Workspace(ws) => render::print_workspace_table(ws),
-        }
-        return ExitCode::SUCCESS;
+        };
+        return match printed {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => exit_with(2, Some(&format!("cannot write to stdout: {err}"))),
+        };
     }
 
     let (findings, components, unverified, unread) = match &report {

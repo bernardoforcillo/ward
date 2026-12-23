@@ -158,7 +158,9 @@ pub(crate) fn public_vcs_url(raw: &str) -> Option<String> {
 pub(crate) fn record_lifecycle(comp: &mut Component, status: &str, note: &str) {
     comp.properties
         .insert(LIFECYCLE_STATUS_PROP.to_string(), status.to_string());
-    let note = without_userinfo(note);
+    // Escapes in a lockfile can stand for the codes that control a terminal.
+    let is_text = |c: &char| c.is_whitespace() || !c.is_control();
+    let note = without_userinfo(&note.chars().filter(is_text).collect::<String>());
     let note = note.split_whitespace().collect::<Vec<_>>().join(" ");
     if !note.is_empty() {
         comp.properties

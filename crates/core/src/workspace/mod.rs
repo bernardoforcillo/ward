@@ -162,6 +162,14 @@ impl WorkspaceScanResult {
             .count()
     }
 
+    /// Packages of all projects that are known to be malicious; see [`ScanResult::malicious_packages`].
+    pub fn malicious_packages(&self) -> Vec<&VulnMatch> {
+        let mut seen = std::collections::HashSet::new();
+        let projects = self.projects.iter();
+        let all = projects.flat_map(|p| p.result.malicious_packages());
+        all.filter(|m| seen.insert(&m.purl)).collect()
+    }
+
     /// Merge all unique components across all projects into a unified workspace [`SbomDocument`].
     pub fn merged_sbom(&self) -> SbomDocument {
         let mut seen: HashMap<String, usize> = HashMap::new();

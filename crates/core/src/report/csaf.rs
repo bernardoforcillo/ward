@@ -124,7 +124,7 @@ fn build<'a>(sbom: &SbomDocument, findings: impl Iterator<Item = &'a VulnMatch>)
     for m in &matches {
         let id = primary_id(m);
         let g = groups.entry(id).or_default();
-        if let Some(osv) = &m.osv_id {
+        for osv in m.advisory_ids() {
             add_id(g, "OSV", osv);
         }
         if let Some(euvd) = &m.euvd_id {
