@@ -223,6 +223,12 @@ impl NativeSbomProvider {
         self
     }
 
+    /// Whether to list the GitHub Actions that workflows use (see [`crate::scope::Scope`]).
+    pub fn with_github_actions(mut self, wanted: bool) -> Self {
+        self.scanner = self.scanner.with_github_actions(wanted);
+        self
+    }
+
     /// Wrap a custom [`NativeSbomScanner`].
     pub fn with_scanner(scanner: NativeSbomScanner) -> Self {
         Self {

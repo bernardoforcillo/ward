@@ -1055,6 +1055,37 @@ impl LockfileParser for PythonTomlLockParser {
     }
 }
 
+/// Parses the lockfile that uv writes next to a script with dependencies of its own, such as
+/// `sync.py.lock`. It has the format of `uv.lock`; a `pyproject.toml` in the folder does not concern it.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct UvScriptLockParser;
+
+/// Whether `name` can be the name of such a file. Tools that lock a file while they use it also
+/// create one, without packages.
+pub(crate) fn is_script_lock(name: &str) -> bool {
+    name.len() > ".py.lock".len() && name.ends_with(".py.lock")
+}
+
+impl LockfileParser for UvScriptLockParser {
+    fn ecosystem(&self) -> &'static str {
+        "pypi"
+    }
+
+    fn matches(&self, path: &Path) -> bool {
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(is_script_lock)
+    }
+
+    fn parse(&self, content: &str) -> Vec<Component> {
+        PythonTomlLockParser.parse(content)
+    }
+
+    fn parse_graph(&self, content: &str, _manifest: Option<&str>) -> ParsedLockfile {
+        PythonTomlLockParser.parse_graph(content, None)
+    }
+}
+
 /// Public and local part of a version in the spelling of PEP 440, under which `2023.07.22` equals
 /// `2023.7.22` and `1.0` equals `v1.0.0`. What is no PEP 440 version stays as it is.
 fn pep440_key(version: &str) -> (String, Option<String>) {

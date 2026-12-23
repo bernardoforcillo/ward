@@ -1043,3 +1043,41 @@ fn a_missing_dependency_of_the_product_stays_visible_after_a_conversion() {
         }
     }
 }
+
+#[test]
+fn lockfile_of_a_uv_script_is_read_without_the_project_next_to_it() {
+    // Shortened from `scripts/create-python-mirror.py.lock` of astral-sh/uv.
+    let lock = r#"version = 1
+requires-python = ">=3.12"
+
+[manifest]
+requirements = [
+    { name = "httpx", specifier = "~=0.27" },
+]
+
+[[package]]
+name = "httpx"
+version = "0.27.2"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "idna" },
+]
+
+[[package]]
+name = "idna"
+version = "3.10"
+source = { registry = "https://pypi.org/simple" }
+"#;
+    let project = "[project]\nname = \"x\"\ndependencies = [\"idna\"]\n";
+    let document = scan_files(&[
+        ("mirror.py.lock", lock),
+        ("pyproject.toml", project),
+        // A tool that locks a file while it uses it.
+        ("busy.py.lock", "4711"),
+    ]);
+    let purls = document.components.iter().filter_map(|c| c.purl.as_deref());
+    let purls: Vec<_> = purls.collect();
+    assert_eq!(purls, ["pkg:pypi/httpx@0.27.2", "pkg:pypi/idna@3.10"]);
+    assert_eq!(document.root_dependencies, ["pkg:pypi/httpx@0.27.2"]);
+    assert!(document.unread_inputs.is_empty());
+}

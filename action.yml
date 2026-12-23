@@ -35,6 +35,10 @@ inputs:
     description: "Comma-separated monorepo projects to scan, by name or path (default: all)."
     required: false
     default: ""
+  github-actions:
+    description: "Also list the GitHub Actions that the workflows in the target use, and look up those with a full version tag. Off by default: they build the product and are not part of it."
+    required: false
+    default: "false"
   no-vex:
     description: "Do not apply the ward.openvex.json at the root of the scanned directory, which a pull request can change."
     required: false
@@ -135,6 +139,7 @@ runs:
     INPUT_WORKSPACE: ${{ inputs.workspace }}
     INPUT_EXCLUDE: ${{ inputs.exclude }}
     INPUT_PROJECT: ${{ inputs.project }}
+    INPUT_GITHUB_ACTIONS: ${{ inputs.github-actions }}
     INPUT_NO_VEX: ${{ inputs.no-vex }}
     INPUT_SBOM_ONLY: ${{ inputs.sbom-only }}
     INPUT_FORMAT: ${{ inputs.format }}

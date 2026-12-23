@@ -26,6 +26,19 @@ them with the release, without a change of their own. The sections below have th
   older baseline shows them as changed. Store a new baseline after the update.
 
 ### Added
+- `--github-actions` (Action input `github-actions`) lists the GitHub Actions and reusable workflows that
+  workflows and `action.yml` files use, with the commit, tag or branch as written, and looks up those with a
+  full version tag. Commits, branches and short tags are reported as not looked up. The option is off by
+  default, because actions build the product and are not part of it; a warning then names the workflows.
+  Local actions are read too, also in folders named `build` or `dist`; a warning names those that are not in
+  the scanned directory.
+- Gradle lockfiles of build scripts and settings and those in `gradle/dependency-locks` (unless the single
+  lockfile of the project has the same configuration), uv lockfiles of scripts (`<script>.py.lock`),
+  `packages.<project>.config` of NuGet and `gems.locked` are read. Their findings can fail an existing gate.
+- The warning about manifests without a lockfile also covers `requirements.in`, `deno.json`, `gems.rb`,
+  `conanfile.py`, `rebar.config`, `shard.yml`, `cpanfile`, `Project.toml` and `*.cabal`. Another names files Ward
+  cannot read at all: `build.sbt`, `ivy.xml`, conda `environment.yml`, `Cartfile` and `MODULE.bazel`. Members of
+  cabal, Deno and rebar projects count as covered by the lockfile of the root.
 - Ward records whether a lockfile lists a package only for development or tests (npm, pnpm, Poetry, uv, Pipenv,
   PDM, Composer, Maven, Gradle, `packages.config` and Mix), in the property `ward:dependency:scope`. Runtime
   use anywhere wins, and what a file does not state stays unknown. Groups of Poetry, uv and PDM count only when
@@ -172,6 +185,8 @@ them with the release, without a change of their own. The sections below have th
   SPDX, and a warning counts the declared licenses it cannot read.
 
 ### Changed
+- `pkg:github` packages without a full version, such as PlatformIO libraries pinned to a branch or commit, are
+  reported as not looked up. Before, they counted as checked although OSV cannot find them this way.
 - A scan without any CISA KEV catalog writes the requested files instead of stopping before them. It still exits
   with code 2, also with `--allow-partial`.
 - Numbers that a scan could not know are no longer 0, but `null` in JSON and MCP, empty in the Action outputs and

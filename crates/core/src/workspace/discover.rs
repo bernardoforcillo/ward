@@ -12,7 +12,11 @@ use serde_json::Value;
 
 use crate::error::{Result, WardError};
 use crate::sbom::NativeSbomScanner;
+use crate::sbom::native::dotnet::NugetConfigParser;
+use crate::sbom::native::github_actions::is_actions_file;
 use crate::sbom::native::jar::{is_java_archive, is_left_out};
+use crate::sbom::native::java::{GradleBuildLockParser, GradleLockParser};
+use crate::sbom::native::python::UvScriptLockParser;
 use crate::sbom::native::python_locks::PylockParser;
 use crate::sbom::native::{LockfileParser, inputs, msbuild};
 use crate::scope::Scope;
@@ -62,7 +66,9 @@ pub fn detect_ecosystems(dir: &Path) -> Vec<String> {
         || dir.join("uv.lock").is_file()
         || dir.join("pdm.lock").is_file()
         || dir.join("Pipfile.lock").is_file()
-        || has_file(dir, |path| PylockParser.matches(path))
+        || has_file(dir, |path| {
+            PylockParser.matches(path) || UvScriptLockParser.matches(path)
+        })
         || dir.join("pyproject.toml").is_file()
     {
         set.insert("pypi".to_string());
@@ -73,14 +79,18 @@ pub fn detect_ecosystems(dir: &Path) -> Vec<String> {
     if dir.join("composer.lock").is_file() || dir.join("composer.json").is_file() {
         set.insert("composer".to_string());
     }
-    if dir.join("pom.xml").is_file() || dir.join("gradle.lockfile").is_file() {
+    if dir.join("pom.xml").is_file()
+        || has_file(dir, |path| {
+            GradleLockParser.matches(path) || GradleBuildLockParser.matches(path)
+        })
+    {
         set.insert("maven".to_string());
     }
-    if dir.join("Gemfile.lock").is_file() {
+    if dir.join("Gemfile.lock").is_file() || dir.join("gems.locked").is_file() {
         set.insert("gem".to_string());
     }
     if dir.join("packages.lock.json").is_file()
-        || dir.join("packages.config").is_file()
+        || has_file(dir, |path| NugetConfigParser.matches(path))
         || has_file(dir, msbuild::is_project_file)
     {
         set.insert("nuget".to_string());
@@ -160,8 +170,8 @@ fn is_lockfile_name(name: &str) -> bool {
             | "pom.xml"
             | "gradle.lockfile"
             | "Gemfile.lock"
+            | "gems.locked"
             | "packages.lock.json"
-            | "packages.config"
             | "pubspec.lock"
             | "Package.resolved"
             | "mix.lock"
@@ -183,6 +193,7 @@ fn is_lockfile_name(name: &str) -> bool {
             | ".terraform.lock.hcl"
     ) || (name.starts_with("requirements") && name.ends_with(".txt"))
         || PylockParser.matches(Path::new(name))
+        || NugetConfigParser.matches(Path::new(name))
         || msbuild::is_project_file(Path::new(name))
 }
 
@@ -505,15 +516,20 @@ pub fn discover_workspace_scoped(root: &Path, scope: &Scope) -> Result<Vec<Works
     if by_rel.len() > 1 && !by_rel.contains_key(".") {
         let owned: HashSet<PathBuf> = by_rel.values().map(|p| p.path.clone()).collect();
         let mut stray = Vec::new();
-        let scanner = NativeSbomScanner::with_default_parsers();
+        let scanner =
+            NativeSbomScanner::with_default_parsers().with_github_actions(scope.github_actions);
         walk_for_stray_inputs(root, root, &scanner, &owned, &excluded, &mut stray);
         for dir in stray {
             let rel = relative_label(root, &dir);
+            let mut ecosystems = detect_ecosystems(&dir);
+            if ecosystems.is_empty() && has_file(&dir, is_actions_file) {
+                ecosystems.push("github-actions".to_string());
+            }
             by_rel.insert(
                 rel.clone(),
                 WorkspaceProject {
                     name: project_name(root, &dir, &rel),
-                    ecosystems: detect_ecosystems(&dir),
+                    ecosystems,
                     path: dir,
                     relative_path: rel,
                 },
@@ -582,7 +598,7 @@ mod tests {
         );
         let scope = Scope {
             exclude: vec!["skip".to_string()],
-            projects: Vec::new(),
+            ..Scope::default()
         };
         let found = discover_workspace_scoped(dir.path(), &scope).expect("discover");
         let paths: Vec<&str> = found.iter().map(|p| p.relative_path.as_str()).collect();

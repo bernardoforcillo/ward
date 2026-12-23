@@ -167,20 +167,38 @@ fn config_packages(content: &str) -> Vec<&str> {
     found
 }
 
+/// Whether NuGet can read packages from a file with this name: `packages.config`, or
+/// `packages.<project>.config` for one of several projects in a folder.
+pub(crate) fn is_packages_config(name: &str) -> bool {
+    let project = name
+        .strip_prefix("packages.")
+        .and_then(|rest| rest.strip_suffix(".config"));
+    name == "packages.config" || project.is_some_and(|project| !project.is_empty())
+}
+
 /// Whether NuGet reads the `packages.config` at `path`: it lies next to a project file, or in the
-/// folder `.nuget` of a solution.
+/// folder `.nuget` of a solution. One that is named after a project lies next to that project.
 pub(crate) fn is_nuget_folder(path: &Path) -> bool {
     let folder = path.parent().filter(|dir| !dir.as_os_str().is_empty());
     let Ok(folder) = fs::canonicalize(folder.unwrap_or(Path::new("."))) else {
         return false;
     };
+    let named = path.file_name().and_then(|n| {
+        n.to_str()?
+            .strip_prefix("packages.")?
+            .strip_suffix(".config")
+    });
     // `.csproj`, `.vcxproj` and so on.
     let is_project = |file: fs::DirEntry| {
         let name = file.file_name();
         let extension = Path::new(&name).extension().and_then(|e| e.to_str());
+        // NuGet writes `_` for a space in the name of the project.
+        let stem = Path::new(&name).file_stem().and_then(|s| s.to_str());
+        let is_named = |project| stem.is_some_and(|stem| stem.replace(' ', "_") == project);
         extension.is_some_and(|e| e.to_ascii_lowercase().ends_with("proj"))
+            && named.is_none_or(is_named)
     };
-    folder.ends_with(".nuget")
+    (named.is_none() && folder.ends_with(".nuget"))
         || fs::read_dir(&folder).is_ok_and(|files| files.flatten().any(is_project))
 }
 
@@ -247,7 +265,9 @@ impl LockfileParser for NugetConfigParser {
     }
 
     fn matches(&self, path: &Path) -> bool {
-        path.file_name().and_then(|n| n.to_str()) == Some("packages.config")
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(is_packages_config)
     }
 
     fn parse(&self, content: &str) -> Vec<Component> {
@@ -587,5 +607,36 @@ mod tests {
             assert_eq!(all.dependencies.len(), n);
         }
         assert!(started.elapsed().as_secs() < 10, "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn a_packages_config_named_after_a_project_needs_that_project() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = r#"<packages><package id="A" version="1.0.0" /></packages>"#;
+        for (file, text) in [
+            ("My App.csproj", "<Project/>"),
+            ("packages.My_App.config", config),
+            ("packages.Other.config", config),
+        ] {
+            fs::write(dir.path().join(file), text).expect("write");
+        }
+        let purls = |file: &str| -> Vec<Option<String>> {
+            let scanner = crate::sbom::NativeSbomScanner::with_default_parsers();
+            let found = scanner.scan_path(&dir.path().join(file)).expect("scan");
+            assert!(found.unread_inputs.is_empty());
+            found.components.into_iter().map(|c| c.purl).collect()
+        };
+        assert_eq!(
+            purls("packages.My_App.config"),
+            [Some("pkg:nuget/A@1.0.0".to_string())]
+        );
+        assert_eq!(purls("packages.Other.config"), [None]);
+        // A file of another tool is not a damaged one, but on its own it is nothing to scan.
+        let foreign = dir.path().join("packages.x.config");
+        fs::write(&foreign, "a = 1").expect("write");
+        let scanner = crate::sbom::NativeSbomScanner::with_default_parsers();
+        let found = scanner.scan_path(dir.path()).expect("scan");
+        assert!(found.unread_inputs.is_empty());
+        assert!(scanner.scan_path(&foreign).is_err());
     }
 }

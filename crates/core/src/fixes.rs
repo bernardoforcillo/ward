@@ -11,8 +11,8 @@ use std::collections::BTreeSet;
 use serde_json::Value;
 
 use crate::sbom::purl::{
-    comparable_purl, os_source_package, percent_decode, rolling_source, rpm_lookups, rpm_package,
-    without_epoch,
+    comparable_purl, github_action_names, os_source_package, percent_decode, rolling_source,
+    rpm_lookups, rpm_package, without_epoch,
 };
 
 /// Part of a range: from `start` to before `fixed`, or to `last` or without an end.
@@ -20,6 +20,8 @@ struct Interval<'a> {
     start: &'a str,
     fixed: Option<&'a str>,
     last: Option<&'a str>,
+    /// Without an end: the range `< 3.0.0` or `<= 3.0.0` that the advisory states apart from the events.
+    known: Option<&'a str>,
     /// Whether the versions are SemVer.
     semver: bool,
 }
@@ -35,7 +37,13 @@ impl Interval<'_> {
         let to = match (self.fixed, self.last) {
             (Some(fixed), _) => order(fixed).map(Ordering::is_lt),
             (None, Some(last)) => order(last).map(Ordering::is_le),
-            (None, None) => Some(true),
+            (None, None) => match self.known.and_then(|known| known.strip_prefix('<')) {
+                Some(end) => match end.strip_prefix('=') {
+                    Some(last) => order(last.trim()).map(Ordering::is_le),
+                    None => order(end.trim()).map(Ordering::is_lt),
+                },
+                None => Some(true),
+            },
         };
         match (from, to) {
             (Some(false), _) | (_, Some(false)) => Some(false),
@@ -44,6 +52,9 @@ impl Interval<'_> {
         }
     }
 }
+
+/// Ecosystem of OSV for actions.
+pub(crate) const GITHUB_ACTIONS: &str = "GitHub Actions";
 
 fn list<'a>(value: &'a Value, key: &str) -> impl Iterator<Item = &'a Value> {
     value[key].as_array().into_iter().flatten()
@@ -65,6 +76,7 @@ fn intervals(entry: &Value) -> Vec<Interval<'_>> {
                     start,
                     fixed: None,
                     last: None,
+                    known: None,
                     semver,
                 });
             } else if let Some(interval) = found.last_mut().filter(|_| open) {
@@ -109,6 +121,47 @@ fn applicable(intervals: &[Interval<'_>], version: &str) -> BTreeSet<String> {
         None
     };
     ranges.into_iter().filter_map(fix_of).collect()
+}
+
+/// The entries of `advisory` about the GitHub Action `purl`.
+fn action_entries<'a>(advisory: &'a Value, purl: &str) -> Vec<&'a Value> {
+    let names = github_action_names(purl);
+    let is_own = |entry: &&Value| {
+        let package = &entry["package"];
+        package["ecosystem"] == GITHUB_ACTIONS
+            && package["name"]
+                .as_str()
+                .is_some_and(|name| names.iter().any(|own| own.eq_ignore_ascii_case(name)))
+    };
+    list(advisory, "affected").filter(is_own).collect()
+}
+
+/// The intervals of the ranges for an action. The events alone make every later version affected
+/// where the advisory has an upper bound that is no fix, as GHSA-vqf5-2xx6-9wfm does.
+fn action_intervals(entry: &Value) -> Vec<Interval<'_>> {
+    let known = entry["database_specific"]["last_known_affected_version_range"].as_str();
+    let mut found = intervals(entry);
+    for interval in &mut found {
+        interval.known = known;
+    }
+    found
+}
+
+/// Whether the record `advisory` of the GitHub Action `purl` is only about other versions. OSV does not
+/// compare them. One that cannot be compared counts as affected.
+pub(crate) fn rules_out_action(purl: &str, advisory: &Value) -> bool {
+    let (_, Some(version)) = split_purl(purl) else {
+        return false;
+    };
+    let entries = action_entries(advisory, purl);
+    let is_affected = |entry: &&Value| {
+        let mut versions = list(entry, "versions").filter_map(Value::as_str);
+        versions.any(|listed| compare(listed, &version, false) == Some(Ordering::Equal))
+            || action_intervals(entry)
+                .iter()
+                .any(|interval| interval.contains(&version) != Some(false))
+    };
+    !entries.is_empty() && !entries.iter().any(is_affected)
 }
 
 /// The fixed versions `advisory` states for the package `purl`.
@@ -171,7 +224,14 @@ fn of_package(advisory: &Value, purl: &str) -> Option<BTreeSet<String>> {
     if entries.iter().any(|entry| lists(entry)) {
         entries.retain(|entry| lists(entry) || list(entry, "versions").next().is_none());
     }
-    let intervals: Vec<Interval<'_>> = entries.into_iter().flat_map(intervals).collect();
+    let actions = action_entries(advisory, purl)
+        .into_iter()
+        .flat_map(action_intervals);
+    let intervals: Vec<Interval<'_>> = entries
+        .into_iter()
+        .flat_map(intervals)
+        .chain(actions)
+        .collect();
     let is_go = package.starts_with("pkg:golang/");
     let mut fixes = applicable(&intervals, &version);
     let semver = intervals.iter().any(|interval| interval.semver);
@@ -640,5 +700,57 @@ mod tests {
         }
         // Numbers too large to read decide nothing.
         assert_eq!(compare("99999999999999999999999", "1", false), None);
+    }
+
+    #[test]
+    fn advisories_for_other_versions_of_an_action_are_left_out() {
+        let changed = "GHSA-mrrh-fwg8-r2c3";
+        let codeql = "GHSA-vqf5-2xx6-9wfm";
+        for (id, purl, expected) in [
+            (
+                changed,
+                "pkg:github/tj-actions/changed-files@v45.0.7",
+                Some("46.0.1"),
+            ),
+            (
+                changed,
+                "pkg:github/TJ-Actions/Changed-Files@45.0.7",
+                Some("46.0.1"),
+            ),
+            (changed, "pkg:github/tj-actions/changed-files@v46.0.1", None),
+            (
+                codeql,
+                "pkg:github/github/codeql-action@v3.27.0#init",
+                Some("3.28.3"),
+            ),
+            (codeql, "pkg:github/github/codeql-action@v3.28.3#init", None),
+            // Its second range has no end; that it is below 3.0.0 is stated elsewhere.
+            (codeql, "pkg:github/github/codeql-action@v4.0.0#init", None),
+        ] {
+            let record = real_record(id);
+            assert_eq!(
+                rules_out_action(purl, &record),
+                expected.is_none(),
+                "{purl}"
+            );
+            if let Some(fix) = expected {
+                assert_eq!(fixes(id, purl), [fix], "{purl}");
+            }
+        }
+        let old = "pkg:github/github/codeql-action@v2.27.0#init";
+        assert!(!rules_out_action(old, &real_record(codeql)));
+        assert!(fixes(codeql, old).is_empty());
+        // A record about something else is not judged.
+        assert!(!rules_out_action(
+            "pkg:github/o/r@v9.9.9",
+            &real_record(changed)
+        ));
+        assert!(!rules_out_action("pkg:npm/x@9.9.9", &real_record(changed)));
+        // What cannot be compared counts.
+        let odd = json!({"affected": [{
+            "package": {"ecosystem": "GitHub Actions", "name": "o/r"},
+            "ranges": [{"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": "main"}]}],
+        }]});
+        assert!(!rules_out_action("pkg:github/o/r@v9.9.9", &odd));
     }
 }

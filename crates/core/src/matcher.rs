@@ -6,7 +6,7 @@ use std::str::FromStr;
 
 use serde_json::Value;
 
-use crate::fixes::fixed_versions;
+use crate::fixes::{fixed_versions, rules_out_action};
 use crate::kev::extract_cves;
 use crate::merge::merge_same_problem;
 use crate::models::{
@@ -226,7 +226,8 @@ pub(crate) fn rate_from_cves(m: &mut VulnMatch, records: &[(String, Option<&Valu
 /// Merge component PURLs, OSV advisories, and the CISA KEV index into deduplicated [`VulnMatch`] rows.
 ///
 /// Advisories of one package about the same problem become one row, see [`VulnMatch::merged_advisories`].
-/// Advisories of RPM packages whose own record shows that the package is not affected are left out.
+/// Advisories of RPM packages whose own record shows that the package is not affected are left out,
+/// and so are those of GitHub Actions for other versions.
 pub fn merge_matches<V: Borrow<Value>>(
     components: &[Component],
     osv_by_purl: &HashMap<String, Vec<V>>,
@@ -261,7 +262,7 @@ pub fn merge_matches<V: Borrow<Value>>(
         let mut known: HashSet<String> = HashSet::new();
         for vuln in vulns {
             let vuln = vuln.borrow();
-            if rpms.rules_out(purl, vuln) {
+            if rpms.rules_out(purl, vuln) || rules_out_action(purl, vuln) {
                 continue;
             }
             let osv_id = vuln

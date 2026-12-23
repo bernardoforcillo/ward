@@ -43,6 +43,13 @@ if grep -q 'ward: applied' "$tmp/log"; then exit 1; fi
 if grep -q 'fail-on-ignore-dev' "$tmp/log"; then exit 1; fi
 INPUT_FAIL_ON_IGNORE_DEV=true sh scripts/action-entrypoint.sh 2> "$tmp/log"
 grep -q '^note: --fail-on-ignore-dev leaves out 0 finding' "$tmp/log"
+# Actions of the workflows are listed only on request.
+mkdir -p "$INPUT_TARGET/.github/workflows"
+printf 'jobs:\n  a:\n    steps:\n      - uses: a/b@v1\n' > "$INPUT_TARGET/.github/workflows/ci.yml"
+sh scripts/action-entrypoint.sh
+if grep -q 'pkg:github' "$INPUT_SBOM_OUTPUT"; then exit 1; fi
+INPUT_GITHUB_ACTIONS=true sh scripts/action-entrypoint.sh
+grep -q 'pkg:github/a/b@v1' "$INPUT_SBOM_OUTPUT"
 # An inventory needs no network, and its outputs do not pass for a clean scan.
 export INPUT_TARGET="$tmp/test.cdx.json" INPUT_OUTPUT="$tmp/inventory.json" INPUT_SBOM_ONLY=true
 : > "$GITHUB_OUTPUT"

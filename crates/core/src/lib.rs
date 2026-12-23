@@ -118,7 +118,9 @@ pub(crate) fn apply_hash_download(result: &mut ScanResult, opts: &ScanOptions, c
 /// Run a full native SBOM -> OSV -> CISA KEV scan using the default [`ScanPipeline`].
 pub fn run_scan(opts: &ScanOptions, cache: &Cache) -> Result<ScanResult> {
     let excluded = opts.scope.excluded_dirs(&paths::expand_tilde(&opts.target));
-    let sbom_provider = NativeSbomProvider::new().with_excluded_dirs(excluded);
+    let sbom_provider = NativeSbomProvider::new()
+        .with_excluded_dirs(excluded)
+        .with_github_actions(opts.scope.github_actions);
     let advisory_provider = OsvAdvisoryProvider::new(cache);
     let kev_provider = CisaKevProvider::new(cache, false);
     let enrichers = opts.enrichers(cache);

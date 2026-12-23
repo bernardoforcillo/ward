@@ -12,11 +12,12 @@ use serde_json::Value;
 use crate::models::Component;
 use crate::sbom::native::arduino::ArduinoSketchParser;
 use crate::sbom::native::deno::deno_problem;
-use crate::sbom::native::dotnet::is_deps_json;
+use crate::sbom::native::dotnet::{is_deps_json, is_packages_config};
 use crate::sbom::native::elixir::MixLockParser;
 use crate::sbom::native::javascript::{pnpm_problem, strip_jsonc};
 use crate::sbom::native::msbuild::is_project_file;
 use crate::sbom::native::platformio::PlatformIoParser;
+use crate::sbom::native::python::is_script_lock;
 use crate::sbom::native::python_locks::{is_pylock_name, lockfile_problem};
 use crate::sbom::native::zephyr::{ZephyrModuleParser, ZephyrWestParser};
 
@@ -114,7 +115,8 @@ fn find_problem(name: &str, text: &str, valid: bool) -> Option<String> {
         return Some("unresolved merge conflict".to_string());
     }
     let is_json = JSON_FILES.contains(&name) || is_deps_json(name);
-    let is_toml = TOML_FILES.contains(&name);
+    let is_uv_script = is_script_lock(name) && text.contains("[[package]]");
+    let is_toml = TOML_FILES.contains(&name) || is_uv_script;
     let is_nested_toml = name == "pdm.lock" || is_pylock_name(name);
     // The other formats are read line by line: a stray Latin-1 byte in a comment is harmless.
     if (is_json || is_toml || is_nested_toml) && !valid {
@@ -156,7 +158,9 @@ fn find_problem(name: &str, text: &str, valid: bool) -> Option<String> {
         "platformio.ini" => return PlatformIoParser::read(text).1,
         "sketch.yaml" => return ArduinoSketchParser::read(text).1,
         "mix.lock" => return MixLockParser::problem(text),
-        "packages.config" => {
+        name if is_packages_config(name)
+            && (name == "packages.config" || text.contains("<packages")) =>
+        {
             return xml_problem(text, "packages").map(|p| format!("invalid XML: {p}"));
         }
         _ => {}

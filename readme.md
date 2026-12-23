@@ -467,6 +467,7 @@ Action inputs
 | `workspace` | `auto` | `false` adds `--no-workspace` |
 | `exclude` | | `--exclude` (comma-separated globs) |
 | `project` | | `--project` (comma-separated names or paths) |
+| `github-actions` | `false` | `--github-actions` (unreleased) |
 | `no-vex` | `false` | `--no-vex` (unreleased) |
 | `sbom-only` | `false` | `--sbom-only`; `fail-on: kev` is then ignored (unreleased) |
 | `format` | `table` | `--format`; with `output` set, it becomes `--output FORMAT=PATH` |
@@ -567,6 +568,7 @@ ward scan [TARGET]                         (flags are grouped like in `ward scan
     --dir PATH                             (context root; a relative TARGET is resolved inside it)
     --project NAME|PATH                    (repeatable; scan only these monorepo projects)
     --exclude GLOB                         (repeatable; also read from .wardignore at the root)
+    --github-actions                       (also list and check the GitHub Actions that workflows use)
   Input
     --no-workspace                         (a directory with several projects is a workspace by default)
     --vex FILE                             (repeatable; OpenVEX or CycloneDX VEX)
@@ -637,7 +639,8 @@ correct, and your signature replaces the earlier one.
 Ward records whether a lockfile lists a package only for development or tests, in the property
 `ward:dependency:scope` with the value `runtime`, `development` or `test`. It reads this from npm, pnpm,
 Poetry, uv, Pipenv, PDM and Composer lockfiles, Maven scopes, Gradle configurations, `packages.config` and
-`only:` in `mix.exs`. Runtime use anywhere wins: a package that a runtime dependency needs, or that another
+`only:` in `mix.exs`. Lockfiles of Gradle build scripts and settings, and GitHub Actions, are `development`.
+Runtime use anywhere wins: a package that a runtime dependency needs, or that another
 project of a monorepo uses at runtime, is `runtime`. What a file does not state stays unknown and has no
 property. `yarn.lock`, `Gemfile.lock`, `bun.lock`, `Cargo.lock` and `packages.lock.json` give no value, and
 `pubspec.lock` only that of direct runtime packages.
@@ -676,6 +679,16 @@ pulling it. Write `./name` to mean a path only, or `oci://name` to force an imag
   selections stay a workspace scan; a single selection is a plain single-project scan of that
   folder (anchored `--exclude` patterns are then relative to the project). A name that matches
   nothing exits `2` and lists the available projects. It cannot be combined with `--no-workspace`.
+- **`--github-actions`** also lists the actions and reusable workflows that `.github/workflows/*.yml` and
+  `action.yml` use, with the commit, tag or branch exactly as written. It is off by default: actions build
+  the product and are not part of it, so they would change its SBOM and could fail a gate for something you
+  do not ship. Without the option a warning names the workflows that were left out. Actions count as
+  development packages, so `--fail-on-ignore-dev` leaves their findings out of the `--fail-on` decision. Only
+  a full version tag (`v4.2.2`) is looked up. A commit, a branch or a short tag (`v4`) does not prove a version:
+  Ward reports it as not looked up, and names the version in the comment behind a commit as unverified.
+  Local actions (`./path`) are read from their own `action.yml`, also in folders that scans otherwise pass over,
+  such as `.github/actions/build`. A warning names those that are not in the scanned directory, for example
+  because the workflow checks them out first.
 
 ### Output files and format inference
 
@@ -733,13 +746,17 @@ exit code. In a shell pipeline you only see it with `set -o pipefail`.
   `generic` is never looked up.
 - **Application lockfiles & manifests:** `Cargo.lock`, `package-lock.json`, `npm-shrinkwrap.json`,
   `yarn.lock`, `pnpm-lock.yaml`, `bun.lock`, `deno.lock`, `requirements*.txt`, `poetry.lock`, `uv.lock`,
-  `pdm.lock`, `Pipfile.lock`, `pylock.toml` (PEP 751, also `pylock.<name>.toml`),
+  `pdm.lock`, `Pipfile.lock`, `pylock.toml` (PEP 751, also `pylock.<name>.toml`), `<script>.py.lock` (uv),
   `go.mod` (+ `go.sum`), `composer.lock`, `pom.xml`, `gradle.lockfile`,
-  `Gemfile.lock`, `packages.lock.json`, `packages.config` (NuGet), `.csproj`/`.fsproj`/`.vbproj`
+  `buildscript-gradle.lockfile`, `settings-gradle.lockfile`, `gradle/dependency-locks/*.lockfile` (unless the
+  single lockfile has the same configuration), `Gemfile.lock`, `gems.locked`, `packages.lock.json`,
+  `packages.config` and `packages.<project>.config` (NuGet), `.csproj`/`.fsproj`/`.vbproj`
   (direct packages only, see [Known limitations](#known-limitations)), `pubspec.lock`, `Package.resolved`,
   `mix.lock`, `Podfile.lock`, `renv.lock`, `Manifest.toml` (Julia),
   `build.zig.zon`, `rebar.lock`, `shard.lock`, `cabal.project.freeze`,
   `cpanfile.snapshot`, `.terraform.lock.hcl`.
+- **GitHub Actions** (only with `--github-actions`): `.github/workflows/*.yml` and `*.yaml`, `action.yml`,
+  `action.yaml`.
 - **Deprecated packages:** when `package-lock.json` or `npm-shrinkwrap.json` (lockfile version 2 or 3),
   `pnpm-lock.yaml` or `composer.lock` marks a package as deprecated or abandoned, Ward lists it in the table
   and in Markdown, and records it in the properties `ward:lifecycle:status` (`deprecated` or `abandoned`)
@@ -907,7 +924,8 @@ not mean that these packages have no known vulnerabilities.
 
 - **RPM packages** of several distributions are not checked for vulnerabilities, or only in part. See
   [RPM packages](#rpm-packages).
-- **Manifests without a lockfile** (`package.json`, `pyproject.toml` and similar) and
+- **Manifests without a lockfile** (`package.json`, `pyproject.toml` and similar), files of ecosystems that
+  Ward does not read (`build.sbt`, `ivy.xml`, conda `environment.yml`, `Cartfile`, `MODULE.bazel`) and
   lockfiles in other formats (`pixi.lock`, the binary `bun.lockb` and similar) are not resolved. Ward
   names them in a warning and does not change the exit code. In container
   images only the unsupported lockfiles are named, not manifests without a lockfile.
@@ -930,7 +948,9 @@ not mean that these packages have no known vulnerabilities.
   they depend on, so the SBOM states neither. Chocolatey uses the same file name for packages of its own.
   Ward therefore gives the packages a PURL only when a package has `targetFramework` or another attribute of
   NuGet, a project file lies next to the file, or its folder is `.nuget`. Otherwise it lists them with the
-  reason and does not look them up. Files named `packages.<project>.config` are not read.
+  reason and does not look them up. A file named
+  `packages.<project>.config` gets PURLs only when a package has such an attribute, that project file lies next
+  to it, or its folder is `.nuget`.
 - **Maven**: `pom.xml` takes properties and the versions of `<dependencyManagement>` from its parent POMs
   when they lie inside the scanned directory. A parent elsewhere (such as `spring-boot-starter-parent`),
   imported BOMs and versions managed in profiles are not evaluated. Dependencies that only a parent
@@ -950,6 +970,16 @@ not mean that these packages have no known vulnerabilities.
   distinguishes upper and lower case in repository names. For GitHub, Ward looks up the name as written and
   in lower case, so a location written in lower case is not found when OSV records the repository with
   capitals.
+- **GitHub Actions** (`--github-actions`): PURLs have the owner and repository in lower case; the component
+  name keeps the spelling of the workflow. OSV distinguishes upper and lower case in the names of actions.
+  Ward looks up the name as written, in lower case, and in the spelling with capitals that OSV used in
+  December 2026 for a few repositories, so an advisory under a new spelling with capitals can be missed.
+  Workflows in JSON or flow form, with explicit keys (`? uses`), or with escapes or aliases in place of a `uses`
+  key or its value are reported as not read (exit code 2). `docker://` images are listed without a PURL. Images
+  in `container:` and `services:` are not listed. After a single `--project` selection the workflows at the root
+  of the repository are not read, nor the local actions of a workflow file that is scanned on its own. Other
+  `pkg:github` packages, such as PlatformIO libraries or those of a scanned SBOM, are likewise looked up only
+  with a full version.
 - **CocoaPods**: OSV has no advisories for CocoaPods, so a scan of `Podfile.lock` gives an inventory, not
   proof that the pods have no known vulnerabilities.
 - **Truncated YAML and plain-text lockfiles** cannot always be told apart from complete ones.

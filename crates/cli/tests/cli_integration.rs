@@ -4400,3 +4400,70 @@ fn parallel_vex_decisions_are_all_kept_and_a_left_over_lock_file_blocks_nobody()
     assert_eq!(file["statements"].as_array().map(Vec::len), Some(12));
     assert_eq!(file["version"], json!(12));
 }
+
+#[test]
+fn github_actions_are_listed_and_gated_only_on_request() {
+    let dir = tempdir().expect("tempdir");
+    let write = |path: &str, text: &str| {
+        let path = dir.path().join(path);
+        fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        fs::write(path, text).expect("write");
+    };
+    let lock = "[[package]]\nname = \"a\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n";
+    // Two projects and no root project: the workflows belong to neither.
+    write("x/Cargo.lock", lock);
+    write("y/Cargo.lock", lock);
+    write(
+        ".github/workflows/ci.yml",
+        "jobs:\n  a:\n    steps:\n      - uses: ./.github/actions/build\n      - uses: a/b@v1\n",
+    );
+    // `build` is also the name of a folder that scans pass over.
+    write(
+        ".github/actions/build/action.yml",
+        "runs:\n  steps:\n    - uses: tj-actions/changed-files@v45.0.7\n",
+    );
+    let purl = "pkg:github/tj-actions/changed-files@v45.0.7";
+    let home = offline_home(&["pkg:cargo/a@1.0.0"]);
+    let cache = Cache::open(home.path().join("cache.db")).expect("open cache");
+    let advisory = |id: &str, fixed: &str| {
+        json!({"id": id, "aliases": [format!("CVE-2025-{fixed}")], "database_specific": {"severity": "HIGH"},
+        "affected": [{
+            "package": {"ecosystem": "GitHub Actions", "name": "tj-actions/changed-files"},
+            "ranges": [{"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": format!("{fixed}.0.1")}]}],
+        }]})
+    };
+    cache
+        .save_osv(
+            purl,
+            &[advisory("GHSA-new", "4600"), advisory("GHSA-old", "0041")],
+        )
+        .expect("seed osv");
+    drop(cache);
+
+    let gate = ["--format", "json", "--fail-on", "high"];
+    let (code, stdout, stderr) = scan(&home, dir.path(), &gate);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(!stdout.contains("pkg:github"), "{stdout}");
+    assert!(
+        stderr.contains("GitHub Actions not listed or checked") && stderr.contains("ci.yml"),
+        "{stderr}"
+    );
+
+    let listed = [&gate[..], &["--github-actions"]].concat();
+    let (code, stdout, stderr) = scan(&home, dir.path(), &listed);
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(stdout.contains("GHSA-new"), "{stdout}");
+    // Fixed long before the version in use.
+    assert!(!stdout.contains("GHSA-old"), "{stdout}");
+    assert!(stderr.contains("a/b@v1"), "{stderr}");
+    assert!(!stderr.contains("not listed or checked"), "{stderr}");
+    let without_dev = [&listed[..], &["--fail-on-ignore-dev"]].concat();
+    assert_eq!(scan(&home, dir.path(), &without_dev).0, Some(0));
+
+    let workflow = dir.path().join(".github/workflows/ci.yml");
+    let (code, _, stderr) = scan(&home, &workflow, &[]);
+    assert_eq!(code, Some(2));
+    assert!(stderr.contains("add --github-actions"), "{stderr}");
+    let single = ["--sbom-only", "--github-actions"];
+    assert_eq!(scan(&home, &workflow, &single).0, Some(0));
+}

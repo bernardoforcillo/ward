@@ -70,9 +70,11 @@ pub fn scan_projects(
         .map(|p| &p.path)
         .zip(&excluded_per_project)
         .collect();
-    let context = ScanContext::default();
+    let context = ScanContext::new(&scope_excluded);
+    let new_scanner =
+        || NativeSbomScanner::with_default_parsers().with_github_actions(opts.scope.github_actions);
     let scanned = http::parallel_map(&jobs, |(path, excluded)| {
-        let scanner = NativeSbomScanner::with_default_parsers();
+        let scanner = new_scanner();
         let (document, _) = scanner.scan_project(&root, path, excluded, &context)?;
         Ok(document)
     });
@@ -86,12 +88,7 @@ pub fn scan_projects(
     } else {
         all_project_dirs.iter().map(PathBuf::as_path).collect()
     };
-    let gaps = NativeSbomScanner::with_default_parsers().find_gaps(
-        &root,
-        &in_scope,
-        &scope_excluded,
-        &context,
-    );
+    let gaps = new_scanner().find_gaps(&root, &in_scope, &scope_excluded, &context);
     let unread_inputs: Vec<UnreadInput> = gaps
         .unreadable_dirs
         .iter()

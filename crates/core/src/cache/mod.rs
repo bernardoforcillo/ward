@@ -26,7 +26,7 @@ pub const EUVD_TTL_HOURS: i64 = 24;
 pub const NVD_TTL_HOURS: i64 = 24;
 
 /// Version of the cached content, stored as SQLite `user_version`.
-const CACHE_VERSION: i64 = 3;
+const CACHE_VERSION: i64 = 4;
 
 /// Local SQLite cache for CISA KEV, OSV advisories, and scan history.
 pub struct Cache {
@@ -74,6 +74,7 @@ impl Cache {
     /// and those of other distributions only under the source package.
     /// Version 3: Go modules with an upper-case letter were looked up by PURL only, which finds nothing
     /// for most of them.
+    /// Version 4: GitHub repositories were looked up by PURL only, which finds no advisories for actions.
     fn migrate(&self) -> Result<()> {
         let db = |e: rusqlite::Error| WardError::Cache(e.to_string());
         let version: i64 = self
@@ -204,7 +205,7 @@ mod tests {
         let purl = "pkg:deb/debian/liblog4j2-java@2.0";
         let good = json!({"vulnerabilities": [{"cveID": "CVE-2021-44228"}]});
         let empty = json!({"vulnerabilities": null});
-        for (version, catalog, kept) in [(0, &good, true), (0, &empty, false), (2, &good, true)] {
+        for (version, catalog, kept) in [(0, &good, true), (0, &empty, false), (3, &good, true)] {
             let cache = Cache::open(&path).unwrap();
             cache.save_osv(purl, &[]).unwrap();
             cache.save_kev_catalog(catalog).unwrap();

@@ -1,9 +1,9 @@
 //! Pure-Rust parsers for Java Maven `pom.xml` and Gradle `gradle.lockfile`.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::models::{Completeness, Component, DependencyScope};
 use crate::sbom::cyclonedx::component_ref;
@@ -330,7 +330,8 @@ fn gradle_scope(configuration: &str) -> Option<DependencyScope> {
     }
 }
 
-/// Parses Gradle `gradle.lockfile` (`group:artifact:version=configs`).
+/// Parses Gradle `gradle.lockfile` (`group:artifact:version=configs`), and the files of older versions
+/// in `gradle/dependency-locks`, which are named after their configuration and list only packages.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct GradleLockParser;
 
@@ -340,7 +341,11 @@ impl LockfileParser for GradleLockParser {
     }
 
     fn matches(&self, path: &Path) -> bool {
-        path.file_name().and_then(|n| n.to_str()) == Some("gradle.lockfile")
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        name == "gradle.lockfile"
+            || (name.ends_with(".lockfile")
+                && is_in_gradle_lock_folder(path)
+                && !is_gradle_build_lock(path))
     }
 
     fn parse(&self, content: &str) -> Vec<Component> {
@@ -365,6 +370,74 @@ impl LockfileParser for GradleLockParser {
             }
         }
         out
+    }
+}
+
+/// Parses the lockfiles of the classpath that Gradle runs a build script or the settings with. These
+/// packages build the product and are not part of it.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct GradleBuildLockParser;
+
+/// Whether `path` is in the folder where Gradle before version 7 keeps one lockfile per configuration.
+pub(super) fn is_in_gradle_lock_folder(path: &Path) -> bool {
+    path.parent()
+        .is_some_and(|folder| folder.ends_with("gradle/dependency-locks"))
+}
+
+/// For a lockfile of one configuration: the path of the single lockfile that Gradle asks first, and the
+/// name of the configuration.
+pub(super) fn single_gradle_lock(path: &Path) -> Option<(PathBuf, &str)> {
+    if !is_in_gradle_lock_folder(path) {
+        return None;
+    }
+    let name = path.file_name()?.to_str()?.strip_suffix(".lockfile")?;
+    let (file, configuration) = match name.strip_prefix("buildscript-") {
+        Some(configuration) => ("buildscript-gradle.lockfile", configuration),
+        None => ("gradle.lockfile", name),
+    };
+    Some((path.ancestors().nth(3)?.join(file), configuration))
+}
+
+/// The configurations that a `gradle.lockfile` locks, also those without packages (`empty=`).
+pub(super) fn locked_configurations(content: &str) -> HashSet<String> {
+    content
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.starts_with('#'))
+        .filter_map(|line| line.split_once('='))
+        .flat_map(|(_, configurations)| configurations.split(','))
+        .map(|configuration| configuration.trim().to_string())
+        .collect()
+}
+
+/// Whether `path` is the lockfile of a build script or of the settings, not of what they build.
+pub(super) fn is_gradle_build_lock(path: &Path) -> bool {
+    match path.file_name().and_then(|n| n.to_str()) {
+        Some("buildscript-gradle.lockfile" | "settings-gradle.lockfile") => true,
+        Some(name) => {
+            is_in_gradle_lock_folder(path)
+                && name.starts_with("buildscript-")
+                && name.ends_with(".lockfile")
+        }
+        None => false,
+    }
+}
+
+impl LockfileParser for GradleBuildLockParser {
+    fn ecosystem(&self) -> &'static str {
+        "maven"
+    }
+
+    fn matches(&self, path: &Path) -> bool {
+        is_gradle_build_lock(path)
+    }
+
+    fn parse(&self, content: &str) -> Vec<Component> {
+        let mut found = GradleLockParser.parse(content);
+        for comp in &mut found {
+            comp.set_dependency_scope(Some(DependencyScope::Development));
+        }
+        found
     }
 }
 
@@ -416,5 +489,83 @@ mod tests {
         }
         let exact = parse(&dependency("${project.groupId}", "[1.0]"));
         assert_eq!(exact[0].purl.as_deref(), Some("pkg:maven/org.acme/a@1.0"));
+    }
+
+    #[test]
+    fn lockfiles_of_the_build_are_told_from_those_of_the_product() {
+        // Entry of a `buildscript-gradle.lockfile` in flutter/packages.
+        let text = "# This is a Gradle generated file\nandroidx.databinding:databinding-common:9.3.1=classpath\nempty=\n";
+        let found = GradleBuildLockParser.parse(text);
+        assert_eq!(
+            found[0].purl.as_deref(),
+            Some("pkg:maven/androidx.databinding/databinding-common@9.3.1")
+        );
+        assert_eq!(
+            found[0].dependency_scope(),
+            Some(DependencyScope::Development)
+        );
+        for (path, product, build) in [
+            ("gradle.lockfile", true, false),
+            ("a/buildscript-gradle.lockfile", false, true),
+            ("settings-gradle.lockfile", false, true),
+            (
+                "gradle/dependency-locks/runtimeClasspath.lockfile",
+                true,
+                false,
+            ),
+            (
+                "gradle/dependency-locks/buildscript-classpath.lockfile",
+                false,
+                true,
+            ),
+            ("other/runtimeClasspath.lockfile", false, false),
+        ] {
+            let path = Path::new(path);
+            assert_eq!(GradleLockParser.matches(path), product, "{path:?}");
+            assert_eq!(GradleBuildLockParser.matches(path), build, "{path:?}");
+        }
+        assert_eq!(GradleLockParser.parse("org.a:b:1.0\n").len(), 1);
+    }
+
+    #[test]
+    fn the_single_gradle_lockfile_replaces_those_of_its_configurations() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let old = "gradle/dependency-locks";
+        for (path, text) in [
+            (
+                "gradle.lockfile",
+                "# a=commented\ng:a:2=runtimeClasspath,compileClasspath\nempty=pmd\n",
+            ),
+            ("buildscript-gradle.lockfile", "g:b:2=classpath\n"),
+            (&format!("{old}/runtimeClasspath.lockfile"), "g:old:1\n"),
+            (&format!("{old}/pmd.lockfile"), "g:old:2\n"),
+            (
+                &format!("{old}/buildscript-classpath.lockfile"),
+                "g:old:3\n",
+            ),
+            // Neither of these is in the single lockfile.
+            (&format!("{old}/commented.lockfile"), "g:kept:1\n"),
+            (&format!("{old}/classpath.lockfile"), "g:kept:2\n"),
+        ] {
+            let path = dir.path().join(path);
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+            std::fs::write(path, text).expect("write");
+        }
+        let versions = |target: &str| {
+            let scanner = crate::sbom::native::NativeSbomScanner::with_default_parsers();
+            let document = scanner.scan_path(&dir.path().join(target)).expect("scan");
+            let mut found: Vec<String> = document
+                .components
+                .into_iter()
+                .filter_map(|c| c.purl)
+                .collect();
+            found.sort();
+            found
+        };
+        let expected = ["a@2", "b@2", "kept@1", "kept@2"].map(|p| format!("pkg:maven/g/{p}"));
+        assert_eq!(versions(""), expected);
+        // Without the single lockfile in the scan nothing replaces them.
+        assert_eq!(versions("gradle").len(), 5);
+        assert_eq!(versions(&format!("{old}/pmd.lockfile")).len(), 1);
     }
 }

@@ -12,13 +12,20 @@ use crate::providers::{
     AdvisoryBatchResult, AdvisoryProvider, MatchEnricher, SbomProvider, ThreatIntelProvider,
 };
 use crate::sbom::native::coverage::list_files;
+use crate::sbom::native::github_actions::STATED_VERSION_PROP;
 use crate::sbom::native::util::is_own_package;
-use crate::sbom::purl::{LOOKED_UP_IN_PART, rpm_plan, source_epochs, with_source_epoch};
+use crate::sbom::purl::{
+    LOOKED_UP_IN_PART, github_purl_as_named, is_github_without_version, rpm_plan, source_epochs,
+    with_source_epoch,
+};
 
 /// Epochs of the source packages of an SBOM. A PURL gives the version of a source package without it.
 fn epochs_of(document: &SbomDocument) -> HashMap<String, u32> {
     source_epochs(document.components.iter().filter_map(|c| c.purl.as_deref()))
 }
+
+const GITHUB_REFERENCE: &str =
+    "commit, branch or short tag of a GitHub repository, which does not prove a version";
 
 /// PURLs of `component` to query, and why its advisories may be missing.
 fn lookup_plan(
@@ -30,10 +37,19 @@ fn lookup_plan(
         return (Vec::new(), None);
     };
     let vendor = component.supplier.as_ref().map(|s| s.name.as_str());
+    if is_github_without_version(purl) {
+        let stated = component.properties.get(STATED_VERSION_PROP);
+        let comment = stated.map(|version| format!(" (its comment says {version}, unverified)"));
+        let gap = format!("{GITHUB_REFERENCE}{}", comment.unwrap_or_default());
+        return (Vec::new(), Some(gap));
+    }
     let completed = with_source_epoch(purl, epochs);
     match rpm_plan(completed.as_ref().unwrap_or(purl), vendor, scanned_by_ward) {
         Some(plan) => (plan.purls, plan.gap),
-        None => (vec![purl.clone()], None),
+        None => {
+            let named = github_purl_as_named(purl, &component.name);
+            ([purl.clone()].into_iter().chain(named).collect(), None)
+        }
     }
 }
 
@@ -298,6 +314,24 @@ mod tests {
     }
 
     #[test]
+    fn an_action_is_one_component_and_also_looked_up_as_it_is_spelled() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let steps = "runs:\n  steps:\n    - uses: New/Name@v1.2.3\n    - uses: new/name@v1.2.3\n";
+        std::fs::write(dir.path().join("action.yml"), steps).expect("write");
+        let scanner = NativeSbomScanner::with_default_parsers().with_github_actions(true);
+        let document = scanner.scan_path(dir.path()).expect("scan");
+        assert_eq!(document.components.len(), 1);
+        let (own, spelled) = ("pkg:github/new/name@v1.2.3", "pkg:github/New/Name@v1.2.3");
+        assert_eq!(document.components[0].purl.as_deref(), Some(own));
+        assert_eq!(partition_components(&document).0, [spelled, own]);
+        let mut batch = AdvisoryBatchResult::default();
+        let advisory = std::sync::Arc::new(serde_json::json!({"id": "GHSA-x"}));
+        batch.advisories.insert(spelled.to_string(), vec![advisory]);
+        collect_answers(&document, &mut batch);
+        assert_eq!(batch.advisories[own].len(), 1);
+    }
+
+    #[test]
     fn dependencies_that_cannot_be_looked_up_are_named_by_cause() {
         let (_, skipped) = skipped(&[
             (
@@ -432,6 +466,43 @@ mod tests {
                 "2 component(s) could not be looked up for vulnerabilities. \
                  version depends on a property Ward cannot resolve: A; version is too long: B."
             ]
+        );
+    }
+
+    #[test]
+    fn an_action_without_a_full_version_is_listed_as_not_looked_up() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workflows = dir.path().join(".github/workflows");
+        std::fs::create_dir_all(&workflows).expect("mkdir");
+        let commit = "9426d40962ed5378910ee2e21d5f8c6fcbf2dd96";
+        let workflow = format!(
+            "jobs:\n  a:\n    steps:\n    - uses: a/exact@v1.2.3\n    - uses: a/moving@v1\n    \
+             - uses: a/pinned@{commit} # v4.5.6\n"
+        );
+        std::fs::write(workflows.join("ci.yml"), workflow).expect("write");
+        let scanner = NativeSbomScanner::with_default_parsers().with_github_actions(true);
+        let document = scanner.scan_path(dir.path()).expect("scan");
+        assert!(document.warnings.is_empty(), "{:?}", document.warnings);
+        assert_eq!(document.components.len(), 3);
+        let (asked, skipped) = partition_components(&document);
+        assert_eq!(asked, ["pkg:github/a/exact@v1.2.3"]);
+        let pinned = skipped
+            .iter()
+            .find(|c| c.name == "a/pinned")
+            .expect("pinned");
+        let reason = pinned.skipped_reason.as_deref().unwrap_or_default();
+        assert!(
+            reason.ends_with("(its comment says v4.5.6, unverified)"),
+            "{reason}"
+        );
+        let warning = skipped_warnings(&skipped).join("");
+        assert!(
+            warning.starts_with("2 component(s) could not be looked up"),
+            "{warning}"
+        );
+        assert!(
+            warning.contains(&format!("a version: a/moving@v1, a/pinned@{commit}.")),
+            "{warning}"
         );
     }
 }

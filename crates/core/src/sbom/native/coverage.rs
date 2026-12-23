@@ -8,21 +8,32 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use super::dotnet::is_deps_json;
+use super::dotnet::{is_deps_json, is_packages_config};
+use super::github_actions::{self, is_actions_file, passed_over_files};
 use super::jar::{is_java_archive, is_left_out};
+use super::java::{is_gradle_build_lock, is_in_gradle_lock_folder};
 use super::javascript::strip_jsonc;
+use super::python::is_script_lock;
 use super::{IGNORED_DIRS, LockfileParser, ScanContext, inputs, matching_parsers, msbuild};
 use crate::scope::Scope;
 
 /// Files named in one warning before the rest is summarized as a count.
 const MAX_LISTED: usize = 5;
 
+/// Start of the warning about workflows whose actions are not listed.
+const ACTIONS_LEFT_OUT: &str = "GitHub Actions not listed or checked";
+
+/// Whether `warning` can mean that dependencies of the product are missing from the SBOM.
+pub(crate) fn leaves_out_dependencies(warning: &str) -> bool {
+    !warning.starts_with(ACTIONS_LEFT_OUT)
+}
+
 /// A manifest that declares dependencies without pinning the whole tree.
 struct Manifest {
     /// File name, or an extension when it starts with `*`.
     name: &'static str,
     ecosystem: &'static str,
-    /// Supported lockfiles the user can add.
+    /// Supported lockfiles the user can add. Empty when Ward reads none of this ecosystem.
     lockfiles: &'static str,
     declares: fn(&str) -> bool,
 }
@@ -32,7 +43,7 @@ const PYPI: &str = "poetry.lock, uv.lock or a pinned requirements.txt";
 const NUGET: &str = "packages.lock.json";
 const GRADLE: &str = "gradle.lockfile";
 
-const MANIFESTS: [Manifest; 18] = [
+const MANIFESTS: [Manifest; 34] = [
     manifest("package.json", "npm", NPM, package_json_declares),
     manifest("pyproject.toml", "pypi", PYPI, pyproject_declares),
     manifest("Pipfile", "pypi", PYPI, |t| {
@@ -72,14 +83,57 @@ const MANIFESTS: [Manifest; 18] = [
     manifest("Package.swift", "swift", "Package.resolved", |t| {
         t.contains(".package(")
     }),
+    manifest("requirements.in", "pypi", PYPI, |t| {
+        let mut lines = t.lines().map(str::trim);
+        lines.any(|l| l.starts_with(|c: char| c.is_ascii_alphanumeric()))
+    }),
+    manifest("deno.json", "npm", "deno.lock", deno_declares),
+    manifest("deno.jsonc", "npm", "deno.lock", deno_declares),
+    manifest("gems.rb", "gem", "gems.locked", |t| {
+        has_line_starting(t, "gem ")
+    }),
+    manifest("conanfile.py", "conan", "conan.lock", |t| {
+        t.contains("requires")
+    }),
+    manifest("rebar.config", "hex", "rebar.lock", |t| {
+        t.replace(char::is_whitespace, "").contains("{deps,[{")
+    }),
+    manifest("shard.yml", "shards", "shard.lock", |t| {
+        has_line_starting(t, "dependencies:")
+    }),
+    manifest("cpanfile", "cpan", "cpanfile.snapshot", |t| {
+        let mut lines = t.lines().map(str::trim_start);
+        lines.any(|l| l.starts_with("requires") && !l.contains("'perl'") && !l.contains("\"perl\""))
+    }),
+    manifest("Project.toml", "julia", "Manifest.toml", |t| {
+        toml_section_has_keys(t, |s| s == "deps")
+    }),
+    manifest("*.cabal", "hackage", "cabal.project.freeze", |t| {
+        t.to_ascii_lowercase().contains("build-depends:")
+    }),
+    manifest("build.sbt", "sbt", "", |t| {
+        t.contains("libraryDependencies")
+    }),
+    manifest("ivy.xml", "ivy", "", |t| t.contains("<dependency ")),
+    manifest("environment.yml", "conda", "", is_conda_environment),
+    manifest("environment.yaml", "conda", "", is_conda_environment),
+    manifest("Cartfile", "carthage", "", |t| {
+        ["github ", "git ", "binary "]
+            .iter()
+            .any(|kind| has_line_starting(t, kind))
+    }),
+    manifest("MODULE.bazel", "bazel", "", |t| {
+        has_line_starting(t, "bazel_dep(")
+    }),
 ];
 
 /// Lockfiles Ward knows but does not read. A registered parser that claims the file wins.
-pub(crate) const UNSUPPORTED_LOCKFILES: [(&str, &str); 5] = [
+pub(crate) const UNSUPPORTED_LOCKFILES: [(&str, &str); 6] = [
     ("bun.lockb", "npm"),
     ("pixi.lock", "pypi"),
     ("conda-lock.yml", "pypi"),
-    ("gems.locked", "gem"),
+    ("stack.yaml.lock", "hackage"),
+    ("Cartfile.resolved", "carthage"),
     ("paket.lock", "nuget"),
 ];
 
@@ -106,12 +160,34 @@ fn has_line_starting(text: &str, prefix: &str) -> bool {
 }
 
 fn gradle_declares(text: &str) -> bool {
-    ["implementation", "api", "compile", "runtimeOnly"]
-        .iter()
-        .any(|config| {
-            has_line_starting(text, &format!("{config} "))
-                || has_line_starting(text, &format!("{config}("))
-        })
+    // Also `testImplementation` and the like.
+    let kinds = [
+        "implementation",
+        "api",
+        "compile",
+        "compileonly",
+        "runtimeonly",
+        "annotationprocessor",
+        "kapt",
+        "ksp",
+    ];
+    text.lines().map(str::trim_start).any(|line| {
+        let end = line.find(|c: char| !c.is_ascii_alphanumeric());
+        let (config, rest) = line.split_at(end.unwrap_or(line.len()));
+        let config = config.to_ascii_lowercase();
+        rest.starts_with([' ', '(']) && kinds.iter().any(|kind| config.ends_with(kind))
+    })
+}
+
+/// Whether the import map names packages of a registry.
+fn deno_declares(text: &str) -> bool {
+    ["\"npm:", "\"jsr:"].iter().any(|kind| text.contains(kind))
+}
+
+/// `environment.yml` is also a name for other files; an environment of Conda has its list at the start
+/// of a line.
+fn is_conda_environment(text: &str) -> bool {
+    text.lines().any(|l| l.trim_end() == "dependencies:")
 }
 
 /// A manifest that is not valid JSON may declare anything, so it counts as declaring.
@@ -178,6 +254,9 @@ fn is_requirements_variant(path: &Path) -> bool {
 /// Why the file at `path` cannot be scanned on its own, when Ward knows what it is.
 pub(crate) fn describe_unsupported(path: &Path) -> Option<String> {
     let name = path.file_name()?.to_str()?;
+    if is_actions_file(path) {
+        return Some("add --github-actions to list the GitHub Actions it uses".to_string());
+    }
     if UNSUPPORTED_LOCKFILES
         .iter()
         .any(|(known, _)| *known == name)
@@ -186,6 +265,9 @@ pub(crate) fn describe_unsupported(path: &Path) -> Option<String> {
         return Some("this lockfile format is not supported yet".to_string());
     }
     find_manifest(name).map(|m| {
+        if m.lockfiles.is_empty() {
+            return "it is a manifest of an ecosystem Ward does not read".to_string();
+        }
         format!(
             "it is a manifest without resolved versions; scan {} instead",
             m.lockfiles
@@ -218,6 +300,8 @@ struct Walk {
     archives: BTreeSet<PathBuf>,
     unreadable: Vec<(PathBuf, String)>,
     seen: HashSet<PathBuf>,
+    /// Workflows and composite actions, unless a scan lists what they use.
+    workflows: Vec<PathBuf>,
     /// Folders of Rush projects with the directory that holds their lockfile.
     rush_projects: HashMap<PathBuf, PathBuf>,
 }
@@ -258,6 +342,10 @@ impl Walk {
             if name == "rush.json" {
                 self.rush_projects.extend(rush_projects(dir, &path));
             }
+            if is_actions_file(&path) {
+                self.workflows.push(path);
+                continue;
+            }
             if is_java_archive(&name) {
                 self.archives.insert(path);
                 continue;
@@ -266,8 +354,20 @@ impl Walk {
             for parser in matching_parsers(parsers, &path) {
                 supported = true;
                 // A built application does not show all its project asks for, and may be outdated.
-                // `packages.config` says nothing about the packages a project file refers to.
-                if !is_deps_json(&name) && name != "packages.config" {
+                // `packages.config` says nothing about the packages a project file refers to, nor do
+                // the lockfiles of a script or of a build script about the project next to them.
+                if is_deps_json(&name)
+                    || is_packages_config(&name)
+                    || is_script_lock(&name)
+                    || is_gradle_build_lock(&path)
+                {
+                    continue;
+                }
+                if is_in_gradle_lock_folder(&path) {
+                    let project = dir.ancestors().nth(2).unwrap_or(dir);
+                    let locked = self.locked.entry(project.to_path_buf()).or_default();
+                    locked.insert(parser.ecosystem());
+                } else {
                     locked.insert(parser.ecosystem());
                 }
             }
@@ -298,7 +398,8 @@ impl Walk {
             }
         }
         if !locked.is_empty() {
-            self.locked.insert(dir.to_path_buf(), locked);
+            let known = self.locked.entry(dir.to_path_buf()).or_default();
+            known.extend(locked);
         }
     }
 
@@ -318,7 +419,7 @@ impl Walk {
         in_rush
             || dir.ancestors().any(|ancestor| {
                 is_locked(ancestor)
-                    && (ancestor == dir || is_member(ancestor, dir, manifest.ecosystem, text))
+                    && (ancestor == dir || is_member(ancestor, path, dir, manifest, text))
             })
     }
 }
@@ -368,29 +469,117 @@ fn is_umbrella_app(root: &Path, dir: &Path, manifest_text: &str) -> bool {
         })
 }
 
-/// Whether the project in `dir` shares the lockfile of the workspace rooted at `root`.
-fn is_member(root: &Path, dir: &Path, ecosystem: &str, manifest_text: &str) -> bool {
-    match ecosystem {
-        "npm" => {
-            let Ok(rel) = dir.strip_prefix(root) else {
-                return false;
+/// Whether one of `patterns`, which are relative to `root` and can have wildcards, stands for `path`.
+/// One that starts with `!` takes back what those before it say.
+fn matches_any(patterns: &[String], root: &Path, path: &Path) -> bool {
+    let Ok(rel) = path.strip_prefix(root) else {
+        return false;
+    };
+    let exclude = patterns
+        .iter()
+        .map(|p| {
+            let (negated, p) = match p.strip_prefix('!') {
+                Some(p) => ("!", p),
+                None => ("", p.as_str()),
             };
-            let patterns = crate::workspace::discover::npm_workspace_patterns(root)
-                .iter()
-                .map(|p| {
-                    let (negated, p) = match p.strip_prefix('!') {
-                        Some(p) => ("!", p),
-                        None => ("", p.as_str()),
-                    };
-                    let p = p.trim_start_matches("./").trim_start_matches('/');
-                    format!("{negated}/{p}")
-                })
-                .collect();
-            Scope {
-                exclude: patterns,
-                projects: Vec::new(),
+            let p = p.trim_start_matches("./").trim_start_matches('/');
+            format!("{negated}/{p}")
+        })
+        .collect();
+    let scope = Scope {
+        exclude,
+        ..Scope::default()
+    };
+    scope.is_excluded(&rel.to_string_lossy().replace('\\', "/"))
+}
+
+/// Members of the Deno workspace in `root`, which keeps one `deno.lock` for all.
+fn deno_members(root: &Path) -> Vec<String> {
+    if !root.join("deno.lock").is_file() {
+        return Vec::new();
+    }
+    let config = ["deno.json", "deno.jsonc"]
+        .iter()
+        .find_map(|name| inputs::read_text(&root.join(name)).ok())
+        .and_then(|text| serde_json::from_str::<Value>(&strip_jsonc(&text)).ok());
+    let workspace = config.as_ref().and_then(|config| config.get("workspace"));
+    let members = workspace.and_then(|w| w.as_array().or_else(|| w.get("members")?.as_array()));
+    let members = members.into_iter().flatten().filter_map(Value::as_str);
+    members.map(ToString::to_string).collect()
+}
+
+/// The entries of `packages` and `optional-packages` in the text of a `cabal.project`: folders and
+/// `.cabal` files.
+fn cabal_packages(project: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut is_list = false;
+    for line in project.lines() {
+        if line.trim().is_empty() || line.trim_start().starts_with("--") {
+            continue;
+        }
+        let mut entries = line;
+        if !line.starts_with([' ', '\t']) {
+            let (field, value) = line.split_once(':').unwrap_or((line, ""));
+            let field = field.trim().to_ascii_lowercase();
+            is_list = matches!(field.as_str(), "packages" | "optional-packages");
+            entries = value;
+        }
+        if is_list {
+            let entries = entries.split(|c: char| c == ',' || c.is_whitespace());
+            found.extend(entries.filter(|e| !e.is_empty()).map(ToString::to_string));
+        }
+    }
+    found
+}
+
+/// Where the project in `root` has its applications, which share its `rebar.lock`.
+fn rebar_app_dirs(root: &Path) -> Vec<String> {
+    let config = inputs::read_text(&root.join("rebar.config")).unwrap_or_default();
+    let lines = config.lines().map(|l| l.split('%').next().unwrap_or(l));
+    let config: String = lines.collect::<Vec<_>>().join("\n");
+    let own = config.split_once("project_app_dirs").and_then(|(_, rest)| {
+        let list = rest.split_once('[')?.1.split_once(']')?.0;
+        let entries = list.split('"').skip(1).step_by(2);
+        Some(entries.map(ToString::to_string).collect())
+    });
+    own.unwrap_or_else(|| ["apps/*", "lib/*"].map(ToString::to_string).to_vec())
+}
+
+/// Whether the project in `dir`, with the manifest at `path`, shares the lockfile of the workspace
+/// rooted at `root`.
+fn is_member(
+    root: &Path,
+    path: &Path,
+    dir: &Path,
+    manifest: &Manifest,
+    manifest_text: &str,
+) -> bool {
+    match manifest.ecosystem {
+        "npm" => {
+            let mut patterns = crate::workspace::discover::npm_workspace_patterns(root);
+            patterns.extend(deno_members(root));
+            matches_any(&patterns, root, dir)
+        }
+        "hackage" => {
+            let project = inputs::read_text(&root.join("cabal.project")).unwrap_or_default();
+            // Packages that depend on conditions, imported files or patterns with braces.
+            let is_undecided = project.lines().any(|line| {
+                let line = line.trim_start().to_ascii_lowercase();
+                !line.starts_with("--")
+                    && (line.starts_with("import:")
+                        || line.starts_with("if ")
+                        || line.contains('{'))
+            });
+            if is_undecided {
+                return true;
             }
-            .is_excluded(&rel.to_string_lossy().replace('\\', "/"))
+            let (files, folders): (Vec<_>, Vec<_>) = cabal_packages(&project)
+                .into_iter()
+                .partition(|package| package.ends_with(".cabal"));
+            matches_any(&files, root, path) || matches_any(&folders, root, dir)
+        }
+        "hex" if manifest.name == "rebar.config" => {
+            root.join("rebar.lock").is_file() && matches_any(&rebar_app_dirs(root), root, dir)
         }
         // Cargo resolves path dependencies below a root into its Cargo.lock unless they are a
         // workspace of their own.
@@ -449,6 +638,7 @@ pub(crate) fn find_gaps(
     excluded: &HashSet<PathBuf>,
     context: &ScanContext,
     parsers: &[Box<dyn LockfileParser>],
+    lists_actions: bool,
 ) -> Gaps {
     let mut walk = Walk::default();
     for dir in dirs {
@@ -511,16 +701,60 @@ pub(crate) fn find_gaps(
     warnings.extend(direct_only_warnings(&direct_only));
     for (manifest, mut files) in unlocked.into_values() {
         files.sort();
+        let files = list_files(&files);
+        warnings.push(match manifest.lockfiles {
+            "" => format!("Dependencies not checked, Ward does not read this format: {files}."),
+            lockfiles => format!(
+                "Dependencies not checked, no supported lockfile for: {files}. Add {lockfiles}."
+            ),
+        });
+    }
+    let (with_actions, missing) = action_files(base, walk.workflows, excluded);
+    if !lists_actions && !with_actions.is_empty() {
+        let files: Vec<String> = with_actions.iter().map(|path| label(path)).collect();
         warnings.push(format!(
-            "Dependencies not checked, no supported lockfile for: {}. Add {}.",
-            list_files(&files),
-            manifest.lockfiles
+            "{ACTIONS_LEFT_OUT}, which build the product and are not part of it: {}. \
+             Scan with --github-actions to list them.",
+            list_files(&files)
+        ));
+    }
+    if lists_actions && !missing.is_empty() {
+        let missing: Vec<String> = missing.into_iter().collect();
+        warnings.push(format!(
+            "{ACTIONS_LEFT_OUT}, because these local actions are not in the scanned directory: {}.",
+            list_files(&missing)
         ));
     }
     Gaps {
         warnings,
         unreadable_dirs: walk.unreadable,
     }
+}
+
+/// Which of `workflows`, and of the local actions they use that a walk through `base` passes over, use
+/// other actions, and the references to local actions that are not there.
+fn action_files(
+    base: &Path,
+    workflows: Vec<PathBuf>,
+    excluded: &HashSet<PathBuf>,
+) -> (BTreeSet<PathBuf>, BTreeSet<String>) {
+    let mut known: HashSet<PathBuf> = workflows.iter().cloned().collect();
+    let mut open = workflows;
+    let (mut with_actions, mut all_missing) = (BTreeSet::new(), BTreeSet::new());
+    while let Some(path) = open.pop() {
+        // The scan itself reports a file that cannot be read.
+        let Ok(text) = inputs::read_text(&path) else {
+            continue;
+        };
+        let uses = github_actions::read(&text);
+        let (files, missing) = passed_over_files(base, &path, &uses.local, excluded);
+        all_missing.extend(missing);
+        open.extend(files.into_iter().filter(|file| known.insert(file.clone())));
+        if !uses.components.is_empty() || uses.problem.is_some() {
+            with_actions.insert(path);
+        }
+    }
+    (with_actions, all_missing)
 }
 
 #[cfg(test)]
@@ -819,9 +1053,312 @@ mod tests {
     }
 
     #[test]
+    fn members_of_cabal_deno_and_rebar_projects_share_the_root_lockfile() {
+        let cabal = "library\n  build-depends: base\n";
+        let deno = r#"{"imports":{"x":"npm:x@1"}}"#;
+        let rebar = "{deps, [{cowboy, \"2.9.0\"}]}.";
+        let found = gaps(
+            &[
+                (
+                    "hs/cabal.project",
+                    "-- packages: off\nPackages: lib/, exe/*/*.cabal\n  -- comment\n  tool\ntests: True\n  off\n",
+                ),
+                ("hs/cabal.project.freeze", ""),
+                ("hs/lib/lib.cabal", cabal),
+                ("hs/exe/a/a.cabal", cabal),
+                ("hs/tool/tool.cabal", cabal),
+                ("hs/off/off.cabal", cabal),
+                // Ward does not evaluate these, so it cannot say who is no member.
+                ("if/cabal.project", "if impl(ghc >= 9)\n  packages: a\n"),
+                ("if/cabal.project.freeze", ""),
+                ("if/a/a.cabal", cabal),
+                ("import/cabal.project", "import: base.project\n"),
+                ("import/cabal.project.freeze", ""),
+                ("import/a/a.cabal", cabal),
+                ("brace/cabal.project", "packages: {a,b}/*.cabal\n"),
+                ("brace/cabal.project.freeze", ""),
+                ("brace/a/a.cabal", cabal),
+                (
+                    "ts/deno.jsonc",
+                    "{\"workspace\": [\"./pk/*\"], // members\n}",
+                ),
+                ("ts/deno.lock", r#"{"version":"5"}"#),
+                ("ts/pk/a/deno.json", deno),
+                ("ts/other/deno.json", deno),
+                // Its lockfile is not one that Deno shares.
+                ("js/deno.json", r#"{"workspace":{"members":["a"]}}"#),
+                ("js/package-lock.json", "{}"),
+                ("js/a/deno.json", deno),
+                ("erl/rebar.lock", "[]."),
+                ("erl/apps/x/rebar.config", rebar),
+                ("erl/lib/y/rebar.config", rebar),
+                ("erl/z/rebar.config", rebar),
+                // Not the default folders.
+                (
+                    "own/rebar.config",
+                    "% {project_app_dirs, [\"apps/*\"]}.\n{project_app_dirs, [\"src/*\"]}.\n",
+                ),
+                ("own/rebar.lock", "[]."),
+                ("own/src/x/rebar.config", rebar),
+                ("own/apps/x/rebar.config", rebar),
+            ],
+            &[],
+        );
+        assert_eq!(found.len(), 3, "{found:?}");
+        assert!(found[0].contains("for: hs/off/off.cabal. Add"), "{found:?}");
+        assert!(
+            found[1].contains("for: js/a/deno.json, ts/other/deno.json. Add"),
+            "{found:?}"
+        );
+        assert!(
+            found[2].contains("for: erl/z/rebar.config, own/apps/x/rebar.config. Add"),
+            "{found:?}"
+        );
+    }
+
+    #[test]
+    fn files_that_only_have_the_name_of_a_lockfile_are_no_dependency_files() {
+        for (name, foreign, own) in [
+            ("foo.py.lock", "", "version = 1\n"),
+            ("packages.x.config", "a = 1\n", "<packages></packages>"),
+        ] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let scan = |text: &str| {
+                fs::write(dir.path().join(name), text).expect("write");
+                let scanner = NativeSbomScanner::with_default_parsers();
+                scanner.scan_path(dir.path()).expect("scan").warnings
+            };
+            assert_eq!(scan(foreign), ["No supported dependency files were found."]);
+            assert!(scan(own).is_empty(), "{name}");
+        }
+    }
+
+    #[test]
+    fn local_actions_belong_to_their_repository_in_a_scan_of_several() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let files = [
+            (
+                ".github/workflows/ci.yml",
+                "jobs:\n  a:\n    steps:\n    - uses: ./dist/x\n",
+            ),
+            (
+                "dist/x/action.yml",
+                "runs:\n  steps:\n    - uses: ./dist/y\n",
+            ),
+            (
+                "dist/y/action.yml",
+                "runs:\n  steps:\n    - uses: o/y@v1.0.0\n",
+            ),
+        ];
+        for (path, text) in files {
+            let path = dir.path().join("one").join(path);
+            fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+            fs::write(path, text).expect("write");
+        }
+        let scanner = NativeSbomScanner::with_default_parsers().with_github_actions(true);
+        let document = scanner.scan_path(dir.path()).expect("scan");
+        assert_eq!(document.components.len(), 1);
+        assert_eq!(document.components[0].name, "o/y");
+        assert!(document.warnings.is_empty(), "{:?}", document.warnings);
+    }
+
+    #[test]
+    fn local_actions_in_folders_that_the_walk_passes_over_are_read() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let write = |path: &str, text: &str| {
+            let path = dir.path().join(path);
+            fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+            fs::write(path, text).expect("write");
+        };
+        let uses = |names: &[&str]| -> String {
+            names.iter().map(|n| format!("    - uses: {n}\n")).collect()
+        };
+        let action = |names: &[&str]| format!("runs:\n  steps:\n{}", uses(names));
+        write(
+            ".github/workflows/ci.yml",
+            &format!(
+                "jobs:\n  a:\n    steps:\n{}",
+                uses(&["./.github/actions/build"])
+            ),
+        );
+        // Each leads to the next, and the last one back to the first.
+        write(
+            ".github/actions/build/action.yml",
+            &action(&["o/one@v1.0.0", "$/dist"]),
+        );
+        write(
+            "dist/action.yaml",
+            &action(&["o/two@v1.0.0", "./.github/actions/build", "./own"]),
+        );
+        write("own/Dockerfile", "");
+        // Not used, so a result of the build.
+        write("target/x/action.yml", &action(&["o/unused@v1.0.0"]));
+        let scan = |listed: bool, excluded: &[&str]| {
+            let excluded = excluded.iter().map(|e| dir.path().join(e)).collect();
+            let scanner = NativeSbomScanner::with_default_parsers().with_github_actions(listed);
+            scanner
+                .scan_path_excluding(dir.path(), &excluded)
+                .expect("scan")
+        };
+        let document = scan(true, &[]);
+        let names: Vec<&str> = document
+            .components
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect();
+        assert_eq!(names, ["o/one", "o/two"]);
+        assert!(document.warnings.is_empty(), "{:?}", document.warnings);
+        assert_eq!(
+            document.sources["pkg:github/o/two@v1.0.0"],
+            "dist/action.yaml"
+        );
+        assert_eq!(scan(true, &["dist"]).components.len(), 1);
+        let warnings = scan(false, &[]).warnings;
+        assert!(
+            warnings[0]
+                .contains("part of it: .github/actions/build/action.yml, dist/action.yaml. "),
+            "{warnings:?}"
+        );
+
+        fs::remove_dir_all(dir.path().join("own")).expect("remove");
+        write(
+            "dist/action.yaml",
+            &action(&["./own", "./../outside", "$/own"]),
+        );
+        let warnings = scan(true, &[]).warnings;
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("not in the scanned directory: $/own, ./../outside, ./own."),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
     fn long_lists_are_summarized() {
         let files: Vec<String> = (0..8).map(|i| format!("p{i}/package.json")).collect();
         let files: Vec<(&str, &str)> = files.iter().map(|f| (f.as_str(), DEPS)).collect();
         assert!(gaps(&files, &[])[0].contains("p4/package.json and 3 more."));
+    }
+
+    #[test]
+    fn workflows_are_named_unless_their_actions_are_listed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let write = |path: &str, text: &str| {
+            let path = dir.path().join(path);
+            fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+            fs::write(path, text).expect("write");
+        };
+        let lock = r#"{"lockfileVersion":3,"packages":{"":{"dependencies":{"a":"1"}},
+            "node_modules/a":{"version":"1.0.0","resolved":"https://registry.npmjs.org/a/-/a-1.0.0.tgz"}}}"#;
+        write("package-lock.json", lock);
+        write(
+            ".github/workflows/ci.yml",
+            "jobs:\n  a:\n    steps:\n    - uses: a/b@v1\n",
+        );
+        write("x/action.yml", "runs:\n  using: node20\n");
+        write(
+            ".github/workflows/own.yml",
+            "jobs:\n  a:\n    steps:\n    - uses: ./x\n",
+        );
+        let scan = |listed: bool| {
+            let scanner = NativeSbomScanner::with_default_parsers().with_github_actions(listed);
+            scanner.scan_path(dir.path()).expect("scan")
+        };
+        let without = scan(false);
+        assert_eq!(without.components.len(), 1);
+        assert_eq!(without.warnings.len(), 1);
+        assert!(without.warnings[0].contains("part of it: .github/workflows/ci.yml. "));
+        let with = scan(true);
+        assert_eq!(with.components.len(), 2);
+        assert!(with.warnings.is_empty(), "{:?}", with.warnings);
+        // Actions are no dependencies of the product, listed or not.
+        for document in [&without, &with] {
+            assert_eq!(document.root_dependencies, ["pkg:npm/a@1.0.0"]);
+            assert_eq!(
+                document.root_completeness,
+                Some(crate::models::Completeness::Complete)
+            );
+        }
+    }
+
+    #[test]
+    fn lockfiles_of_scripts_and_builds_do_not_cover_the_project_next_to_them() {
+        let gradle = "dependencies {\n    testImplementation(\"g:a:1\")\n}\n";
+        let found = gaps(
+            &[
+                ("app/build.gradle.kts", gradle),
+                ("app/buildscript-gradle.lockfile", "g:a:1=classpath\n"),
+                ("old/build.gradle", gradle),
+                (
+                    "old/gradle/dependency-locks/runtimeClasspath.lockfile",
+                    "g:a:1\n",
+                ),
+                ("build/x", ""),
+                ("half/build.gradle", gradle),
+                (
+                    "half/gradle/dependency-locks/buildscript-classpath.lockfile",
+                    "g:a:1\n",
+                ),
+                ("py/pyproject.toml", "[project]\ndependencies = [\"x\"]\n"),
+                ("py/tool.py.lock", "version = 1\n"),
+                ("rb/gems.rb", "gem \"x\"\n"),
+                ("rb/gems.locked", ""),
+            ],
+            &[],
+        );
+        assert_eq!(found.len(), 3, "{found:?}");
+        assert!(found[0].contains("for: half/build.gradle. Add gradle.lockfile"));
+        assert!(found[1].contains("for: app/build.gradle.kts. Add"));
+        assert!(found[2].contains("for: py/pyproject.toml. Add"));
+    }
+
+    #[test]
+    fn manifests_of_every_known_ecosystem_are_named() {
+        for (file, text, add) in [
+            ("requirements.in", "# x\ndjango\n", "poetry.lock"),
+            ("deno.json", r#"{"imports":{"x":"npm:x@1"}}"#, "deno.lock"),
+            ("conanfile.py", "requires = \"zlib/1.3\"", "conan.lock"),
+            (
+                "rebar.config",
+                "{deps, [\n  {cowboy, \"2.9.0\"}]}.",
+                "rebar.lock",
+            ),
+            ("shard.yml", "dependencies:\n  kemal:\n", "shard.lock"),
+            ("cpanfile", "requires 'Plack';", "cpanfile.snapshot"),
+            ("Project.toml", "[deps]\nJSON = \"6\"\n", "Manifest.toml"),
+            (
+                "x.cabal",
+                "library\n  build-depends: base\n",
+                "cabal.project.freeze",
+            ),
+            (
+                "build.sbt",
+                "libraryDependencies += \"a\" % \"b\" % \"1\"",
+                "",
+            ),
+            ("ivy.xml", "<dependency org=\"a\"/>", ""),
+            ("environment.yml", "dependencies:\n  - numpy\n", ""),
+            ("Cartfile", "github \"a/b\"\n", ""),
+            ("MODULE.bazel", "bazel_dep(name = \"a\")\n", ""),
+        ] {
+            let expected = match add {
+                "" => format!("Dependencies not checked, Ward does not read this format: {file}."),
+                add => format!("no supported lockfile for: {file}. Add {add}"),
+            };
+            let found = gaps(&[(file, text)], &[]);
+            assert_eq!(found.len(), 1, "{file}: {found:?}");
+            assert!(found[0].contains(&expected), "{found:?}");
+        }
+        // The same names without dependencies.
+        for (file, text) in [
+            ("deno.json", r#"{"tasks":{}}"#),
+            ("rebar.config", "{deps, []}."),
+            ("cpanfile", "requires 'perl', '5.10';\n"),
+            ("Project.toml", "[compat]\njulia = \"1\"\n"),
+            ("environment.yml", "spec:\n  dependencies:\n"),
+            ("build.gradle", "android {\n  compileSdk 34\n}\n"),
+        ] {
+            assert!(gaps(&[(file, text)], &[]).is_empty(), "{file}");
+        }
     }
 }

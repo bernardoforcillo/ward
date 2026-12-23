@@ -52,7 +52,11 @@ impl LockfileParser for GemfileLockParser {
     }
 
     fn matches(&self, path: &Path) -> bool {
-        path.file_name().and_then(|n| n.to_str()) == Some("Gemfile.lock")
+        // Bundler writes `gems.locked` for a `gems.rb`.
+        matches!(
+            path.file_name().and_then(|n| n.to_str()),
+            Some("Gemfile.lock" | "gems.locked")
+        )
     }
 
     fn parse(&self, content: &str) -> Vec<Component> {

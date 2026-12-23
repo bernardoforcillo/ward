@@ -412,6 +412,14 @@ pub struct ScopeArgs {
     /// root adds one pattern per line.
     #[arg(long, value_name = "GLOB", help_heading = "Scope")]
     pub exclude: Vec<String>,
+
+    /// Also list the GitHub Actions that workflows (`.github/workflows`) and composite actions
+    /// (`action.yml`) of the directory use, marked as development only. Those with a full version
+    /// tag (`v4.2.2`) are looked up; a commit, a branch or a short tag does not prove a version, so
+    /// these are listed as not looked up. Off by default, because actions build the product and are
+    /// not part of it.
+    #[arg(long = "github-actions", help_heading = "Scope")]
+    pub github_actions: bool,
 }
 
 /// Where and how results are written.

@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 
 use crate::cache::Cache;
 use crate::error::{Result, WardError};
+use crate::fixes::GITHUB_ACTIONS;
 use crate::http::{self, HTTP_TIMEOUT};
 use crate::kev::extract_cves;
 use crate::matcher::rate_from_cves;
@@ -17,8 +18,8 @@ use crate::models::VulnMatch;
 use crate::providers::match_cves;
 use crate::sbom::native::coverage::list_files;
 use crate::sbom::purl::{
-    OsSourcePackage, is_os_package_without_release, os_source_package, percent_decode,
-    rolling_source, rpm_lookups,
+    OsSourcePackage, github_action_names, is_os_package_without_release, os_source_package,
+    percent_decode, rolling_source, rpm_lookups,
 };
 
 /// OSV batch query endpoint.
@@ -315,7 +316,8 @@ struct ChunkOutcome<'a> {
 /// Build the OSV queries for `purl`: by source package and release for OS packages, else by PURL.
 /// Some RPM distributions need a second one for the name of the binary package, Wolfi and Chainguard
 /// for that of the source package, Go modules with an upper-case letter one for the name as it is
-/// written, and Swift packages on GitHub with one a query in lower case.
+/// written, Swift packages on GitHub with one a query in lower case, and GitHub repositories one for
+/// each name an action can have.
 ///
 /// The query depends on the PURL alone, so the PURL (with its `distro` and `upstream` qualifiers)
 /// is also a sufficient cache key.
@@ -326,6 +328,12 @@ fn osv_queries(purl: &str) -> Vec<Value> {
         let mut queries = vec![json!({ "package": { "purl": purl } })];
         queries.extend(rolling_source(purl).map(|source| json!({ "package": { "purl": source } })));
         queries.extend(go_query(purl).or_else(|| swift_query(purl)));
+        // OSV does not compare the versions of actions: asked for one, it finds nothing. So ask for
+        // all advisories; `fixes::rules_out_action` leaves out those for other versions.
+        let actions = github_action_names(purl).into_iter();
+        queries.extend(
+            actions.map(|name| json!({ "package": { "ecosystem": GITHUB_ACTIONS, "name": name } })),
+        );
         return queries;
     }
     let query = |source: OsSourcePackage| {
@@ -923,6 +931,30 @@ mod tests {
         let (result, requests) = run(&all);
         assert_eq!(result.unverified_purls.len(), 100);
         assert!(requests <= 2 * MAX_REJECTED + 1, "{requests}");
+    }
+
+    #[test]
+    fn actions_are_looked_up_by_every_name_and_without_their_version() {
+        let names = |purl: &str| -> Vec<Value> {
+            let queries = osv_queries(purl);
+            assert_eq!(queries[0], json!({"package": {"purl": purl}}));
+            assert!(queries.iter().all(|q| q.get("version").is_none()));
+            let queries = queries[1..].iter();
+            queries.map(|q| q["package"]["name"].clone()).collect()
+        };
+        assert_eq!(
+            names("pkg:github/azure/setup-kubectl@v2.1.0"),
+            ["azure/setup-kubectl", "Azure/setup-kubectl"]
+        );
+        assert_eq!(
+            names("pkg:github/Super-Linter/super-linter@v6.0.0#slim"),
+            [
+                "super-linter/super-linter",
+                "Super-Linter/super-linter",
+                "super-linter/super-linter/slim",
+                "Super-Linter/super-linter/slim",
+            ]
+        );
     }
 
     #[test]

@@ -10,6 +10,10 @@ if [ "${INPUT_WORKSPACE:-auto}" = "false" ]; then
   set -- "$@" --no-workspace
 fi
 
+if [ "${INPUT_GITHUB_ACTIONS:-false}" = "true" ]; then
+  set -- "$@" --github-actions
+fi
+
 if [ "${INPUT_NO_VEX:-false}" = "true" ]; then
   set -- "$@" --no-vex
 fi

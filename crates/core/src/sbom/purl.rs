@@ -78,6 +78,84 @@ pub(crate) fn percent_encode(text: &str) -> String {
     out
 }
 
+/// Whether a Git tag is a whole version such as `v4.2.2`. A shorter one, such as `v4`, moves on to newer
+/// versions, and a branch or a commit does not say which version it is.
+pub(crate) fn is_full_version(tag: &str) -> bool {
+    let numbers = tag.strip_prefix('v').unwrap_or(tag).split('.');
+    numbers.clone().count() >= 3
+        && numbers
+            .into_iter()
+            .all(|n| !n.is_empty() && n.len() < 10 && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Version and repository, with the folder of the action if there is one, of a `pkg:github` PURL.
+fn github_parts(purl: &str) -> Option<(String, String, Option<String>)> {
+    let path = purl.strip_prefix("pkg:github/")?;
+    let (path, folder) = match path.split_once('#') {
+        Some((path, folder)) => (path, Some(folder)),
+        None => (path, None),
+    };
+    let path = path.split('?').next().unwrap_or(path);
+    let (name, version) = path.rsplit_once('@').unwrap_or((path, ""));
+    let name = percent_decode(name);
+    let folder = folder.map(|folder| format!("{name}/{}", percent_decode(folder)));
+    Some((percent_decode(version), name, folder))
+}
+
+/// The `pkg:github` PURL `purl` with the repository spelled as in `name`, the name of its component, if
+/// that differs in case. An advisory can have a spelling that Ward does not know.
+pub(crate) fn github_purl_as_named(purl: &str, name: &str) -> Option<String> {
+    let path = purl.strip_prefix("pkg:github/")?;
+    let (repository, rest) = path.split_at(path.find(['@', '?', '#'])?);
+    let spelled = name.get(..repository.len())?;
+    (spelled != repository && spelled.eq_ignore_ascii_case(repository))
+        .then(|| format!("pkg:github/{spelled}{rest}"))
+}
+
+/// Whether the version of a `pkg:github` PURL is not one that advisories can be compared with.
+pub(crate) fn is_github_without_version(purl: &str) -> bool {
+    github_parts(purl).is_some_and(|(version, ..)| !is_full_version(&version))
+}
+
+/// Repositories that records of OSV for GitHub Actions spell with capitals (all of them on 2026-12-23).
+/// GitHub ignores the case, OSV does not, and workflows spell them as they like.
+const ACTIONS_WITH_CAPITALS: [&str; 8] = [
+    "Azure/setup-kubectl",
+    "BoldestDungeon/steam-workshop-deploy",
+    "OZI-Project/publish",
+    "RageAgainstThePixel/setup-steamcmd",
+    "SHAdd0WTAka/Zen-Ai-Pentest",
+    "Samsung/CredSweeper",
+    "SonarSource/sonarqube-scan-action",
+    "Tiryoh/actions-mkdocs",
+];
+
+/// Names that a record of OSV can have for the GitHub Action `purl`. An advisory is about the
+/// repository, or about one action in a folder of it.
+pub(crate) fn github_action_names(purl: &str) -> Vec<String> {
+    let Some((_, repository, folder)) = github_parts(purl) else {
+        return Vec::new();
+    };
+    let is_same = |known: &&&str| known.eq_ignore_ascii_case(&repository);
+    let known = ACTIONS_WITH_CAPITALS.iter().find(is_same);
+    let mut names: Vec<String> = Vec::new();
+    for name in [
+        Some(repository.clone()),
+        folder,
+        known.map(ToString::to_string),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        for name in [name.to_ascii_lowercase(), name] {
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+    }
+    names
+}
+
 /// Source package of an installed OS package, as OSV indexes distribution advisories.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OsSourcePackage {

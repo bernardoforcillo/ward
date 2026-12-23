@@ -414,6 +414,7 @@ fn plan(args: &ScanArgs, log: LogArgs) -> Result<Plan, String> {
     let mut scope = Scope {
         exclude: args.scope.exclude.clone(),
         projects: args.scope.project.clone(),
+        github_actions: args.scope.github_actions,
     };
     let root = Path::new(&target);
     if root.is_dir() {
@@ -981,13 +982,18 @@ pub fn run(args: ScanArgs, log: LogArgs) -> ExitCode {
             .format_payload(OutputFormat::Json)
             .map_err(|error| error.to_string())
             .and_then(|json| {
+                let mut scope = serde_json::json!({
+                    "target": args.target, "directory": args.scope.dir,
+                    "project": args.scope.project, "exclude": args.scope.exclude,
+                    "workspace": !args.no_workspace, "vex": vex_files,
+                });
+                // Left out otherwise, so that the scope still equals that of earlier checks.
+                if args.scope.github_actions {
+                    scope["github_actions"] = true.into();
+                }
                 super::checks::save(
                     &json,
-                    serde_json::json!({
-                        "target": args.target, "directory": args.scope.dir,
-                        "project": args.scope.project, "exclude": args.scope.exclude,
-                        "workspace": !args.no_workspace, "vex": vex_files,
-                    }),
+                    scope,
                     git_head(Path::new("."), "the saved check has no Git commit"),
                 )
                 .map_err(|error| format!("cannot save the check: {error}"))

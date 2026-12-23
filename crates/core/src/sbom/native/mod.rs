@@ -17,6 +17,7 @@ pub mod dotnet;
 pub mod elixir;
 pub mod erlang;
 pub mod espidf;
+pub(crate) mod github_actions;
 pub mod go_mod;
 pub mod haskell;
 pub(crate) mod inputs;
@@ -70,21 +71,26 @@ use crate::sbom::native::container::{
     is_oci_layout_dir, is_tar_archive_path, scan_docker_tar, scan_oci_layout_within,
     scan_remote_oci_image,
 };
+use crate::sbom::native::coverage::leaves_out_dependencies;
 use crate::sbom::native::crystal::CrystalShardLockParser;
 use crate::sbom::native::dart::PubspecLockParser;
 use crate::sbom::native::deno::DenoLockParser;
 use crate::sbom::native::dotnet::{
-    DotnetDepsParser, NugetConfigParser, NugetLockParser, is_nuget_folder,
+    DotnetDepsParser, NugetConfigParser, NugetLockParser, is_nuget_folder, is_packages_config,
 };
 use crate::sbom::native::elixir::MixLockParser;
 use crate::sbom::native::erlang::RebarLockParser;
 use crate::sbom::native::espidf::EspIdfLockParser;
+use crate::sbom::native::github_actions::{Uses, is_actions_file, passed_over_files};
 use crate::sbom::native::go_mod::GoModParser;
 use crate::sbom::native::haskell::CabalFreezeParser;
 use crate::sbom::native::jar::{
     ArchiveBudget, is_build_wrapper, is_java_archive, is_left_out, read_archive_file,
 };
-use crate::sbom::native::java::{GradleLockParser, MavenPomParser, parse_pom_file};
+use crate::sbom::native::java::{
+    GradleBuildLockParser, GradleLockParser, MavenPomParser, locked_configurations, parse_pom_file,
+    single_gradle_lock,
+};
 use crate::sbom::native::javascript::{
     BunLockParser, NpmLockParser, PnpmLockParser, YarnLockParser,
 };
@@ -94,7 +100,9 @@ use crate::sbom::native::os_packages::{ApkInstalledParser, DpkgStatusParser};
 use crate::sbom::native::perl::CpanSnapshotParser;
 use crate::sbom::native::platformio::{PlatformIoLibraryJsonParser, PlatformIoParser};
 use crate::sbom::native::pom::{PomFiles, text_in_project};
-use crate::sbom::native::python::{PythonTomlLockParser, RequirementsTxtParser};
+use crate::sbom::native::python::{
+    PythonTomlLockParser, RequirementsTxtParser, UvScriptLockParser, is_script_lock,
+};
 use crate::sbom::native::python_locks::{PdmLockParser, PipfileLockParser, PylockParser};
 use crate::sbom::native::r::RenvLockParser;
 use crate::sbom::native::rpm::RpmDatabaseParser;
@@ -127,8 +135,8 @@ const MAX_BINARY_STREAM_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 /// Summary list of ecosystems and artifacts supported natively without external binaries.
 pub const SUPPORTED_LOCKFILES: &str = "\
-Cargo.lock, package-lock.json, npm-shrinkwrap.json, yarn.lock, pnpm-lock.yaml, bun.lock, deno.lock, requirements.txt, poetry.lock, uv.lock, \
-pdm.lock, Pipfile.lock, pylock.toml, go.mod, composer.lock, pom.xml, gradle.lockfile, Gemfile.lock, packages.lock.json, packages.config, .csproj/.fsproj/.vbproj (direct packages), pubspec.lock, \
+Cargo.lock, package-lock.json, npm-shrinkwrap.json, yarn.lock, pnpm-lock.yaml, bun.lock, deno.lock, requirements.txt, poetry.lock, uv.lock, *.py.lock (uv scripts), \
+pdm.lock, Pipfile.lock, pylock.toml, go.mod, composer.lock, pom.xml, gradle.lockfile, buildscript-gradle.lockfile, settings-gradle.lockfile, gradle/dependency-locks/*.lockfile, Gemfile.lock, gems.locked, packages.lock.json, packages.config, packages.<project>.config, .csproj/.fsproj/.vbproj (direct packages), pubspec.lock, \
 Package.resolved, mix.lock, conan.lock, vcpkg.json, sketch.yaml, library.properties, \
 platformio.ini, dependencies.lock (ESP-IDF), west.yml (Zephyr), Podfile.lock, renv.lock, \
 Manifest.toml (Julia), build.zig.zon, rebar.lock, shard.lock, cabal.project.freeze, \
@@ -246,6 +254,7 @@ impl ParsedLockfile {
 /// Pure-Rust SBOM scanner aggregating lockfiles, OS packages, compiled binaries, and OCI/Docker images.
 pub struct NativeSbomScanner {
     parsers: Vec<Box<dyn LockfileParser>>,
+    github_actions: bool,
 }
 
 impl Default for NativeSbomScanner {
@@ -327,9 +336,19 @@ pub(crate) struct ScanContext {
     archive_time: ScanTime,
     audit: AuditBudget,
     edges: EdgeBudget,
+    /// Directories that are out of scope for all projects.
+    excluded: Arc<HashSet<PathBuf>>,
 }
 
 impl ScanContext {
+    /// `excluded` are the directories that are out of scope for all projects.
+    pub(crate) fn new(excluded: &HashSet<PathBuf>) -> Self {
+        Self {
+            excluded: Arc::new(excluded.clone()),
+            ..Self::default()
+        }
+    }
+
     fn included(&self) -> MutexGuard<'_, HashSet<PathBuf>> {
         self.included.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -364,6 +383,13 @@ struct Collected {
     msbuild_refs: HashSet<String>,
     /// Whether the target itself is an executable.
     is_executable: bool,
+    /// Directories that are out of scope for all projects.
+    excluded: Arc<HashSet<PathBuf>>,
+    /// Files of local actions that the walk passes over, still to be read, and all found so far.
+    local_actions: Vec<PathBuf>,
+    known_local_actions: HashSet<PathBuf>,
+    /// Configurations in the single lockfiles of Gradle, by the path of the lockfile.
+    gradle_locks: HashMap<PathBuf, HashSet<String>>,
 }
 
 impl Collected {
@@ -711,6 +737,77 @@ pub(crate) fn detect_root_project_metadata(root: &Path) -> (Option<String>, Opti
     (None, None)
 }
 
+/// Whether the file at `path` only has a name that a lockfile can also have. Tools that lock a script
+/// while they use it create an empty `x.py.lock`, and anything can be called `packages.x.config`.
+fn is_file_of_another_tool(path: &Path, text: &str) -> bool {
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    if is_script_lock(name) {
+        let is_version = |line: &str| {
+            let rest = line.trim_start().strip_prefix("version");
+            rest.is_some_and(|rest| rest.trim_start().starts_with('='))
+        };
+        return !text.contains("[[package]]") && !text.lines().any(is_version);
+    }
+    name != "packages.config" && is_packages_config(name) && !text.contains("<packages")
+}
+
+/// Whether Gradle ignores the lockfile at `path`, which is that of one configuration: it reads those
+/// in `gradle/dependency-locks` only for configurations that the single lockfile does not have. That
+/// one must be part of the scan of `root`. `known` holds what the single lockfiles say.
+fn is_replaced_gradle_lock(
+    root: &Path,
+    path: &Path,
+    known: &mut HashMap<PathBuf, HashSet<String>>,
+) -> bool {
+    let Some((lockfile, configuration)) = single_gradle_lock(path) else {
+        return false;
+    };
+    if !lockfile.starts_with(root) {
+        return false;
+    }
+    let configurations = known.entry(lockfile).or_insert_with_key(|lockfile| {
+        // The walk does not follow links.
+        let is_read = fs::symlink_metadata(lockfile).is_ok_and(|meta| meta.is_file());
+        let text = is_read.then(|| inputs::read_text(lockfile).ok()).flatten();
+        locked_configurations(&text.unwrap_or_default())
+    });
+    configurations.contains(configuration)
+}
+
+/// Add the actions that the workflow or action at `path` uses. They are not what the product depends
+/// on, so they say nothing about its direct dependencies.
+fn scan_actions(root: &Path, path: &Path, found: &mut Collected) {
+    let uses = match inputs::read_input(path) {
+        Ok(input) => {
+            let uses = github_actions::read(&input.text);
+            Uses {
+                problem: input.problem.or(uses.problem),
+                ..uses
+            }
+        }
+        Err(reason) => Uses {
+            problem: Some(reason),
+            ..Uses::default()
+        },
+    };
+    let is_input = path == root || !uses.components.is_empty() || uses.problem.is_some();
+    found.recognized += usize::from(is_input);
+    if let Some(reason) = uses.problem {
+        let label = match path.starts_with(root) {
+            true => input_label(root, path),
+            false => shared_label(root, path),
+        };
+        found.unread.push(UnreadInput::new(&label, &reason));
+    }
+    found.components.extend(uses.components);
+    let (files, _) = passed_over_files(&found.base, path, &uses.local, &found.excluded);
+    for file in files {
+        if found.known_local_actions.insert(file.clone()) {
+            found.local_actions.push(file);
+        }
+    }
+}
+
 impl NativeSbomScanner {
     /// Construct a scanner with all built-in pure-Rust ecosystem and OS package parsers.
     pub fn with_default_parsers() -> Self {
@@ -724,6 +821,7 @@ impl NativeSbomScanner {
                 Box::new(DenoLockParser),
                 Box::new(RequirementsTxtParser),
                 Box::new(PythonTomlLockParser),
+                Box::new(UvScriptLockParser),
                 Box::new(PdmLockParser),
                 Box::new(PipfileLockParser),
                 Box::new(PylockParser),
@@ -731,6 +829,7 @@ impl NativeSbomScanner {
                 Box::new(ComposerLockParser),
                 Box::new(MavenPomParser),
                 Box::new(GradleLockParser),
+                Box::new(GradleBuildLockParser),
                 Box::new(GemfileLockParser),
                 Box::new(NugetLockParser),
                 Box::new(NugetConfigParser),
@@ -761,7 +860,14 @@ impl NativeSbomScanner {
                 Box::new(ApkInstalledParser),
                 Box::new(RpmDatabaseParser),
             ],
+            github_actions: false,
         }
+    }
+
+    /// Whether to list the GitHub Actions that workflows use, which a scan leaves out by default.
+    pub fn with_github_actions(mut self, wanted: bool) -> Self {
+        self.github_actions = wanted;
+        self
     }
 
     /// Register an additional custom [`LockfileParser`].
@@ -789,6 +895,7 @@ impl NativeSbomScanner {
     pub fn recognizes(&self, path: &Path) -> bool {
         is_java_archive(&path.to_string_lossy())
             || msbuild::is_project_file(path)
+            || (self.github_actions && is_actions_file(path))
             || !matching_parsers(&self.parsers, path).is_empty()
     }
 
@@ -802,7 +909,7 @@ impl NativeSbomScanner {
         root: &Path,
         excluded_dirs: &HashSet<PathBuf>,
     ) -> Result<SbomDocument> {
-        let context = ScanContext::default();
+        let context = ScanContext::new(excluded_dirs);
         let (mut document, recognized) = self.scan_project(root, root, excluded_dirs, &context)?;
         if root.is_dir() {
             // An image in this directory may already have warnings of its own.
@@ -813,7 +920,7 @@ impl NativeSbomScanner {
                     .warnings
                     .push("No supported dependency files were found.".to_string());
             }
-            if !document.warnings.is_empty() {
+            if document.warnings.iter().any(|w| leaves_out_dependencies(w)) {
                 mark_roots_incomplete(&mut document);
             }
         } else if msbuild::is_project_file(root) {
@@ -835,7 +942,14 @@ impl NativeSbomScanner {
         excluded_dirs: &HashSet<PathBuf>,
         context: &ScanContext,
     ) -> coverage::Gaps {
-        coverage::find_gaps(base, dirs, excluded_dirs, context, &self.parsers)
+        coverage::find_gaps(
+            base,
+            dirs,
+            excluded_dirs,
+            context,
+            &self.parsers,
+            self.github_actions,
+        )
     }
 
     /// Scan one project of the scanned directory `base` without looking for gaps, which in a
@@ -874,6 +988,7 @@ impl NativeSbomScanner {
             edges: context.edges.clone(),
             msbuild: msbuild::ProjectReader::new(&context.msbuild),
             poms: Arc::clone(&context.poms),
+            excluded: Arc::clone(&context.excluded),
             ..Collected::default()
         };
         if root.is_file() {
@@ -899,6 +1014,14 @@ impl NativeSbomScanner {
             }
         } else {
             self.walk_dir(root, root, excluded_dirs, &mut found);
+            while let Some(path) = found.local_actions.pop() {
+                let start = found.components.len();
+                scan_actions(root, &path, &mut found);
+                let label = shared_label(root, &path);
+                let listed = &found.components[start..];
+                record_sources(&mut found.sources, listed, &label);
+                found.occurrences.add(listed, &label);
+            }
         }
         let (root_dependencies, mut root_completeness) = found.root_graph();
         let Collected {
@@ -1137,6 +1260,12 @@ impl NativeSbomScanner {
         if msbuild::is_project_file(path) {
             return self.scan_dotnet_project(root, path, found);
         }
+        if self.github_actions && is_actions_file(path) {
+            return scan_actions(root, path, found);
+        }
+        if path != root && is_replaced_gradle_lock(root, path, &mut found.gradle_locks) {
+            return;
+        }
         let matching = matching_parsers(&self.parsers, path);
         if !matching.is_empty() {
             found.recognized += 1;
@@ -1159,6 +1288,10 @@ impl NativeSbomScanner {
                     return;
                 }
             };
+            if input.problem.is_none() && is_file_of_another_tool(path, &input.text) {
+                found.recognized -= 1;
+                return;
+            }
             let start_len = found.components.len();
             let in_project_dir = path == root || path.parent() == Some(root);
             let mut left_out = None;
@@ -1173,7 +1306,7 @@ impl NativeSbomScanner {
                     });
                     continue;
                 }
-                if parser.ecosystem() == "nuget" && path.ends_with("packages.config") {
+                if parser.ecosystem() == "nuget" && NugetConfigParser.matches(path) {
                     let components = NugetConfigParser::read(&input.text, is_nuget_folder(path));
                     let parsed = ParsedLockfile {
                         components,

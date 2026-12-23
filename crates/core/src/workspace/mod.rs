@@ -14,6 +14,7 @@ use crate::models::{
     Completeness, Component, Coverage, FailOn, SbomDocument, SbomMetadata, SbomTool, ScanResult,
     UnreadInput, VulnMatch,
 };
+use crate::sbom::native::coverage::leaves_out_dependencies;
 use crate::sbom::native::util::{Known, merge_lifecycle, spread_runtime_use};
 use crate::sbom::native::{detect_root_project_metadata, mark_roots_incomplete};
 use crate::sbom::occurrences::{Recorder, component_key};
@@ -309,7 +310,7 @@ impl WorkspaceScanResult {
             ),
             ..SbomDocument::default()
         };
-        if !self.warnings.is_empty()
+        if self.warnings.iter().any(|w| leaves_out_dependencies(w))
             || !document.unread_inputs.is_empty()
             || !document.unread_rpm_databases.is_empty()
         {
