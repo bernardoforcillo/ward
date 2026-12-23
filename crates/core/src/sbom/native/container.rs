@@ -36,6 +36,7 @@ use crate::models::{
     Component, DISTRIBUTION_PACKAGE_PROP, SbomDocument, SbomMetadata, SbomTool, UnreadInput,
 };
 use crate::sbom::cyclonedx::component_ref;
+use crate::sbom::image::ImageIdentity;
 use crate::sbom::native::binaries::{
     AuditBudget, MAIN_MODULE_TYPE, inspect_bytes, inspect_reader, is_executable_magic,
 };
@@ -1650,6 +1651,8 @@ fn analyze_layer_files(
     let mut npm_dirs: HashMap<&str, HashSet<String>> = HashMap::new();
     // Paths, in order, with the names of packages that are there, but not known.
     let mut unclear: Vec<(&str, &str)> = Vec::new();
+    // Paths, in order, with the PURL that the package there states.
+    let mut stated: Vec<(&str, String)> = Vec::new();
     let mut linked: HashMap<String, bool> = HashMap::new();
     // Paths of the executables by main module.
     let mut binaries: HashMap<String, Vec<&str>> = HashMap::new();
@@ -1705,6 +1708,7 @@ fn analyze_layer_files(
             LayerFile::Manifest(identity) => {
                 if let Identity::Purl(purl) = identity {
                     installed.purls.insert(purl.clone());
+                    stated.push((path, purl.clone()));
                 }
                 continue;
             }
@@ -1777,6 +1781,7 @@ fn analyze_layer_files(
                         let own = npm_dirs.entry(place.root).or_default();
                         own.insert(purl.clone());
                     }
+                    stated.push((path, purl.clone()));
                     installed.purls.insert(purl);
                 } else {
                     let name = npm_folder(parent_dir(path));
@@ -1861,6 +1866,7 @@ fn analyze_layer_files(
                     path,
                     components: start..raw_components.len(),
                     installed: None,
+                    contradicted: HashSet::new(),
                 });
             }
         }
@@ -1949,9 +1955,32 @@ fn analyze_layer_files(
         let mut below = unclear[first..]
             .iter()
             .take_while(|(path, _)| path.starts_with(&prefix));
-        if below.all(|(_, name)| known.contains(name)) {
-            lockfile.installed = Some(own.clone());
+        if !below.all(|(_, name)| known.contains(name)) {
+            continue;
         }
+        let locked: HashSet<&str> = entries.iter().filter_map(|c| c.purl.as_deref()).collect();
+        let first = stated.partition_point(|(path, _)| *path < prefix.as_str());
+        let others = stated[first..]
+            .iter()
+            .take_while(|(path, _)| path.starts_with(&prefix))
+            // Not the example of a package.
+            .filter(|(path, _)| is_installed_package(InstalledKind::NpmPackageJson, path))
+            .filter(|(_, purl)| !locked.contains(purl.as_str()));
+        let mut is_alias = false;
+        for (path, purl) in others {
+            let folder = npm_folder(parent_dir(path));
+            // Under an unknown name, only a package with another one in this `node_modules` can be an
+            // alias. Others are local ones, or part of a package that brings its own copy.
+            is_alias |= !known.contains(folder)
+                && npm_place(path)
+                    .is_some_and(|p| p.depth == 1 && p.root == parent_dir(lockfile.path))
+                && !purl.starts_with(&format!("pkg:npm/{folder}@"));
+            lockfile.contradicted.insert(folder.to_string());
+        }
+        if is_alias {
+            continue;
+        }
+        lockfile.installed = Some(own.clone());
     }
     let report = locked::reconcile(&mut raw_components, &lockfiles, &installed);
     for (lockfiles, what) in [
@@ -1978,6 +2007,13 @@ fn analyze_layer_files(
             component.properties.insert(property, paths.join("; "));
         }
     }
+    let mut image = ImageIdentity::default();
+    let pretty_name = os_release_text.and_then(|text| os_release_value(text, "PRETTY_NAME"));
+    image.set_distribution(
+        distro.as_deref(),
+        release.as_deref(),
+        pretty_name.as_deref().filter(|_| distro.is_some()),
+    );
     let problem = debian_copyright::add_licenses(&mut components, |package| {
         match files.get(format!("usr/share/doc/{package}/copyright").as_str()) {
             Some(LayerFile::Text(bytes)) => Some(bytes.clone()),
@@ -2000,6 +2036,7 @@ fn analyze_layer_files(
             }],
             // An image is a built artifact.
             lifecycle: Some("post-build".to_string()),
+            image: Some(image),
         },
         components,
         unread_inputs,
@@ -2143,6 +2180,7 @@ pub fn scan_docker_tar(path: &Path, parsers: &[Box<dyn LockfileParser>]) -> Resu
     let mut image_name: Option<String> = None;
     let mut image_version: Option<String> = None;
     let mut warnings: Vec<String> = Vec::new();
+    let mut image_config: Option<Vec<u8>> = None;
 
     if let Some(manifest) = &manifest {
         let first = manifest.get(0);
@@ -2268,6 +2306,7 @@ pub fn scan_docker_tar(path: &Path, parsers: &[Box<dyn LockfileParser>]) -> Resu
                 .map(|p| found.get(p).and_then(|(_, id)| id.as_deref()))
                 .collect();
             verify_diff_ids(&config, &names, &diff_ids)?;
+            image_config = Some(config);
         }
         let mut positions: HashMap<&str, usize> = HashMap::new();
         for path in &paths {
@@ -2309,6 +2348,15 @@ pub fn scan_docker_tar(path: &Path, parsers: &[Box<dyn LockfileParser>]) -> Resu
         &EdgeBudget::default(),
     );
     document.warnings.extend(warnings);
+    if let (Some(config), Some(image)) = (image_config, &mut document.metadata.image) {
+        image.image_id = Some(digest_of(&config));
+        let config: Value = serde_json::from_slice(&config)?;
+        image.read_config(&config);
+        // Every layer was compared with these.
+        let diff_ids = config.pointer("/rootfs/diff_ids").and_then(Value::as_array);
+        let diff_ids = diff_ids.into_iter().flatten().filter_map(Value::as_str);
+        image.diff_ids = diff_ids.map(ToString::to_string).collect();
+    }
     Ok(document)
 }
 
@@ -2374,8 +2422,17 @@ fn open_regular_file(path: PathBuf) -> Result<Box<dyn Read>> {
     }
 }
 
-/// Fetch an index or manifest, checking it against `reference` when that is a digest.
-fn load_manifest(source: &mut dyn BlobSource, reference: &str, size: Option<u64>) -> Result<Value> {
+fn digest_of(bytes: &[u8]) -> String {
+    format!("sha256:{}", encode_hex(&Sha256::digest(bytes)))
+}
+
+/// Fetch an index or manifest, checking it against `reference` when that is a digest. Returns it with
+/// its digest.
+fn load_manifest(
+    source: &mut dyn BlobSource,
+    reference: &str,
+    size: Option<u64>,
+) -> Result<(String, Value)> {
     // Tags cannot contain `:`.
     let digest = reference
         .contains(':')
@@ -2383,6 +2440,7 @@ fn load_manifest(source: &mut dyn BlobSource, reference: &str, size: Option<u64>
         .transpose()?;
     let mut raw = source.open_manifest(reference)?;
     let what = format!("image manifest {reference}");
+    let is_digest = digest.is_some();
     let bytes = match digest {
         Some(digest) => {
             let expected = Descriptor { digest, size };
@@ -2393,33 +2451,80 @@ fn load_manifest(source: &mut dyn BlobSource, reference: &str, size: Option<u64>
         }
         None => read_document(&mut raw, &what)?,
     };
+    let digest = match is_digest {
+        true => reference.to_string(),
+        false => digest_of(&bytes),
+    };
     serde_json::from_slice(&bytes)
+        .map(|manifest| (digest, manifest))
         .map_err(|e| WardError::Config(format!("Invalid JSON in {what}: {e}")))
 }
 
 /// Load the manifest behind `reference`, following one nested index. Returns it with its own
-/// reference and a warning about other platforms in that index.
+/// digest and a warning about other platforms in that index.
 fn resolve_manifest(
     source: &mut dyn BlobSource,
     reference: &str,
     size: Option<u64>,
 ) -> Result<(String, Value, Option<String>)> {
-    let manifest = load_manifest(source, reference, size)?;
+    let (digest, manifest) = load_manifest(source, reference, size)?;
     if manifest.get("layers").is_none()
         && let Some(entry) = select_manifest_entry(&manifest, source)
     {
         let warning = left_out_warning("The image has several platforms", &manifest, entry, source);
         let nested = Descriptor::from_json(entry)?;
-        let reference = nested.digest.to_string();
-        let manifest = load_manifest(source, &reference, nested.size)?;
-        return Ok((reference, manifest, warning));
+        let (digest, manifest) = load_manifest(source, &nested.digest.to_string(), nested.size)?;
+        return Ok((digest, manifest, warning));
     }
     if manifest.get("layers").is_none() && manifest.get("manifests").is_some() {
         return Err(WardError::Config(format!(
             "Image index {reference} lists no image manifest."
         )));
     }
-    Ok((reference.to_string(), manifest, None))
+    Ok((digest, manifest, None))
+}
+
+/// Fetch the image config that `manifest` names, checking it against its digest. An error says why
+/// it cannot be used; a manifest without a config is none.
+fn load_config(source: &mut dyn BlobSource, manifest: &Value) -> Result<Option<(String, Value)>> {
+    let Some(config) = manifest.get("config").filter(|c| !c.is_null()) else {
+        return Ok(None);
+    };
+    let descriptor = Descriptor::from_json(config)?;
+    let digest = descriptor.digest.to_string();
+    let raw = source.open_layer(&descriptor)?;
+    let mut blob = VerifyingReader::new(raw, descriptor, MAX_MANIFEST_BYTES);
+    let bytes = read_document(&mut blob, "the image config")?;
+    blob.verify()?;
+    Ok(Some((digest, serde_json::from_slice(&bytes)?)))
+}
+
+/// Record what identifies the image with `manifest`. Without a readable config, a warning says what is
+/// missing: the packages come from the layers and are complete.
+fn identify_image(
+    source: &mut dyn BlobSource,
+    digest: &str,
+    manifest: &Value,
+    document: &mut SbomDocument,
+) {
+    let config = load_config(source, manifest);
+    let Some(image) = &mut document.metadata.image else {
+        return;
+    };
+    image.manifest_digest = Some(digest.to_string());
+    let layers = manifest.get("layers").and_then(Value::as_array);
+    let layers = layers.into_iter().flatten().filter_map(entry_digest);
+    image.layers = layers.map(ToString::to_string).collect();
+    match config {
+        Ok(Some((digest, config))) => {
+            image.image_id = Some(digest);
+            image.read_config(&config);
+        }
+        Ok(None) => {}
+        Err(err) => document.warnings.push(format!(
+            "The image config could not be read, so the SBOM does not state image ID, platform and labels: {err}"
+        )),
+    }
 }
 
 fn check_layer_media_type(layer: &Value) -> Result<()> {
@@ -2680,7 +2785,7 @@ pub(crate) fn scan_oci_layout_within(
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
             .map(ToString::to_string)
-            .or(Some(manifest_digest));
+            .or(Some(manifest_digest.clone()));
     }
 
     let fallback_name = layout_dir
@@ -2698,6 +2803,7 @@ pub(crate) fn scan_oci_layout_within(
         time,
         edges,
     )?;
+    identify_image(&mut source, &manifest_digest, &manifest, &mut document);
     document
         .warnings
         .extend(others.into_iter().chain(platforms));
@@ -2982,7 +3088,7 @@ pub fn scan_remote_oci_image(
         image: img,
         token: None,
     };
-    let (_, manifest, platforms) = resolve_manifest(&mut source, &reference, None)?;
+    let (digest, manifest, platforms) = resolve_manifest(&mut source, &reference, None)?;
 
     let (image_name, parsed_ver) = split_image_name_version(raw_ref);
     let image_version = parsed_ver.unwrap_or(reference);
@@ -2995,6 +3101,10 @@ pub fn scan_remote_oci_image(
         ScanTime::default(),
         &EdgeBudget::default(),
     )?;
+    identify_image(&mut source, &digest, &manifest, &mut document);
+    if let Some(image) = &mut document.metadata.image {
+        image.set_reference(&source.image);
+    }
     document.warnings.extend(platforms);
     Ok(document)
 }
@@ -3173,7 +3283,7 @@ mod tests {
 
         fn scan(&mut self, reference: &str) -> Result<SbomDocument> {
             let scanner = NativeSbomScanner::with_default_parsers();
-            let (_, manifest, platforms) = resolve_manifest(self, reference, None)?;
+            let (digest, manifest, platforms) = resolve_manifest(self, reference, None)?;
             let mut doc = scan_manifest_layers(
                 self,
                 &manifest,
@@ -3183,6 +3293,7 @@ mod tests {
                 ScanTime::default(),
                 &EdgeBudget::default(),
             )?;
+            identify_image(self, &digest, &manifest, &mut doc);
             doc.warnings.extend(platforms);
             Ok(doc)
         }
@@ -3220,6 +3331,121 @@ mod tests {
             Ok(doc) => panic!("expected an error, got {:?}", purls(&doc)),
             Err(e) => e.to_string(),
         }
+    }
+
+    #[test]
+    fn an_image_is_identified_by_its_own_documents() {
+        let os = "ID=alpine\nVERSION_ID=3.20.1\nPRETTY_NAME=\"Alpine Linux v3.20\"\n";
+        let mut registry = FakeRegistry::default();
+        let layer = registry.put(tar_of(&[("etc/os-release", os.as_bytes())]));
+        let config = registry.put(
+            json!({
+                "os": "linux", "architecture": "arm64", "variant": "v8",
+                "config": { "Labels": { "org.opencontainers.image.vendor": "Example" } },
+            })
+            .to_string()
+            .into_bytes(),
+        );
+        let manifest = json!({ "config": config, "layers": [layer] }).to_string();
+        // By tag, the digest is that of the manifest which was received.
+        let digest = sha256(manifest.as_bytes());
+        registry
+            .0
+            .insert("latest".to_string(), manifest.clone().into_bytes());
+        let doc = registry.scan("latest").expect("scan");
+        let mut image = doc.metadata.image.clone().expect("image");
+        assert_eq!(image.manifest_digest.as_deref(), Some(digest.as_str()));
+        assert_eq!(image.image_id.as_deref(), config["digest"].as_str());
+        assert_eq!(image.platform().as_deref(), Some("linux/arm64/v8"));
+        assert_eq!(image.layers, [layer["digest"].as_str().expect("digest")]);
+        assert_eq!(image.labels["org.opencontainers.image.vendor"], "Example");
+        // A label is a statement of the author of the image, not of the product.
+        assert!(doc.metadata.supplier.is_none());
+
+        image.set_reference(&parse_image_reference("busybox:latest").expect("reference"));
+        let mut doc = doc;
+        doc.metadata.image = Some(image);
+        let hex = &digest["sha256:".len()..];
+        let purl = format!(
+            "pkg:oci/busybox@sha256%3A{hex}?arch=arm64&repository_url=docker.io/library/busybox&tag=latest"
+        );
+        let cdx = crate::sbom::serialize_cyclonedx(&doc);
+        let root = &cdx["metadata"]["component"];
+        assert_eq!(root["purl"], json!(purl));
+        // Baselines and VEX statements refer to this, so it stays the same.
+        assert_eq!(root["bom-ref"], json!("pkg:generic/app@3.20.1"));
+        assert_eq!(
+            root["hashes"],
+            json!([{ "alg": "SHA-256", "content": hex }])
+        );
+        let properties = root["properties"].as_array().expect("properties");
+        for (name, value) in [
+            ("ward:image:platform", "linux/arm64/v8"),
+            (
+                "ward:image:label:org.opencontainers.image.vendor",
+                "Example",
+            ),
+        ] {
+            let property = json!({ "name": name, "value": value });
+            assert!(properties.contains(&property), "{name}: {properties:?}");
+        }
+        let components = cdx["components"].as_array().expect("components");
+        let os = components.iter().find(|c| c["type"] == "operating-system");
+        let os = os.expect("operating system");
+        assert_eq!(
+            (&os["name"], &os["version"]),
+            (&json!("alpine"), &json!("3.20.1"))
+        );
+        // Read back, it is no package that Ward could not look up.
+        let read = crate::sbom::parse_cyclonedx(cdx.as_object().expect("object"));
+        assert_eq!(read.components.len(), doc.components.len());
+
+        let spdx = crate::sbom::cyclonedx_to_spdx(&doc);
+        let root = &spdx["packages"][0];
+        assert_eq!(root["externalRefs"][0]["referenceLocator"], json!(purl));
+        assert_eq!(root["checksums"][0]["checksumValue"], json!(hex));
+        let comment = root["comment"].as_str().expect("comment");
+        assert!(comment.contains("operating-system: alpine 3.20.1 (Alpine Linux v3.20)"));
+        let spdx3 = crate::sbom::serialize_spdx3(&doc);
+        let graph = spdx3["@graph"].as_array().expect("graph");
+        let root = graph
+            .iter()
+            .find(|e| e["software_packageUrl"] == json!(purl));
+        let root = root.expect("root package");
+        assert_eq!(root["verifiedUsing"][0]["hashValue"], json!(hex));
+        assert_eq!(root["comment"], json!(comment));
+    }
+
+    #[test]
+    fn what_an_image_does_not_prove_is_not_stated() {
+        let mut registry = FakeRegistry::default();
+        // Without a config, only the digests are known.
+        let doc = registry
+            .scan_layer(tar_of(&[("app/x", b"x")]), None)
+            .expect("scan");
+        let image = doc.metadata.image.expect("image");
+        assert!(image.manifest_digest.is_some());
+        assert_eq!((image.image_id.clone(), image.platform()), (None, None));
+        assert!(doc.warnings.is_empty(), "{:?}", doc.warnings);
+
+        // A config that is not the one the manifest names is not used.
+        let layer = registry.put(tar_of(&[("app/x", b"x")]));
+        let config = registry.put(br#"{"os":"linux","architecture":"amd64"}"#.to_vec());
+        let named = config["digest"].as_str().expect("digest").to_string();
+        let forged = br#"{"os":"linux","architecture":"arm64"}"#.to_vec();
+        registry.0.insert(named, forged);
+        let manifest = json!({ "config": config, "layers": [layer] }).to_string();
+        let manifest = registry.put(manifest.into_bytes());
+        let doc = registry
+            .scan(manifest["digest"].as_str().expect("digest"))
+            .expect("the layers can still be read");
+        let image = doc.metadata.image.expect("image");
+        assert_eq!((image.image_id.clone(), image.platform()), (None, None));
+        assert!(
+            doc.warnings.iter().any(|w| w.contains("image config")),
+            "{:?}",
+            doc.warnings
+        );
     }
 
     fn write_layout(dir: &Path, manifest_digest: &str, blobs: &[(&str, &[u8])]) {
@@ -3805,6 +4031,43 @@ mod tests {
         let doc = doc.expect("scan");
         assert_eq!(purls(&doc), [LODASH]);
         assert!(doc.warnings.is_empty(), "{:?}", doc.warnings);
+    }
+
+    #[test]
+    fn a_package_that_states_another_name_or_version_does_not_hide_its_locked_entry() {
+        let lock = br#"{"lockfileVersion":3,"packages":{
+            "node_modules/minimist":{"version":"0.0.8"},
+            "node_modules/lodash":{"version":"4.17.20"},
+            "node_modules/mocha":{"version":"10.0.0","dev":true},
+            "node_modules/other":{"name":"evil","version":"1.0.0"}}}"#;
+        let scan = |folder: &str, package: &str| {
+            let path = format!("app/node_modules/{folder}/package.json");
+            let files = [
+                ("app/package-lock.json", lock.as_slice()),
+                ("app/node_modules/.package-lock.json", b"{}".as_slice()),
+                (
+                    "app/node_modules/minimist/package.json",
+                    br#"{"name":"minimist","version":"0.0.8"}"#,
+                ),
+                (path.as_str(), package.as_bytes()),
+            ];
+            let doc = scan_docker(&tar_of(&files)).expect("scan");
+            let has = |name: &str| doc.components.iter().any(|c| c.name == name);
+            let has_lodash = purls(&doc).contains(&LODASH);
+            (has_lodash, has("evil"), has("mocha"))
+        };
+        for stated in [
+            "my-helper\",\"version\":\"1.0.0",
+            "lodash\",\"version\":\"9.9.9",
+        ] {
+            let package = format!(r#"{{"name":"{stated}"}}"#);
+            assert_eq!(scan("lodash", &package), (true, false, false), "{package}");
+        }
+        // The lockfile has the real name of an alias, so nothing tells which entry it is.
+        let honest = r#"{"name":"evil","version":"1.0.0"}"#;
+        assert_eq!(scan("other", honest), (false, true, false));
+        let disguised = r#"{"name":"my-helper","version":"1.0.0"}"#;
+        assert_eq!(scan("other", disguised), (true, true, true));
     }
 
     const RECORD: (&str, &[u8]) = ("app/node_modules/.modules.yaml", b"x");

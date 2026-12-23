@@ -47,7 +47,7 @@ pub mod zephyr;
 pub mod zig;
 pub(crate) mod zip;
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -106,6 +106,7 @@ use crate::sbom::native::vcpkg::VcpkgManifestParser;
 use crate::sbom::native::zephyr::{ZephyrModuleParser, ZephyrWestParser};
 use crate::sbom::native::zig::ZigZonParser;
 use crate::sbom::native::zip::ScanTime;
+use crate::sbom::occurrences::Recorder;
 
 const IGNORED_DIRS: [&str; 10] = [
     ".git",
@@ -342,6 +343,7 @@ struct Collected {
     base: PathBuf,
     components: Vec<Component>,
     sources: BTreeMap<String, String>,
+    occurrences: Recorder,
     unread: Vec<UnreadInput>,
     /// Dependency files and executables seen, whether or not they listed any component.
     recognized: usize,
@@ -365,6 +367,30 @@ struct Collected {
 }
 
 impl Collected {
+    /// Record that `file` lists the components from `start` on, except those in `included`, which
+    /// names the requirements file of each by its position. Paths are relative to `root`.
+    fn record_occurrences(
+        &mut self,
+        start: usize,
+        file: &str,
+        root: &Path,
+        included: &HashMap<PathBuf, HashSet<usize>>,
+    ) {
+        let elsewhere: HashSet<usize> = included.values().flatten().copied().collect();
+        let own = self.components.iter().enumerate().skip(start);
+        let own = own.filter(|(at, _)| !elsewhere.contains(at));
+        self.occurrences
+            .add(own.map(|(_, component)| component), file);
+        if included.is_empty() {
+            return;
+        }
+        let root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        for (path, positions) in included {
+            let listed = positions.iter().filter_map(|at| self.components.get(*at));
+            self.occurrences.add(listed, &shared_label(&root, path));
+        }
+    }
+
     fn add_parsed(&mut self, parsed: ParsedLockfile, in_project_dir: bool) {
         if !parsed.components.is_empty() || parsed.root_completeness == Completeness::Complete {
             self.root_statements.push(parsed.root_completeness);
@@ -861,13 +887,16 @@ impl NativeSbomScanner {
                     root.display()
                 )));
             }
-            python::follow_requirement_includes(
+            let included = python::follow_requirement_includes(
                 project_dir(root),
                 root,
                 0,
                 &mut found.components,
                 &mut found.included,
             );
+            if !msbuild::is_project_file(root) {
+                found.record_occurrences(0, &input_label(root, root), project_dir(root), &included);
+            }
         } else {
             self.walk_dir(root, root, excluded_dirs, &mut found);
         }
@@ -875,6 +904,7 @@ impl NativeSbomScanner {
         let Collected {
             components: raw_components,
             sources,
+            occurrences,
             unread: mut unread_inputs,
             recognized,
             included: read,
@@ -971,7 +1001,9 @@ impl NativeSbomScanner {
                     }
                     .to_string(),
                 ),
+                image: None,
             },
+            occurrences: occurrences.finish(&components),
             components,
             root_dependencies,
             root_completeness: Some(root_completeness),
@@ -1029,7 +1061,7 @@ impl NativeSbomScanner {
             } else if ft.is_file() {
                 let start = found.components.len();
                 self.scan_file(root, &path, found);
-                python::follow_requirement_includes(
+                let included = python::follow_requirement_includes(
                     &found.base,
                     &path,
                     start,
@@ -1042,6 +1074,10 @@ impl NativeSbomScanner {
                         &found.components[start..],
                         &relative.to_string_lossy(),
                     );
+                    if !msbuild::is_project_file(&path) {
+                        let label = input_label(root, &path);
+                        found.record_occurrences(start, &label, root, &included);
+                    }
                 }
             }
         }
@@ -1069,6 +1105,7 @@ impl NativeSbomScanner {
         }
         // Shared files can add the same packages to thousands of projects: keep each once.
         record_sources(&mut found.sources, &parsed.components, &label);
+        found.occurrences.add(&parsed.components, &label);
         let known = &mut found.msbuild_refs;
         parsed.root_dependencies.retain(|id| !known.contains(id));
         parsed

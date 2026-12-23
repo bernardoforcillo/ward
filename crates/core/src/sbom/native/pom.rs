@@ -24,6 +24,8 @@ const MAX_POM_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_WORK: u64 = 20_000_000;
 /// Work of asking the file system for a path, for each folder in it.
 const FOLDER_WORK: u64 = 50;
+/// The same for one managed entry with references, which can lead through several properties.
+const ENTRY_WORK: u64 = 10;
 /// Longest group, artifact or version, which many modules can inherit from one file, and most
 /// references resolved for one.
 const MAX_VALUE_LEN: usize = 256;
@@ -547,7 +549,8 @@ impl PomFiles {
             return Model::alone(content);
         }
         let open: usize = model.chain.iter().map(|pom| pom.open_managed.len()).sum();
-        self.work.fetch_add(open as u64, Ordering::Relaxed);
+        self.work
+            .fetch_add(open as u64 * ENTRY_WORK, Ordering::Relaxed);
         let number = projects.of.get(&path);
         let modules = number.and_then(|number| projects.modules.get(number));
         model.modules = modules.cloned().unwrap_or_default();

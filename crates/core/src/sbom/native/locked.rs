@@ -22,6 +22,9 @@ pub(crate) struct Lockfile<'a> {
     /// PURLs of the packages that a package manager installed next to it, as its own record there
     /// proves. `None` without such a record, or when some of the packages are not known.
     pub(crate) installed: Option<HashSet<String>>,
+    /// Names of folders below it with a package that the lockfile does not have. Nobody checks what a
+    /// package states about itself, so the entry of that name can be the one installed there.
+    pub(crate) contradicted: HashSet<String>,
 }
 
 /// The packages found anywhere in the image.
@@ -69,7 +72,7 @@ pub(crate) fn reconcile(
         let mut missing: HashSet<String> = HashSet::new();
         for at in lockfile.components.clone() {
             let component = &mut components[at];
-            if !installed.lacks(component) {
+            if !installed.lacks(component) || lockfile.contradicted.contains(&component.name) {
                 continue;
             }
             missing.extend(component.purl.clone());

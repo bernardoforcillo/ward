@@ -16,6 +16,9 @@
     "hashes": {},
     "licenses": [],
     "name": "http",
+    "properties": {
+      "ward:dependency:scope": "runtime"
+    },
     "purl": "pkg:pub/http@1.1.2",
     "skipped_reason": null,
     "type": "library",

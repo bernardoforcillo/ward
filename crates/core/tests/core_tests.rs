@@ -510,6 +510,7 @@ fn workspace_discovers_and_scans_multilanguage_monorepo_without_double_counting(
         sbom_supplier: None,
         hash_download: false,
         license_lookup: false,
+        sbom_only: false,
         scope: Default::default(),
         notice: None,
     };
@@ -517,8 +518,8 @@ fn workspace_discovers_and_scans_multilanguage_monorepo_without_double_counting(
 
     // Total components = 4 (1 each in root, web, ml, gateway; 0 duplicated in crates/core)
     assert_eq!(ws.summary.total_components, 4);
-    assert_eq!(ws.summary.total_matches, 1);
-    assert_eq!(ws.summary.total_kev_hits, 1);
+    assert_eq!(ws.summary.total_matches, Some(1));
+    assert_eq!(ws.summary.total_kev_hits, Some(1));
     assert!(ws.fails(FailOn::Kev));
     assert!(!ws.fails(FailOn::None));
     assert_eq!(ws.merged_sbom().components.len(), 4);
@@ -1158,6 +1159,7 @@ fn sarif_markdown_and_extension_inference_work() {
         sbom: Default::default(),
         triaged: Vec::new(),
         matches: vec![VulnMatch {
+            dependency_scope: None,
             purl: "pkg:pypi/urllib3@1.26.4".to_string(),
             component_name: Some("urllib3".to_string()),
             component_version: Some("1.26.4".to_string()),
@@ -1570,6 +1572,7 @@ fn epss_and_euvd_parsers_and_report_rendering() {
     // Start with empty severity and cvss_v3 (typical for advisories without OSV severity)
     // and apply the EUVD record via apply_euvd_record.
     let mut enriched_match = VulnMatch {
+        dependency_scope: None,
         purl: "pkg:cargo/demo@1.0.0".to_string(),
         component_name: Some("demo".to_string()),
         component_version: Some("1.0.0".to_string()),
@@ -1881,6 +1884,7 @@ fn euvd_cache_persists_records_negative_hits_and_serves_offline() {
 
     // Cached EuvdEnricher applies fresh cached records without network calls.
     let mut matches = vec![VulnMatch {
+        dependency_scope: None,
         purl: "pkg:cargo/demo@1.0.0".to_string(),
         component_name: Some("demo".to_string()),
         component_version: Some("1.0.0".to_string()),
@@ -2225,8 +2229,8 @@ fn workspace_sbom_takes_the_product_version_from_the_root_manifest() {
             project_count: 0,
             ecosystems: Vec::new(),
             total_components: 0,
-            total_matches: 0,
-            total_kev_hits: 0,
+            total_matches: Some(0),
+            total_kev_hits: Some(0),
             total_unverified: 0,
         },
         projects: Vec::new(),
@@ -2349,8 +2353,8 @@ fn workspace_markdown_names_unread_rpm_packages() {
                 project_count: 1,
                 ecosystems: Vec::new(),
                 total_components: 1,
-                total_matches: 0,
-                total_kev_hits: 0,
+                total_matches: Some(0),
+                total_kev_hits: Some(0),
                 total_unverified: 0,
             },
             projects: vec![ProjectScanResult {

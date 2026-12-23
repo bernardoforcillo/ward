@@ -2912,7 +2912,7 @@ fn the_release_watch_example_reports_newly_exploited_findings_until_they_are_ass
         std::env::split_paths(&std::env::var_os("PATH").expect("PATH")),
     ))
     .expect("path");
-    let watch = || {
+    let watch_with = |env: &[(&str, &str)]| {
         let summary = dir.path().join("summary.md");
         let _ = fs::remove_file(&summary);
         let out = Command::new("bash")
@@ -2921,6 +2921,7 @@ fn the_release_watch_example_reports_newly_exploited_findings_until_they_are_ass
             .env("PATH", &path)
             .env("WARD_HOME", dir.path())
             .env("GITHUB_STEP_SUMMARY", &summary)
+            .envs(env.iter().copied())
             .output()
             .expect("run example");
         (
@@ -2929,6 +2930,7 @@ fn the_release_watch_example_reports_newly_exploited_findings_until_they_are_ass
             fs::read_to_string(&summary).unwrap_or_default(),
         )
     };
+    let watch = || watch_with(&[]);
     let (code, stderr, _) = watch();
     assert_eq!(code, Some(2), "{stderr}");
 
@@ -2960,6 +2962,29 @@ fn the_release_watch_example_reports_newly_exploited_findings_until_they_are_ass
     let baseline = releases.join("app 1.baseline.json");
     fs::copy(dir.path().join("watch/app 1.json"), &baseline).expect("assess");
     assert_eq!(watch().0, Some(0));
+
+    // Without a KEV catalog, no release is newly exploited, and none is clean.
+    let blind = dir.path().join("blind.db");
+    let blind = blind.to_str().expect("path");
+    {
+        let cache = Cache::open(blind).expect("cache");
+        cache.save_osv(&purl("a"), &[]).expect("osv");
+        cache.save_osv(&purl("b"), &[]).expect("osv");
+    }
+    let (proxy, _) = refusing_proxy();
+    let offline = [
+        ("WARD_CACHE", blind),
+        ("HTTPS_PROXY", &proxy),
+        ("NO_PROXY", ""),
+        ("no_proxy", ""),
+    ];
+    let (code, stderr, _) = watch_with(&offline);
+    assert_eq!(code, Some(2), "{stderr}");
+    assert!(
+        stderr.contains("Not checked completely: app 1 app-2\n"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("Newly exploited:"), "{stderr}");
 
     // Nor is one with components that were not looked up, until somebody has accepted exactly that.
     let sbom = releases.join("app-2.cdx.json");
@@ -3306,4 +3331,1015 @@ fn deprecated_packages_are_shown_without_failing_the_scan() {
     assert!(properties.contains("ward:lifecycle:status"), "{properties}");
     assert!(properties.contains("suggested replacement: x/new"));
     assert!(scan("mono.cdx.json", &[]).contains("Deprecated packages (2)"));
+}
+
+fn ward_behind(dir: &std::path::Path, proxy: &str, args: &[&str]) -> (Option<i32>, String, String) {
+    let out = Command::new(ward_bin())
+        .current_dir(dir)
+        .env("WARD_HOME", dir.join("home"))
+        .env("WARD_CHECKS_DIR", dir.join("checks"))
+        .env_remove("WARD_CHECKS_S3")
+        .env("HTTPS_PROXY", proxy)
+        .env("ALL_PROXY", proxy)
+        .env("NO_PROXY", "")
+        .env("no_proxy", "")
+        .args(args)
+        .output()
+        .expect("run ward");
+    (
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+fn lodash(version: &str) -> String {
+    json!({"lockfileVersion": 3, "packages": {"node_modules/lodash": {"version": version}}})
+        .to_string()
+}
+
+fn read_json(path: &std::path::Path) -> Value {
+    serde_json::from_slice(&fs::read(path).expect("read")).expect("JSON")
+}
+
+#[test]
+fn an_inventory_needs_no_network_and_never_passes_for_a_clean_scan() {
+    let dir = tempdir().expect("tempdir");
+    write_tree(
+        dir.path(),
+        &[
+            ("mono/a/package-lock.json", lodash("4.17.20").as_bytes()),
+            ("mono/b/package-lock.json", lodash("4.17.21").as_bytes()),
+            ("mono/ward.openvex.json", b"not applied, so not read"),
+        ],
+    );
+    let (proxy, hosts) = refusing_proxy();
+    let ward = |args: &[&str]| ward_behind(dir.path(), &proxy, args);
+    for (target, name) in [("mono", "mono"), ("mono/a", "single")] {
+        let output = |kind: &str| format!("{kind}={name}.{kind}.json");
+        let (code, table, stderr) = ward(&[
+            "scan",
+            target,
+            "--sbom-only",
+            "--format",
+            "table",
+            "-o",
+            &output("cyclonedx"),
+            "-o",
+            &output("spdx"),
+            "-o",
+            &output("spdx3"),
+            "-o",
+            &output("json"),
+        ]);
+        assert_eq!(code, Some(0), "{stderr}");
+        assert!(table.contains("Inventory only"), "{table}");
+        assert!(table.contains("not looked up"), "{table}");
+        let file = |kind: &str| read_json(&dir.path().join(format!("{name}.{kind}.json")));
+        let property = &file("cyclonedx")["metadata"]["properties"];
+        let stated = property.as_array().expect("properties").iter();
+        assert_eq!(
+            stated
+                .filter(|p| p["name"] == "ward:vulnerability-lookup")
+                .count(),
+            1
+        );
+        let spdx = file("spdx");
+        let comment = spdx["creationInfo"]["comment"].as_str().expect("comment");
+        assert!(comment.contains("Inventory only"), "{comment}");
+        let spdx3 = file("spdx3");
+        let graph = spdx3["@graph"].as_array().expect("graph");
+        let document = graph.iter().find(|e| e["type"] == "SpdxDocument");
+        assert_eq!(document.expect("document")["comment"], json!(comment));
+
+        // Readers of the saved result.
+        let result = format!("{name}.json.json");
+        let (_, review, _) = ward(&["review", &result, "--github-output", "out"]);
+        assert!(review.contains("Inventory only"), "{review}");
+        assert!(!review.contains(" findings"), "{review}");
+        let outputs = fs::read_to_string(dir.path().join("out")).expect("read");
+        assert!(outputs.contains("findings=\nexploited=\n"), "{outputs}");
+        assert!(outputs.contains("looked-up=false"), "{outputs}");
+        let (_, review, _) = ward(&["review", &result, "--json"]);
+        let review: Value = serde_json::from_str(&review).expect("JSON");
+        assert_eq!(review["not_looked_up"], json!(true));
+        assert!(review["findings"].is_null() && review["exploited"].is_null());
+        let (code, _, stderr) = ward(&["set-baseline", &result]);
+        assert_eq!(code, Some(2), "{stderr}");
+        let (_, report, _) = ward(&["report"]);
+        assert!(report.contains("Inventory only"), "{report}");
+        for format in ["vex", "openvex", "csaf-vex", "sarif", "markdown"] {
+            let (code, stdout, stderr) = ward(&["report", "--format", format]);
+            assert_eq!((code, stdout.as_str()), (Some(2), ""), "{format}: {stderr}");
+        }
+        for text in [&table, &report] {
+            assert!(!text.contains("Clean"), "{text}");
+            assert!(!text.contains("0 matches"), "{text}");
+        }
+    }
+    assert!(hosts.lock().expect("lock").is_empty());
+
+    for refused in [
+        &["--format", "vex"][..],
+        &["--format", "markdown"],
+        &["-o", "x.sarif"],
+        &["--bundle", "bundle"],
+        &["--fail-on", "kev"],
+        &["--fail-on-ignore-dev"],
+        &["--license-deny", "MIT"],
+        &["--enrich", "licenses"],
+        &["--save-check"],
+        &["--vex", "mono/ward.openvex.json"],
+    ] {
+        let (code, _, stderr) = ward(&[&["scan", "mono", "--sbom-only"], refused].concat());
+        assert_eq!(code, Some(2), "{refused:?}: {stderr}");
+        assert!(stderr.contains("--sbom-only"), "{refused:?}: {stderr}");
+    }
+    assert!(!dir.path().join("x.sarif").exists() && !dir.path().join("bundle").exists());
+}
+
+#[test]
+fn findings_that_an_inventory_did_not_look_for_do_not_count_as_gone() {
+    let dir = tempdir().expect("tempdir");
+    vulnerable_workspace(dir.path());
+    let run = |args: &[&str]| ward_in(dir.path(), args);
+    run(&["scan", "mono", "-o", "full.json", "--fail-on", "none"]);
+    run(&["scan", "mono", "-o", "only.json", "--sbom-only"]);
+    let review = |current: &str, baseline: &str| {
+        let out = run(&["review", current, "--baseline", baseline, "--json"]);
+        serde_json::from_slice::<Value>(&out.stdout).expect("JSON")
+    };
+    let after = review("only.json", "full.json");
+    assert_eq!(after["removed"], json!([]));
+    assert_eq!(after["findings"], Value::Null);
+    let outputs = |current: &str, baseline: &str| {
+        let _ = fs::remove_file(dir.path().join("out"));
+        let args = ["review", current, "--baseline", baseline];
+        let out = run(&[&args[..], &["--github-output", "out"]].concat());
+        let markdown = String::from_utf8_lossy(&out.stdout).into_owned();
+        let written = fs::read_to_string(dir.path().join("out")).expect("outputs");
+        (markdown, written)
+    };
+    let (_, written) = outputs("only.json", "full.json");
+    assert!(
+        written.contains("newly-exploited=\nnew-findings=\nremoved-findings=\n"),
+        "{written}"
+    );
+    // Nobody knows what the baseline had.
+    let (markdown, written) = outputs("full.json", "only.json");
+    assert!(
+        written.contains("newly-exploited=1\nnew-findings=1\nremoved-findings=\n"),
+        "{written}"
+    );
+    assert!(
+        markdown.contains("no longer observed: not known"),
+        "{markdown}"
+    );
+    let before = review("full.json", "only.json");
+    assert_eq!(before["baseline_not_looked_up"], json!(true));
+    assert_eq!(before["findings"], json!(1));
+    assert_eq!(before["changes"].as_array().map(Vec::len), Some(1));
+}
+
+#[test]
+fn a_scan_without_a_kev_catalog_writes_its_files_and_still_fails() {
+    let dir = tempdir().expect("tempdir");
+    write_tree(
+        dir.path(),
+        &[
+            ("mono/a/package-lock.json", lodash("4.17.20").as_bytes()),
+            ("mono/b/package-lock.json", lodash("4.17.21").as_bytes()),
+        ],
+    );
+    let (proxy, hosts) = refusing_proxy();
+    let (code, table, stderr) = ward_behind(
+        dir.path(),
+        &proxy,
+        &[
+            "scan",
+            "mono",
+            "--allow-partial",
+            "--fail-on",
+            "none",
+            "--format",
+            "table",
+            "-o",
+            "cyclonedx=sbom.json",
+            "-o",
+            "json=result.json",
+            "-o",
+            "report.md",
+            "--save-check",
+        ],
+    );
+    assert_eq!(code, Some(2), "{stderr}");
+    assert!(stderr.contains("catalog could not be loaded"), "{stderr}");
+    assert!(!dir.path().join("checks").exists());
+    let sbom = read_json(&dir.path().join("sbom.json"));
+    assert_eq!(sbom["components"].as_array().map(Vec::len), Some(2));
+    let report = fs::read_to_string(dir.path().join("report.md")).expect("read");
+    for text in [&table, &report] {
+        assert!(text.contains("unknown, no KEV catalog"), "{text}");
+        assert!(text.contains("there was no CISA KEV catalog"), "{text}");
+    }
+    let asked = hosts.lock().expect("lock").clone();
+    let kev = asked.iter().filter(|host| !host.contains("osv.dev"));
+    assert_eq!(kev.count(), 2, "{asked:?}");
+    let (_, review, _) = ward_behind(dir.path(), &proxy, &["review", "result.json"]);
+    assert!(review.contains("findings not known"), "{review}");
+    assert!(
+        review.contains("**No component could be verified**"),
+        "{review}"
+    );
+}
+
+/// The structured answers of `ward mcp` to calls of tools.
+fn mcp_calls(dir: &std::path::Path, args: &[&str], calls: &[Value]) -> Vec<Value> {
+    use std::{io::Write, process::Stdio};
+    let mut child = Command::new(ward_bin())
+        .current_dir(dir)
+        .env("WARD_HOME", dir)
+        .arg("mcp")
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("run ward mcp");
+    let mut input = child.stdin.take().expect("stdin");
+    for (id, params) in calls.iter().enumerate() {
+        let request = json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": params});
+        writeln!(input, "{request}").expect("write");
+    }
+    drop(input);
+    let output = child.wait_with_output().expect("mcp");
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(|line| {
+            let mut reply: Value = serde_json::from_str(line).expect("JSON");
+            reply["result"]["structuredContent"].take()
+        })
+        .collect()
+}
+
+#[test]
+fn without_a_kev_catalog_no_reader_says_that_nothing_is_exploited() {
+    let dir = tempdir().expect("tempdir");
+    let home = dir.path().join("home");
+    for name in ["tool", "lib", "other"] {
+        fs::create_dir_all(&home).expect("mkdir");
+        let advisories: &[Value] = match name {
+            "tool" => &[json!({"id": "OSV-1", "aliases": ["CVE-2024-0001"]})],
+            _ => &[],
+        };
+        let cache = Cache::open(home.join("cache.db")).expect("cache");
+        cache
+            .save_osv(&format!("pkg:npm/{name}@1.0.0"), advisories)
+            .expect("save osv");
+    }
+    let detail = json!({"id": "OSV-1", "aliases": ["CVE-2024-0001"]});
+    seed(&home, "pkg:npm/tool@1.0.0", &detail);
+    npm_project(&dir.path().join("mono/a"), "tool", "lib");
+    npm_project(&dir.path().join("mono/b"), "other", "lib");
+    let (proxy, _) = refusing_proxy();
+    let ward = |args: &[&str]| ward_behind(dir.path(), &proxy, args);
+    let (code, _, stderr) = ward(&[
+        "scan",
+        "mono",
+        "--fail-on-ignore-dev",
+        "-o",
+        "json=blind.json",
+        "-o",
+        "blind.md",
+    ]);
+    assert_eq!(code, Some(2), "{stderr}");
+    assert!(
+        stderr.contains("leaves out 1 finding(s)") && stderr.contains("it is not known how many"),
+        "{stderr}"
+    );
+    let blind = read_json(&dir.path().join("blind.json"));
+    assert_eq!(blind["summary"]["total_matches"], json!(1));
+    assert_eq!(blind["summary"]["total_kev_hits"], Value::Null);
+    let markdown = fs::read_to_string(dir.path().join("blind.md")).expect("read");
+    for project in ["| `a` | `a` | npm | 2 | 1 |", "| `b` | `b` | npm | 2 | 0 |"] {
+        assert!(
+            markdown.contains(&format!("{project} unknown, no KEV catalog |")),
+            "{markdown}"
+        );
+    }
+
+    let cache = Cache::open(home.join("cache.db")).expect("cache");
+    cache
+        .save_kev_catalog(
+            &json!({"vulnerabilities": [{"cveID": "CVE-2024-0001", "dateAdded": "2026-01-02"}]}),
+        )
+        .expect("kev");
+    drop(cache);
+    let (code, _, stderr) = ward(&["scan", "mono", "-o", "json=full.json"]);
+    assert_eq!(code, Some(1), "{stderr}");
+
+    let review = |current: &str, baseline: &str| {
+        let _ = fs::remove_file(dir.path().join("out"));
+        let args = [
+            "review",
+            current,
+            "--baseline",
+            baseline,
+            "--github-output",
+            "out",
+        ];
+        let (code, markdown, stderr) = ward(&args);
+        assert_eq!(code, Some(0), "{stderr}");
+        let outputs = fs::read_to_string(dir.path().join("out")).expect("outputs");
+        (markdown, outputs)
+    };
+    let (markdown, outputs) = review("blind.json", "blind.json");
+    assert!(outputs.contains("\nexploited=\n"), "{outputs}");
+    assert!(
+        outputs.contains("\nnewly-exploited=\nnew-findings=0\nremoved-findings=0\n"),
+        "{outputs}"
+    );
+    assert!(markdown.contains("newly exploited: not known · 0 new findings"));
+
+    // What the baseline did not know is not presented as news.
+    let (markdown, outputs) = review("full.json", "blind.json");
+    assert!(outputs.contains("\nnewly-exploited=1\n"), "{outputs}");
+    assert!(
+        markdown.contains("may have been exploited before"),
+        "{markdown}"
+    );
+    let (markdown, _) = review("blind.json", "full.json");
+    assert!(
+        !markdown.contains("may have been exploited before"),
+        "{markdown}"
+    );
+    let (code, _, stderr) = ward(&["set-baseline", "blind.json"]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(stderr.contains("had no CISA KEV catalog"), "{stderr}");
+
+    let find = |arguments: Value| json!({"name": "ward_findings", "arguments": arguments});
+    let calls = [
+        json!({"name": "ward_summary"}),
+        find(json!({"view": "newly_exploited"})),
+        find(json!({"view": "current", "exploited_only": true})),
+        find(json!({"view": "current"})),
+        find(json!({"view": "removed"})),
+    ];
+    let blind = mcp_calls(
+        dir.path(),
+        &["blind.json", "--baseline", "blind.json"],
+        &calls,
+    );
+    assert_eq!(blind[0]["newly_exploited"], Value::Null);
+    assert_eq!(blind[0]["exploited"], Value::Null);
+    assert_eq!(blind[0]["changes"], json!(0));
+    let totals: Vec<&Value> = blind[1..].iter().map(|answer| &answer["total"]).collect();
+    assert_eq!(totals, [&Value::Null, &Value::Null, &json!(1), &json!(0)]);
+    assert!(
+        blind[1..]
+            .iter()
+            .all(|a| a["kev_unavailable"] == json!(true))
+    );
+    let full = mcp_calls(
+        dir.path(),
+        &["full.json", "--baseline", "blind.json"],
+        &calls,
+    );
+    assert_eq!(full[0]["newly_exploited"], json!(1));
+    assert_eq!(full[1]["baseline_kev_unavailable"], json!(true));
+
+    // An inventory has no count of findings at all.
+    let (code, _, stderr) = ward(&["scan", "mono", "--sbom-only", "-o", "json=only.json"]);
+    assert_eq!(code, Some(0), "{stderr}");
+    let only = read_json(&dir.path().join("only.json"));
+    for count in ["total_matches", "total_kev_hits"] {
+        assert_eq!(only["summary"][count], Value::Null, "{count}");
+    }
+    let only = mcp_calls(
+        dir.path(),
+        &["only.json", "--baseline", "full.json"],
+        &calls,
+    );
+    for count in [
+        "findings",
+        "newly_exploited",
+        "changes",
+        "triaged",
+        "removed",
+    ] {
+        assert_eq!(only[0][count], Value::Null, "{count}");
+    }
+    assert!(only[1..].iter().all(|answer| answer["total"].is_null()));
+}
+
+#[test]
+fn vex_commands_do_not_take_a_scan_that_did_not_look_for_a_clean_one() {
+    let dir = tempdir().expect("tempdir");
+    let home = dir.path().join("home");
+    fs::create_dir_all(&home).expect("mkdir");
+    let advisory = json!({"id": "OSV-1", "aliases": ["CVE-2024-0001"]});
+    seed(&home, "pkg:npm/tool@1.0.0", &advisory);
+    npm_project(&dir.path().join("app"), "tool", "never-looked-up");
+    let (proxy, _) = refusing_proxy();
+    let ward = |args: &[&str]| ward_behind(dir.path(), &proxy, args);
+    let add = [
+        "vex",
+        "add",
+        "CVE-2024-0001",
+        "--dir",
+        "app",
+        "--status",
+        "fixed",
+    ];
+    let list = ["vex", "list", "--dir", "app"];
+
+    // Without a KEV catalog, and with a package that OSV was not asked for.
+    assert_eq!(ward(&["scan", "app"]).0, Some(2));
+    let (code, _, stderr) = ward(&add);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(stderr.contains("had no CISA KEV catalog"), "{stderr}");
+    let other = ["--product", "pkg:npm/never-looked-up@1.0.0", "--force"];
+    assert_eq!(ward(&[&add[..], &other].concat()).0, Some(0));
+    let (_, stdout, stderr) = ward(&list);
+    assert!(stderr.contains("had no CISA KEV catalog"), "{stderr}");
+    assert!(stdout.contains("-> matches 1 finding(s)\n"), "{stdout}");
+    assert!(
+        stdout.contains("-> not checked: that scan did not look up the package"),
+        "{stdout}"
+    );
+
+    assert_eq!(
+        ward(&["scan", "app", "--sbom-only", "-o", "json=only.json"]).0,
+        Some(0)
+    );
+    fs::copy(dir.path().join("only.json"), dir.path().join("named.json")).expect("copy");
+    for source in [&[][..], &["--report", "named.json"]] {
+        let (code, stdout, stderr) = ward(&[&list[..], source].concat());
+        assert_eq!(code, Some(0), "{stderr}");
+        assert!(stdout.contains("Not compared with findings"), "{stdout}");
+        assert_eq!(stdout.matches("-> not checked").count(), 2, "{stdout}");
+        assert!(!stdout.contains("matches"), "{stdout}");
+        let (code, _, stderr) = ward(&[&add[..], source].concat());
+        assert_eq!(code, Some(2), "{stderr}");
+        assert!(stderr.contains("without --sbom-only"), "{stderr}");
+    }
+}
+
+#[test]
+fn an_own_signature_covers_what_is_true_of_the_lookup() {
+    let dir = tempdir().expect("tempdir");
+    let home = dir.path();
+    let cache = Cache::open(home.join("cache.db")).expect("cache");
+    cache
+        .save_kev_catalog(&json!({"vulnerabilities": [{"cveID": "CVE-2020-0001"}]}))
+        .expect("kev");
+    cache.save_osv("pkg:npm/lib@1.0.0", &[]).expect("osv");
+    drop(cache);
+    let pem = |byte: &str| {
+        format!(
+            "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEI{byte}\n-----END PRIVATE KEY-----\n"
+        )
+    };
+    let theirs = pem("AcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcH");
+    let own = pem("AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI");
+    fs::write(home.join("own.pem"), &own).expect("write");
+    let sbom = json!({"bomFormat": "CycloneDX", "specVersion": "1.6", "components": [
+        {"name": "lib", "version": "1.0.0", "purl": "pkg:npm/lib@1.0.0"}]});
+    let sign = ward_core::sbom::signature::sign_cyclonedx_payload;
+    let signed = sign(&sbom.to_string(), &theirs).expect("sign");
+    fs::write(home.join("ext.cdx.json"), &signed).expect("write");
+    let states = |file: &str| {
+        let sbom = read_json(&home.join(file));
+        assert!(sbom["signature"].is_object(), "{file}");
+        sbom.to_string().contains("ward:vulnerability-lookup")
+    };
+    let run = |args: &[&str], out: &str| {
+        let output = format!("cyclonedx={out}");
+        let (code, _, stderr) = ward_text(home, &[args, &["-o", &output]].concat());
+        assert_eq!(code, Some(0), "{stderr}");
+        stderr
+    };
+    let key = ["--sign-key", "own.pem"];
+
+    let stderr = run(&["scan", "ext.cdx.json", "--sbom-only"], "kept.json");
+    assert!(stderr.contains("left unchanged"), "{stderr}");
+    assert!(!states("kept.json"));
+    let with_key = [&["scan", "ext.cdx.json", "--sbom-only"][..], &key].concat();
+    let stderr = run(&with_key, "inventory.cdx.json");
+    assert!(!stderr.contains("left unchanged"), "{stderr}");
+    assert!(states("inventory.cdx.json"));
+    let (code, _, stderr) = ward_text(home, &["sbom", "verify", "inventory.cdx.json"]);
+    assert_eq!(code, Some(0), "{stderr}");
+    let (_, report, _) = ward_text(
+        home,
+        &[&["report", "--format", "cyclonedx"][..], &key].concat(),
+    );
+    assert!(report.contains("ward:vulnerability-lookup"), "{report}");
+
+    // A scan that looks takes the statement out, or says that it could not.
+    let stderr = run(&["scan", "inventory.cdx.json"], "kept.json");
+    assert!(
+        stderr.contains("still says that nothing was looked up"),
+        "{stderr}"
+    );
+    assert!(states("kept.json"));
+    let stderr = run(
+        &[&["scan", "inventory.cdx.json"][..], &key].concat(),
+        "scanned.json",
+    );
+    assert!(!stderr.contains("left unchanged"), "{stderr}");
+    assert!(!states("scanned.json"));
+}
+
+#[test]
+fn every_component_names_the_files_it_was_found_in() {
+    let dir = tempdir().expect("tempdir");
+    let both = json!({"lockfileVersion": 3, "packages": {
+        "node_modules/lodash": {"version": "4.17.20"},
+        "node_modules/left-pad": {"version": "1.3.0"}
+    }})
+    .to_string();
+    write_tree(
+        dir.path(),
+        &[
+            ("mono/a/package-lock.json", both.as_bytes()),
+            (
+                "mono/a/nested/package-lock.json",
+                lodash("4.17.20").as_bytes(),
+            ),
+            ("mono/b/package-lock.json", lodash("4.17.21").as_bytes()),
+            ("mono/c/package-lock.json", lodash("4.17.20").as_bytes()),
+            (
+                "mono/d/requirements.txt",
+                b"-r more/base.txt\nflask==3.0.0\n",
+            ),
+            ("mono/d/more/base.txt", b"requests==2.31.0\n"),
+        ],
+    );
+    let out = ward_in(
+        dir.path(),
+        &[
+            "scan",
+            "mono",
+            "--sbom-only",
+            "-o",
+            "cyclonedx=sbom.json",
+            "-o",
+            "spdx=spdx.json",
+        ],
+    );
+    assert!(out.status.success(), "{out:?}");
+    let text = fs::read_to_string(dir.path().join("sbom.json")).expect("read");
+    let root = dir.path().to_string_lossy().into_owned();
+    assert!(!text.contains(&root), "absolute path in {text}");
+    let sbom: Value = serde_json::from_str(&text).expect("JSON");
+    let files = |purl: &str| -> Vec<String> {
+        let components = sbom["components"].as_array().expect("components");
+        let component = components.iter().find(|c| c["purl"] == purl);
+        let occurrences = &component.expect(purl)["evidence"]["occurrences"];
+        let occurrences = occurrences.as_array().expect("occurrences").iter();
+        occurrences
+            .map(|o| o["location"].as_str().expect("location").to_string())
+            .collect()
+    };
+    assert_eq!(
+        files("pkg:npm/lodash@4.17.20"),
+        [
+            "a/nested/package-lock.json",
+            "a/package-lock.json",
+            "c/package-lock.json"
+        ]
+    );
+    assert_eq!(files("pkg:npm/lodash@4.17.21"), ["b/package-lock.json"]);
+    assert_eq!(files("pkg:npm/left-pad@1.3.0"), ["a/package-lock.json"]);
+    assert_eq!(files("pkg:pypi/flask@3.0.0"), ["d/requirements.txt"]);
+    assert_eq!(files("pkg:pypi/requests@2.31.0"), ["d/more/base.txt"]);
+    let spdx = read_json(&dir.path().join("spdx.json"));
+    let packages = spdx["packages"].as_array().expect("packages");
+    assert!(
+        packages
+            .iter()
+            .any(|p| p["sourceInfo"] == "Found in: b/package-lock.json")
+    );
+
+    // A single file as the target is named by its own name, not by its path.
+    let out = ward_in(
+        dir.path(),
+        &[
+            "scan",
+            "mono/b/package-lock.json",
+            "--sbom-only",
+            "--format",
+            "cyclonedx",
+        ],
+    );
+    let sbom: Value = serde_json::from_slice(&out.stdout).expect("JSON");
+    assert_eq!(
+        sbom["components"][0]["evidence"]["occurrences"],
+        json!([{"location": "package-lock.json"}])
+    );
+}
+
+/// Run `ward` in `dir`, and return its exit code, stdout and stderr.
+fn ward_text(dir: &std::path::Path, args: &[&str]) -> (Option<i32>, String, String) {
+    let output = ward_in(dir, args);
+    (
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+#[test]
+fn vex_add_records_a_decision_that_the_next_scan_of_the_monorepo_applies() {
+    let dir = tempdir().expect("tempdir");
+    vulnerable_workspace(dir.path());
+    let ward = |args: &[&str]| ward_text(dir.path(), args);
+    let file = dir.path().join("mono/ward.openvex.json");
+    let id = "CVE-2021-44228";
+    let decide = |more: &[&str]| {
+        let mut args = vec!["vex", "add", id, "--dir", "mono", "--status"];
+        args.extend(more);
+        ward(&args)
+    };
+
+    let (code, _, stderr) = decide(&["fixed"]);
+    assert_eq!(code, Some(2), "{stderr}");
+    assert!(stderr.contains("Run `ward scan` first"), "{stderr}");
+    assert_eq!(ward(&["scan", "mono"]).0, Some(1));
+
+    // Nothing that is refused leaves a file.
+    assert_eq!(decide(&["ignored"]).0, Some(2));
+    assert_eq!(decide(&["not_affected"]).0, Some(2));
+    let (code, _, stderr) = ward(&[
+        "vex",
+        "add",
+        "CVE-1999-1",
+        "--dir",
+        "mono",
+        "--status",
+        "fixed",
+    ]);
+    assert_eq!(code, Some(2));
+    assert!(stderr.contains("no finding CVE-1999-1"), "{stderr}");
+    assert!(!file.exists());
+
+    let reason = [
+        "not_affected",
+        "--justification",
+        "vulnerable_code_not_present",
+    ];
+    let (code, stdout, stderr) = decide(&reason);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(
+        stdout.contains("Product: pkg:pypi/flask@3.0.0  [a]"),
+        "{stdout}"
+    );
+    assert!(stderr.contains("Unknown Author"), "{stderr}");
+    assert_eq!(ward(&["scan", "mono"]).0, Some(0));
+
+    // The finding is ruled out now, and still one that can be decided on.
+    let (code, stdout, stderr) = decide(&["affected", "--action", "Update flask."]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(
+        stdout.contains("Earlier decision, kept in the file: not_affected"),
+        "{stdout}"
+    );
+    assert_eq!(ward(&["scan", "mono"]).0, Some(1));
+    let (code, stdout, _) = ward(&["vex", "list", "--dir", "mono"]);
+    assert_eq!(code, Some(0));
+    assert!(
+        stdout.contains("matches 1 finding(s), but does not count"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("-> matches 1 finding(s)\n"), "{stdout}");
+
+    fs::write(
+        dir.path().join("mono/a/requirements.txt"),
+        "requests==2.31.0\n",
+    )
+    .expect("write");
+    assert_eq!(ward(&["scan", "mono"]).0, Some(0));
+    let (_, stdout, _) = ward(&["vex", "list", "--dir", "mono"]);
+    assert_eq!(stdout.matches("matches no finding").count(), 2, "{stdout}");
+
+    let left: Vec<_> = fs::read_dir(dir.path().join("mono"))
+        .expect("read dir")
+        .map(|entry| entry.expect("entry").file_name())
+        .collect();
+    assert_eq!(left.len(), 3, "no temporary file stays: {left:?}");
+}
+
+#[test]
+fn vex_commands_use_a_named_report_and_never_touch_a_damaged_file() {
+    let dir = tempdir().expect("tempdir");
+    vulnerable_workspace(dir.path());
+    let ward = |args: &[&str]| ward_text(dir.path(), args);
+    let (_, report, _) = ward(&["scan", "mono", "--format", "json"]);
+    fs::write(dir.path().join("report.json"), report).expect("write");
+    fs::remove_file(dir.path().join("cache.db")).expect("remove cache");
+
+    let (code, stdout, _) = ward(&["vex", "list", "--dir", "mono"]);
+    assert_eq!(code, Some(0));
+    assert!(stdout.contains("No decisions"), "{stdout}");
+    let add = [
+        "vex",
+        "add",
+        "OSV-1",
+        "--status",
+        "fixed",
+        "--report",
+        "report.json",
+    ];
+    let (code, stdout, stderr) = ward(&add);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(stdout.contains("CVE-2021-44228 (OSV-1): fixed"), "{stdout}");
+    // The file is in the current directory, and the report of the one below it.
+    assert!(stderr.contains("name it with --vex"), "{stderr}");
+    let (_, stdout, _) = ward(&["vex", "list"]);
+    assert!(stdout.contains("not checked"), "{stdout}");
+
+    let file = dir.path().join("ward.openvex.json");
+    fs::write(&file, "{\"statements\": [").expect("write");
+    assert_eq!(ward(&add).0, Some(2));
+    assert_eq!(ward(&["vex", "list"]).0, Some(2));
+    let kept = fs::read_to_string(&file).expect("kept");
+    assert_eq!(kept, "{\"statements\": [");
+}
+
+/// A `package-lock.json` with one development package and one for runtime use.
+fn npm_project(dir: &std::path::Path, dev: &str, runtime: &str) {
+    fs::create_dir_all(dir).expect("mkdir");
+    let mut packages = json!({"": {"name": "app", "version": "1.0.0"}});
+    packages["node_modules/".to_string() + dev] = json!({"version": "1.0.0", "dev": true});
+    packages["node_modules/".to_string() + runtime] = json!({"version": "1.0.0"});
+    let lock =
+        json!({"name": "app", "version": "1.0.0", "lockfileVersion": 3, "packages": packages});
+    fs::write(dir.join("package-lock.json"), lock.to_string()).expect("write lock");
+}
+
+fn seed(home: &std::path::Path, purl: &str, advisory: &Value) {
+    let cache = Cache::open(home.join("cache.db")).expect("open cache");
+    cache
+        .save_osv(purl, std::slice::from_ref(advisory))
+        .expect("save osv");
+    let id = advisory["id"].as_str().expect("id");
+    cache.save_osv_vuln(id, advisory).expect("save detail");
+}
+
+#[test]
+fn the_gate_can_leave_out_development_packages_but_says_how_many() {
+    let home = offline_home(&["pkg:npm/lib@1.0.0"]);
+    let high = json!({"id": "OSV-1", "aliases": ["CVE-2024-0001"],
+        "database_specific": {"severity": "HIGH"}});
+    seed(home.path(), "pkg:npm/tool@1.0.0", &high);
+    npm_project(&home.path().join("one"), "tool", "lib");
+    let ward = |args: &[&str]| ward_text(home.path(), args);
+    let gate = ["scan", "one", "--fail-on", "high"];
+
+    let (code, stdout, stderr) = ward(&gate);
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(stdout.contains("[development only]"), "{stdout}");
+    assert!(
+        stdout.contains("1 in packages that the lockfiles list only for development or tests"),
+        "{stdout}"
+    );
+    let left_out = "leaves out 1 finding(s)";
+    assert!(!stderr.contains(left_out), "{stderr}");
+    for quiet in [false, true] {
+        let mut args = if quiet { vec!["--quiet"] } else { Vec::new() };
+        args.extend(gate);
+        args.push("--fail-on-ignore-dev");
+        let (code, stdout, stderr) = ward(&args);
+        assert_eq!(code, Some(0), "{stderr}");
+        assert!(stderr.contains(left_out), "{stderr}");
+        assert!(
+            stderr.contains("1 of them would meet --fail-on high"),
+            "{stderr}"
+        );
+        // `--quiet` prints no table.
+        assert!(quiet || stdout.contains("CVE-2024-0001"), "{stdout}");
+    }
+
+    // Another project of the workspace needs the same package at runtime.
+    npm_project(&home.path().join("two/a"), "tool", "lib");
+    npm_project(&home.path().join("two/b"), "lib", "tool");
+    let (code, _, stderr) = ward(&["scan", "two", "--fail-on", "high", "--fail-on-ignore-dev"]);
+    assert_eq!(code, Some(1), "{stderr}");
+}
+
+#[test]
+fn a_malicious_development_package_always_fails_the_gate() {
+    let home = offline_home(&["pkg:npm/lib@1.0.0"]);
+    seed(
+        home.path(),
+        "pkg:npm/evil@1.0.0",
+        &json!({"id": "MAL-2024-1"}),
+    );
+    npm_project(&home.path().join("app"), "evil", "lib");
+    let args = ["scan", "app", "--fail-on-ignore-dev"];
+    let (code, _, stderr) = ward_text(home.path(), &args);
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(stderr.contains("1 known malicious package"), "{stderr}");
+}
+
+#[test]
+fn a_scan_that_got_no_answer_writes_no_document_that_reads_as_clean() {
+    let dir = tempdir().expect("tempdir");
+    let home = dir.path().join("home");
+    fs::create_dir_all(&home).expect("mkdir");
+    let cache = Cache::open(home.join("cache.db")).expect("cache");
+    let catalog = json!({"vulnerabilities": [{"cveID": "CVE-2020-0001"}]});
+    cache.save_kev_catalog(&catalog).expect("kev");
+    drop(cache);
+    let advisory = json!({"id": "OSV-1", "aliases": ["CVE-2024-0001"]});
+    seed(&home, "pkg:npm/tool@1.0.0", &advisory);
+    npm_project(&dir.path().join("known"), "tool", "tool");
+    npm_project(&dir.path().join("partly"), "tool", "unknown");
+    npm_project(&dir.path().join("offline"), "other", "unknown");
+    let (proxy, _) = refusing_proxy();
+    let ward = |args: &[&str]| ward_behind(dir.path(), &proxy, args);
+    let scan = |target: &str, more: &[&str]| {
+        let args = [
+            "scan",
+            target,
+            "--allow-partial",
+            "--fail-on",
+            "none",
+            "-o",
+            "ward.sarif",
+            "-o",
+            "vex=vex.json",
+            "-o",
+        ];
+        let json = format!("json={target}.json");
+        let (code, _, stderr) = ward(&[&args[..], &[json.as_str()], more].concat());
+        assert_eq!(code, Some(0), "{stderr}");
+        stderr
+    };
+    let sarif = dir.path().join("ward.sarif");
+
+    scan("known", &[]);
+    assert!(read_json(&sarif)["runs"][0]["invocations"].is_null());
+
+    // With findings the file is written, and says that others can be missing.
+    scan("partly", &[]);
+    let run = &read_json(&sarif)["runs"][0];
+    assert_eq!(run["results"].as_array().map(Vec::len), Some(1));
+    let invocation = &run["invocations"][0];
+    assert_eq!(invocation["executionSuccessful"], json!(false));
+    let notification = &invocation["toolExecutionNotifications"][0];
+    assert_eq!(notification["level"], "error");
+    let text = notification["message"]["text"].as_str().expect("text");
+    assert!(
+        text.contains("1 component(s) could not be verified"),
+        "{text}"
+    );
+    let vex = read_json(&dir.path().join("vex.json"));
+    assert!(
+        vex["metadata"]["properties"]
+            .to_string()
+            .contains("could not be verified")
+    );
+
+    // Without any, the file of the scan before must not stay either.
+    let stderr = scan("offline", &["--bundle", "evidence"]);
+    assert!(stderr.contains("the previous file was removed"), "{stderr}");
+    assert!(stderr.contains("would read as a clean result"), "{stderr}");
+    assert!(!sarif.exists() && !dir.path().join("vex.json").exists());
+    let manifest = read_json(&dir.path().join("evidence/manifest.json"));
+    assert!(manifest.to_string().contains("vex.cdx.json"), "{manifest}");
+    for format in ["sarif", "vex"] {
+        let (code, stdout, stderr) = ward(&["report", "--format", format]);
+        assert_eq!(code, Some(2), "{stderr}");
+        assert!(stdout.is_empty(), "{stdout}");
+    }
+
+    let args = [
+        "review",
+        "offline.json",
+        "--baseline",
+        "known.json",
+        "--github-output",
+        "out",
+    ];
+    let (_, markdown, _) = ward(&args);
+    assert!(markdown.contains("findings not known"), "{markdown}");
+    let outputs = fs::read_to_string(dir.path().join("out")).expect("outputs");
+    assert!(outputs.contains("\nfindings=\nexploited=\n"), "{outputs}");
+    assert!(outputs.contains("\nlooked-up=false\n"), "{outputs}");
+    assert!(
+        outputs.contains("newly-exploited=\nnew-findings=\n"),
+        "{outputs}"
+    );
+
+    let calls = [
+        json!({"name": "ward_summary"}),
+        json!({"name": "ward_findings", "arguments": {"view": "current"}}),
+        json!({"name": "ward_findings", "arguments": {"view": "removed"}}),
+        json!({"name": "ward_license_changes"}),
+    ];
+    let answers = mcp_calls(dir.path(), &["offline.json"], &calls);
+    for answer in &answers[..3] {
+        assert_eq!(answer["nothing_answered"], json!(true));
+        assert_eq!(answer["unverified"], json!(2));
+    }
+    assert!(answers[1..].iter().all(|answer| answer["total"].is_null()));
+    assert_eq!(answers[0]["findings"], Value::Null);
+}
+
+#[test]
+fn an_outdated_kev_catalog_is_said_by_every_reader_of_the_report() {
+    let dir = tempdir().expect("tempdir");
+    let home = dir.path().join("home");
+    fs::create_dir_all(&home).expect("mkdir");
+    let cache = Cache::open(home.join("cache.db")).expect("cache");
+    let catalog = json!({"vulnerabilities": [{"cveID": "CVE-2020-0001"}]});
+    let then = "2023-01-01T00:00:00Z".parse().expect("timestamp");
+    cache.save_kev_catalog_at(&catalog, then).expect("kev");
+    drop(cache);
+    let advisory = json!({"id": "OSV-1", "aliases": ["CVE-2024-0001"]});
+    seed(&home, "pkg:npm/tool@1.0.0", &advisory);
+    npm_project(&dir.path().join("app"), "tool", "tool");
+    let (proxy, _) = refusing_proxy();
+    let ward = |args: &[&str]| ward_behind(dir.path(), &proxy, args);
+    let args = [
+        "scan",
+        "app",
+        "-o",
+        "json=old.json",
+        "-o",
+        "sarif=old.sarif",
+    ];
+    assert_eq!(ward(&args).0, Some(2));
+    let run = &read_json(&dir.path().join("old.sarif"))["runs"][0];
+    assert_eq!(run["invocations"][0]["executionSuccessful"], json!(false));
+    assert!(run["results"][0]["properties"]["in_kev"].is_null(), "{run}");
+
+    let args = [
+        "review",
+        "old.json",
+        "--baseline",
+        "old.json",
+        "--github-output",
+        "out",
+    ];
+    let (_, markdown, _) = ward(&args);
+    assert!(
+        markdown.contains("**The CISA KEV catalog was outdated** (downloaded 2023-01-01)"),
+        "{markdown}"
+    );
+    assert!(
+        markdown.contains("The baseline had an outdated CISA KEV catalog"),
+        "{markdown}"
+    );
+    let outputs = fs::read_to_string(dir.path().join("out")).expect("outputs");
+    assert!(outputs.contains("\nfindings=1\nexploited=\n"), "{outputs}");
+    assert!(
+        outputs.contains("\nnewly-exploited=\nnew-findings=0\n"),
+        "{outputs}"
+    );
+    let calls = [
+        json!({"name": "ward_summary"}),
+        json!({"name": "ward_findings", "arguments": {"view": "current"}}),
+    ];
+    let answers = mcp_calls(dir.path(), &["old.json"], &calls);
+    for answer in &answers {
+        assert_eq!(answer["kev_outdated"], json!(true));
+        assert_eq!(answer["kev_fetched_at"], json!("2023-01-01T00:00:00Z"));
+    }
+    assert_eq!(answers[1]["items"][0]["in_kev"], Value::Null);
+    let (_, _, stderr) = ward(&["set-baseline", "old.json"]);
+    assert!(stderr.contains("an outdated CISA KEV catalog"), "{stderr}");
+}
+
+#[test]
+fn parallel_vex_decisions_are_all_kept_and_a_left_over_lock_file_blocks_nobody() {
+    let dir = tempdir().expect("tempdir");
+    vulnerable_workspace(dir.path());
+    // As after a run that was killed.
+    fs::write(dir.path().join("vex.lock"), "123").expect("write");
+    let runs: Vec<_> = (0..12)
+        .map(|n| {
+            let id = format!("CVE-2024-{n:04}");
+            Command::new(ward_bin())
+                .current_dir(dir.path())
+                .env("WARD_HOME", dir.path())
+                .args([
+                    "vex", "add", &id, "--dir", "mono", "--status", "fixed", "--force",
+                ])
+                .args(["--product", "pkg:npm/a@1.0.0"])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .expect("run ward")
+        })
+        .collect();
+    for run in runs {
+        let out = run.wait_with_output().expect("ward");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(0), "{stderr}");
+    }
+    let file = read_json(&dir.path().join("mono/ward.openvex.json"));
+    assert_eq!(file["statements"].as_array().map(Vec::len), Some(12));
+    assert_eq!(file["version"], json!(12));
 }

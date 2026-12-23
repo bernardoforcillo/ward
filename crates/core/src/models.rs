@@ -6,6 +6,8 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::sbom::image::ImageIdentity;
+use crate::sbom::occurrences::Occurrences;
 use crate::sbom::purl::LOOKED_UP_IN_PART;
 
 /// Supported CLI output formats.
@@ -188,6 +190,10 @@ pub struct SbomMetadata {
     /// e.g. `pre-build`, `build`, `post-build`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lifecycle: Option<String>,
+    /// What identifies the image, when the SBOM is that of a container image Ward read itself. Name
+    /// and version above stay what the document calls the product.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<ImageIdentity>,
 }
 
 fn default_component_type() -> String {
@@ -205,6 +211,7 @@ impl Default for SbomMetadata {
             supplier: None,
             tools: Vec::new(),
             lifecycle: None,
+            image: None,
         }
     }
 }
@@ -214,6 +221,49 @@ impl Default for SbomMetadata {
 pub const LIFECYCLE_STATUS_PROP: &str = "ward:lifecycle:status";
 /// Property with the message or the suggested replacement that the lockfile gives with it.
 pub const LIFECYCLE_NOTE_PROP: &str = "ward:lifecycle:note";
+
+/// Property with the [`DependencyScope`] that the lockfiles state for a package.
+pub const DEPENDENCY_SCOPE_PROP: &str = "ward:dependency:scope";
+
+/// What a package is used for, as the lockfile or manifest that lists it states. Many formats do not
+/// say it, and then it is unknown: a package without a scope must not be taken for either.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DependencyScope {
+    /// Only needed for tests.
+    Test,
+    /// Only needed to develop or build the product.
+    Development,
+    /// Needed by the product itself, whatever else uses it.
+    Runtime,
+}
+
+impl DependencyScope {
+    /// The value of [`DEPENDENCY_SCOPE_PROP`].
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Test => "test",
+            Self::Development => "development",
+            Self::Runtime => "runtime",
+        }
+    }
+
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        [Self::Test, Self::Development, Self::Runtime]
+            .into_iter()
+            .find(|scope| scope.as_str() == value)
+    }
+
+    /// The scope of a package that two places use. A use at runtime wins, and an unknown one may be
+    /// at runtime.
+    pub(crate) fn merge(a: Option<Self>, b: Option<Self>) -> Option<Self> {
+        match (a, b) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(Self::Runtime), None) | (None, Some(Self::Runtime)) => Some(Self::Runtime),
+            _ => None,
+        }
+    }
+}
 
 /// Property with the PURL of the distribution package whose file list names the file that a language
 /// package was found by, or several PURLs with spaces between them, for as many copies.
@@ -266,6 +316,26 @@ impl Component {
         let status = self.properties.get(LIFECYCLE_STATUS_PROP)?.as_str();
         let note = self.properties.get(LIFECYCLE_NOTE_PROP);
         matches!(status, "deprecated" | "abandoned").then_some((status, note.map(String::as_str)))
+    }
+
+    /// What the lockfiles say the package is used for. `None` when they do not say it.
+    pub fn dependency_scope(&self) -> Option<DependencyScope> {
+        DependencyScope::parse(self.properties.get(DEPENDENCY_SCOPE_PROP)?)
+    }
+
+    pub(crate) fn set_dependency_scope(&mut self, scope: Option<DependencyScope>) {
+        match scope {
+            Some(scope) => self.properties.insert(
+                DEPENDENCY_SCOPE_PROP.to_string(),
+                scope.as_str().to_string(),
+            ),
+            None => self.properties.remove(DEPENDENCY_SCOPE_PROP),
+        };
+    }
+
+    /// Take over the use of the same package in another place, see [`DependencyScope::merge`].
+    pub(crate) fn merge_dependency_scope(&mut self, other: Option<DependencyScope>) {
+        self.set_dependency_scope(DependencyScope::merge(self.dependency_scope(), other));
     }
 
     /// Whether the component was looked up, but its advisories may be incomplete.
@@ -376,6 +446,10 @@ pub struct VulnMatch {
     /// Component version.
     #[serde(default)]
     pub component_version: Option<String>,
+    /// What the lockfiles say the package is used for, [`Component::dependency_scope`]. `None` when
+    /// they do not say it, or for reports of older versions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dependency_scope: Option<DependencyScope>,
     /// OSV advisory identifier.
     #[serde(default)]
     pub osv_id: Option<String>,
@@ -481,6 +555,25 @@ pub struct VulnMatch {
 }
 
 impl VulnMatch {
+    /// Whether the lockfiles state that the package is only used for development, builds or tests,
+    /// and it is not known to be malicious: such a package does its harm where it is installed.
+    pub fn is_development_only(&self) -> bool {
+        let scope = self.dependency_scope;
+        scope.is_some_and(|scope| scope != DependencyScope::Runtime) && !self.is_malicious()
+    }
+
+    /// Whether this finding alone triggers `threshold` at the time `now`.
+    pub fn meets(&self, threshold: FailOn, now: Timestamp) -> bool {
+        match threshold {
+            FailOn::None => false,
+            _ if self.is_malicious() => true,
+            FailOn::Kev => self.is_exploited(),
+            FailOn::KevOverdue => self.is_kev_overdue(now),
+            FailOn::Critical => self.severity_rank() >= 4,
+            FailOn::High => self.severity_rank() >= 3,
+        }
+    }
+
     /// Take the reported CVE and the CISA KEV fields from the most urgent of [`Self::cves`]: the
     /// exploited one with the earliest due date, else the first.
     pub(crate) fn report_most_urgent_cve(&mut self) {
@@ -722,6 +815,14 @@ pub struct SbomDocument {
     /// File declaring each component (by PURL), relative to the scanned directory.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub sources: std::collections::BTreeMap<String, String>,
+    /// Every file a component was found in, by PURL or else by component ref. An SBOM read from a
+    /// file and the packages of an image have none.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub occurrences: std::collections::BTreeMap<String, Occurrences>,
+    /// Whether the scan only took the inventory (`--sbom-only`): no vulnerability data was asked for,
+    /// so a report without findings says nothing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub not_looked_up: bool,
     /// Inputs that could not be read: the component list may be incomplete.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unread_inputs: Vec<UnreadInput>,
@@ -772,6 +873,8 @@ impl Default for SbomDocument {
             other_refs: std::collections::BTreeSet::new(),
             file_refs: std::collections::BTreeSet::new(),
             sources: std::collections::BTreeMap::new(),
+            occurrences: std::collections::BTreeMap::new(),
+            not_looked_up: false,
             unread_inputs: Vec::new(),
             unread_rpm_databases: Vec::new(),
             scanned_by_ward: false,
@@ -790,7 +893,15 @@ pub struct KevCatalogStatus {
     /// Whether the catalog could not be refreshed and is too old to rely on.
     #[serde(default)]
     pub outdated: bool,
+    /// Whether there was no catalog at all, so that no finding could be compared with it. `outdated`
+    /// is set too, for readers that do not know this field.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unavailable: bool,
 }
+
+/// Said wherever a scan with `--sbom-only` is shown.
+pub const NOT_LOOKED_UP: &str = "Inventory only (--sbom-only): no component was looked up for \
+known vulnerabilities, so this says nothing about them.";
 
 /// Which RPM packages `results` did not check, or not completely: those of an image with an unread
 /// list, and packages whose advisories are not or not all in OSV.
@@ -821,6 +932,125 @@ pub(crate) fn unchecked_rpm<'a>(
         ));
     }
     (!gaps.is_empty()).then(|| gaps.join(" and "))
+}
+
+/// What a scan checked, and what it left open. Every output takes its numbers from here, so that
+/// what nobody checked never reads as clean.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Coverage {
+    /// Whether the scan only took the inventory (`--sbom-only`).
+    pub not_looked_up: bool,
+    /// Components that were looked up, answered or not.
+    pub looked_up: usize,
+    /// Components without an answer.
+    pub unverified: usize,
+    /// Inputs that could not be read.
+    pub unread: usize,
+    /// Which RPM packages were not checked. They do not make a scan incomplete.
+    pub rpm: Option<String>,
+    /// Whether there was no CISA KEV catalog.
+    pub kev_unavailable: bool,
+    /// Whether there was one that is too old to rely on.
+    pub kev_outdated: bool,
+    /// When the catalog was downloaded: the oldest one of a workspace.
+    pub kev_fetched_at: Option<Timestamp>,
+}
+
+impl Coverage {
+    /// The coverage of `results` together, with `unread` more inputs outside of them.
+    pub(crate) fn of<'a>(
+        results: impl Iterator<Item = &'a ScanResult> + Clone,
+        unread: usize,
+    ) -> Self {
+        let catalogs = results.clone().filter_map(|r| r.kev_catalog.as_ref());
+        let kev_unavailable = catalogs.clone().any(|c| c.unavailable);
+        Self {
+            not_looked_up: results.clone().any(|r| r.sbom.not_looked_up),
+            looked_up: results.clone().map(ScanResult::looked_up).sum(),
+            unverified: results.clone().map(|r| r.unverified_components.len()).sum(),
+            unread: unread
+                + results
+                    .clone()
+                    .map(|r| r.sbom.unread_inputs.len())
+                    .sum::<usize>(),
+            rpm: unchecked_rpm(results),
+            kev_unavailable,
+            // `outdated` is also set when there was none.
+            kev_outdated: !kev_unavailable && catalogs.clone().any(|c| c.outdated),
+            kev_fetched_at: catalogs.filter_map(|c| c.fetched_at).min(),
+        }
+    }
+
+    /// Whether every component that could be looked up has an answer and every input was read.
+    pub fn is_complete(&self) -> bool {
+        !self.not_looked_up && self.unverified == 0 && self.unread == 0
+    }
+
+    /// Whether findings could be compared with a CISA KEV catalog that is recent enough.
+    pub fn has_current_kev(&self) -> bool {
+        !self.kev_unavailable && !self.kev_outdated
+    }
+
+    /// Whether the scan asked for its components, but got an answer for none.
+    pub fn nothing_answered(&self) -> bool {
+        !self.not_looked_up && self.unverified > 0 && self.unverified >= self.looked_up
+    }
+
+    /// Whether the scan had no component that could be looked up, such as for a wrong target.
+    pub fn nothing_to_check(&self) -> bool {
+        !self.not_looked_up && self.looked_up == 0
+    }
+
+    /// A number of findings, or `None` for a zero that only means that not everything was checked.
+    pub fn findings(&self, count: usize) -> Option<usize> {
+        (count > 0 || self.is_complete()).then_some(count)
+    }
+
+    /// The same for a number of exploited findings, which also needs a current KEV catalog.
+    pub fn exploited(&self, count: usize) -> Option<usize> {
+        (count > 0 || self.is_complete() && self.has_current_kev()).then_some(count)
+    }
+
+    /// Whether a finding is in the CISA KEV catalog, or `None` when it is not marked and there was no
+    /// current catalog.
+    pub fn in_kev(&self, m: &VulnMatch) -> Option<bool> {
+        (m.in_kev || self.has_current_kev()).then_some(m.in_kev)
+    }
+
+    /// What was not checked, one text for each cause.
+    pub fn gaps(&self) -> Vec<String> {
+        let mut gaps = Vec::new();
+        if self.unverified > 0 {
+            gaps.push(format!(
+                "{} component(s) could not be verified",
+                self.unverified
+            ));
+        }
+        if self.unread > 0 {
+            gaps.push(format!("{} input(s) could not be read", self.unread));
+        }
+        gaps.extend(self.rpm.clone());
+        if self.kev_unavailable {
+            gaps.push("there was no CISA KEV catalog".to_string());
+        } else if self.kev_outdated {
+            gaps.push("the CISA KEV catalog is outdated".to_string());
+        }
+        gaps
+    }
+
+    /// Said in a document about findings when the scan has gaps.
+    pub(crate) fn note(&self) -> Option<String> {
+        let mut gaps = self.gaps();
+        if self.nothing_to_check() {
+            gaps.insert(0, "no component could be looked up".to_string());
+        }
+        (!gaps.is_empty()).then(|| {
+            format!(
+                "Not everything was checked: {}. A finding that is missing here, or not marked as exploited, may still exist.",
+                gaps.join(" and ")
+            )
+        })
+    }
 }
 
 /// Complete output of a scan run.
@@ -856,9 +1086,19 @@ pub struct ScanResult {
 }
 
 impl ScanResult {
+    /// What the scan checked, and what not.
+    pub fn coverage(&self) -> Coverage {
+        Coverage::of(std::iter::once(self), 0)
+    }
+
     /// Return `true` when the KEV catalog was too old to rely on, which makes the scan partial.
     pub fn kev_outdated(&self) -> bool {
         self.kev_catalog.as_ref().is_some_and(|c| c.outdated)
+    }
+
+    /// Return `true` when there was no KEV catalog, so that exploited findings are not marked.
+    pub fn kev_unavailable(&self) -> bool {
+        self.kev_catalog.as_ref().is_some_and(|c| c.unavailable)
     }
 
     /// Return `true` when one or more components could not be verified against OSV, or an input
@@ -870,6 +1110,9 @@ impl ScanResult {
     /// How many components were looked up for vulnerabilities, answered or not. Without any, a scan
     /// checked nothing and must not be called clean.
     pub fn looked_up(&self) -> usize {
+        if self.sbom.not_looked_up {
+            return 0;
+        }
         let has_purl = |c: &&Component| c.purl.is_some();
         let skipped = self.skipped_components.iter().filter(has_purl);
         let skipped = skipped.filter(|c| !c.is_looked_up_in_part()).count();
@@ -903,21 +1146,14 @@ impl ScanResult {
     ///
     /// A known malicious package fails every threshold except [`FailOn::None`].
     pub fn fails(&self, threshold: FailOn) -> bool {
-        if threshold != FailOn::None && self.matches.iter().any(VulnMatch::is_malicious) {
-            return true;
-        }
-        match threshold {
-            FailOn::None => false,
-            FailOn::Kev => self.matches.iter().any(VulnMatch::is_exploited),
-            FailOn::KevOverdue => {
-                let now = Timestamp::now();
-                self.matches.iter().any(|m| m.is_kev_overdue(now))
-            }
-            FailOn::Critical | FailOn::High => {
-                let cutoff = if threshold == FailOn::Critical { 4 } else { 3 };
-                self.matches.iter().any(|m| m.severity_rank() >= cutoff)
-            }
-        }
+        self.fails_where(threshold, |_| true)
+    }
+
+    /// Like [`Self::fails`], with only the open findings that `counts` holds for.
+    pub fn fails_where(&self, threshold: FailOn, counts: impl Fn(&VulnMatch) -> bool) -> bool {
+        let now = Timestamp::now();
+        let mut counted = self.matches.iter().filter(|m| counts(m));
+        counted.any(|m| m.meets(threshold, now))
     }
 }
 

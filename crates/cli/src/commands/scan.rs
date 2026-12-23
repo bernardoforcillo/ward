@@ -10,7 +10,8 @@ use ward_core::error::Result as CoreResult;
 use ward_core::models::{FailOn, OutputFormat, SbomEntity, ScanResult, UnreadInput, VulnMatch};
 use ward_core::providers::remote_image_target;
 use ward_core::report::{
-    format_payload, format_workspace_payload, infer_format_from_path, requires_findings,
+    check_looked_up, format_payload, format_workspace_payload, infer_format_from_path,
+    missing_document, missing_workspace_document,
 };
 use ward_core::sanitize::terminal;
 use ward_core::sbom::{Profile, bsi_compliance_warnings, compliance_warnings};
@@ -23,8 +24,8 @@ use ward_core::{ScanOptions, run_scan};
 
 use crate::cli::{FormatArg, LogArgs, OutputSpec, ScanArgs};
 use crate::commands::{
-    apply_cdx_version, exit_with, is_detached_signable, is_signable, load_sign_key,
-    no_findings_message, sign_payload, unless_reader_left, write_detached_signature,
+    apply_cdx_version, drops_signature, exit_with, is_detached_signable, is_signable,
+    load_sign_key, sign_payload, unless_reader_left, write_detached_signature,
 };
 use crate::{guide, render};
 
@@ -98,18 +99,10 @@ impl ScanOutcome {
 
     /// Why no `fmt` document can be written for this scan, if so.
     fn no_document(&self, fmt: OutputFormat) -> Option<String> {
-        let (findings, components) = match self {
-            Self::Single(res) => (res.all_findings().count(), res.sbom.components.len()),
-            Self::Workspace(ws) => (ws.all_findings().count(), ws.summary.total_components),
-        };
-        (requires_findings(fmt) && findings == 0).then(|| {
-            no_findings_message(
-                fmt,
-                components,
-                self.unverified_count(),
-                self.unread_inputs().len(),
-            )
-        })
+        match self {
+            Self::Single(res) => missing_document(res, fmt),
+            Self::Workspace(ws) => missing_workspace_document(ws, fmt),
+        }
     }
 
     /// The Ward JSON result for a document that is handed on: `label` replaces the local path.
@@ -179,7 +172,14 @@ impl ScanOutcome {
         }
     }
 
-    fn count_matches(&self, predicate: fn(&VulnMatch) -> bool) -> usize {
+    fn kev_unavailable(&self) -> bool {
+        match self {
+            Self::Single(res) => res.kev_unavailable(),
+            Self::Workspace(ws) => ws.kev_unavailable(),
+        }
+    }
+
+    fn count_matches(&self, predicate: impl Fn(&VulnMatch) -> bool) -> usize {
         let count = |res: &ScanResult| res.matches.iter().filter(|m| predicate(m)).count();
         match self {
             Self::Single(res) => count(res),
@@ -187,29 +187,28 @@ impl ScanOutcome {
         }
     }
 
-    fn fails(&self, threshold: FailOn) -> bool {
+    fn fails_where(&self, threshold: FailOn, counts: impl Fn(&VulnMatch) -> bool) -> bool {
         match self {
-            Self::Single(res) => res.fails(threshold),
-            Self::Workspace(ws) => ws.fails(threshold),
+            Self::Single(res) => res.fails_where(threshold, counts),
+            Self::Workspace(ws) => ws.fails_where(threshold, counts),
         }
     }
 
     /// Known malicious packages when they are why the scan fails `threshold`, and whether it would
-    /// fail without them too.
-    fn malicious_reason(&self, threshold: FailOn) -> Option<String> {
-        let others_fail = |res: &ScanResult| {
-            let mut others = res.clone();
-            others.matches.retain(|m| !m.is_malicious());
-            others.fails(threshold)
+    /// fail without them too, with the findings that `counts` holds for.
+    fn malicious_reason(
+        &self,
+        threshold: FailOn,
+        counts: impl Fn(&VulnMatch) -> bool,
+    ) -> Option<String> {
+        let packages = match self {
+            Self::Single(res) => res.malicious_packages(),
+            Self::Workspace(ws) => ws.malicious_packages(),
         };
-        let (packages, others) = match self {
-            Self::Single(res) => (res.malicious_packages(), others_fail(res)),
-            Self::Workspace(ws) => (
-                ws.malicious_packages(),
-                ws.projects.iter().any(|p| others_fail(&p.result)),
-            ),
+        let others = match self.fails_where(threshold, |m| !m.is_malicious() && counts(m)) {
+            true => ", and other findings",
+            false => "",
         };
-        let others = if others { ", and other findings" } else { "" };
         render::malicious_text(&packages).map(|text| format!("{text}{others}"))
     }
 
@@ -484,7 +483,8 @@ pub fn run(args: ScanArgs, log: LogArgs) -> ExitCode {
         Ok(files) => files,
         Err(msg) => return exit_with(2, Some(&msg)),
     };
-    let root_vex = root_vex_file(&args);
+    // An inventory has no findings to rule out.
+    let root_vex = root_vex_file(&args).filter(|_| !args.sbom_only);
     let vex_files: Vec<PathBuf> = args.vex.iter().chain(&root_vex).cloned().collect();
     if let Err(msg) = check_outputs_spare_inputs(&files, &vex_files) {
         return exit_with(2, Some(&msg));
@@ -500,6 +500,12 @@ pub fn run(args: ScanArgs, log: LogArgs) -> ExitCode {
         .copied()
         .chain(files.iter().map(|(fmt, _)| *fmt))
         .collect();
+
+    for fmt in &emitted {
+        if let Err(err) = check_looked_up(*fmt, args.sbom_only) {
+            return exit_with(2, Some(&err.to_string()));
+        }
+    }
 
     let sign_key = match load_sign_key(args.sign.sign_key.as_deref()) {
         Ok(key) => key,
@@ -594,6 +600,7 @@ pub fn run(args: ScanArgs, log: LogArgs) -> ExitCode {
         sbom_supplier,
         hash_download: args.enrichment.hashes(),
         license_lookup: args.enrichment.licenses(),
+        sbom_only: args.sbom_only,
         notice: (!log.quiet).then_some(|text: &str| eprintln!("ward: {text}")),
     };
 
@@ -668,8 +675,24 @@ pub fn run(args: ScanArgs, log: LogArgs) -> ExitCode {
         return exit_with(2, Some(&err.to_string()));
     }
 
+    // The bundle has a CycloneDX file, too.
+    let writes_cyclonedx =
+        emitted.contains(&OutputFormat::Cyclonedx) || args.output.bundle.is_some();
+    let mut unsigned = None;
+    if let ScanOutcome::Single(res) = &outcome
+        && writes_cyclonedx
+        && drops_signature(&res.sbom, args.sign.spec_version, sign_key.as_deref())
+    {
+        let mut res = res.clone();
+        res.sbom.raw.remove("signature");
+        unsigned = Some(ScanOutcome::Single(res));
+    }
     // Serialize, retarget the CycloneDX version and sign (in that order: the signature covers the body).
     let render = |fmt: OutputFormat| -> Result<String, String> {
+        let outcome = match &unsigned {
+            Some(unsigned) if fmt == OutputFormat::Cyclonedx => unsigned,
+            _ => &outcome,
+        };
         outcome
             .format_payload(fmt)
             .map_err(|e| e.to_string())
@@ -859,6 +882,27 @@ pub fn run(args: ScanArgs, log: LogArgs) -> ExitCode {
         outcome.print_completion_banner(to_stderr);
     }
 
+    let fail_on: FailOn = args.policy.fail_on.into();
+    let ignore_dev = args.policy.fail_on_ignore_dev;
+    let counts = |m: &VulnMatch| !(ignore_dev && m.is_development_only());
+    if ignore_dev {
+        // Also with --quiet, and whatever the scan ends with: nothing is left out silently.
+        let now = jiff::Timestamp::now();
+        let ignored = outcome.count_matches(|m| !counts(m));
+        let relevant = outcome.count_matches(|m| !counts(m) && m.meets(fail_on, now));
+        let needs_kev = matches!(fail_on, FailOn::Kev | FailOn::KevOverdue);
+        let relevant = match ignored > 0 && needs_kev && outcome.kev_unavailable() {
+            true if relevant == 0 => {
+                "without a CISA KEV catalog it is not known how many".to_string()
+            }
+            _ => relevant.to_string(),
+        };
+        eprintln!(
+            "note: --fail-on-ignore-dev leaves out {ignored} finding(s) in packages only for development or tests; {relevant} of them would meet --fail-on {}.",
+            fail_on.as_str()
+        );
+    }
+
     let unverified = outcome.unverified_count();
     let unread = outcome.unread_inputs();
     let in_table = !log.quiet && stdout_format == Some(OutputFormat::Table);
@@ -882,6 +926,9 @@ pub fn run(args: ScanArgs, log: LogArgs) -> ExitCode {
             )),
         );
     }
+    if args.sbom_only {
+        return ExitCode::SUCCESS;
+    }
     if unverified > 0 && !args.policy.allow_partial {
         return exit_with(
             2,
@@ -892,6 +939,15 @@ pub fn run(args: ScanArgs, log: LogArgs) -> ExitCode {
         );
     }
 
+    if outcome.kev_unavailable() {
+        return exit_with(
+            2,
+            Some(&format!(
+                "{} incomplete: the CISA KEV catalog could not be loaded, so no finding was checked for known exploitation. Requested files were written. Re-run online, or use --sbom-only for the inventory alone.",
+                outcome.label()
+            )),
+        );
+    }
     let kev_outdated = outcome.kev_outdated();
     if kev_outdated && !args.policy.allow_partial {
         return exit_with(
@@ -970,16 +1026,15 @@ pub fn run(args: ScanArgs, log: LogArgs) -> ExitCode {
         );
     }
 
-    let fail_on: FailOn = args.policy.fail_on.into();
     if !log.quiet && matches!(fail_on, FailOn::Critical | FailOn::High) {
-        let unscored = outcome.count_matches(VulnMatch::is_unscored);
+        let unscored = outcome.count_matches(|m| counts(m) && m.is_unscored());
         if unscored > 0 {
             eprintln!(
                 "warn: {unscored} finding(s) have no severity, so --fail-on {} does not consider them.",
                 fail_on.as_str()
             );
         }
-        let incomplete = outcome.count_matches(|m| m.score_incomplete);
+        let incomplete = outcome.count_matches(|m| counts(m) && m.score_incomplete);
         if incomplete > 0 {
             eprintln!(
                 "warn: {incomplete} finding(s) cover CVEs whose CVSS v3 or v4 score is missing or could not be looked up, so --fail-on {} may underestimate them.",
@@ -987,8 +1042,8 @@ pub fn run(args: ScanArgs, log: LogArgs) -> ExitCode {
             );
         }
     }
-    if outcome.fails(fail_on) {
-        let reason = outcome.malicious_reason(fail_on);
+    if outcome.fails_where(fail_on, counts) {
+        let reason = outcome.malicious_reason(fail_on, counts);
         return exit_with(
             1,
             Some(&format!(

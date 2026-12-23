@@ -5,6 +5,9 @@
     "hashes": {},
     "licenses": [],
     "name": "demo",
+    "properties": {
+      "ward:dependency:scope": "development"
+    },
     "purl": null,
     "skipped_reason": "local package, not a PyPI release",
     "type": "library",
@@ -17,6 +20,7 @@
     "licenses": [],
     "name": "from-git",
     "properties": {
+      "ward:dependency:scope": "runtime",
       "ward:vcs_url": "https://git.example/from-git"
     },
     "purl": null,
@@ -30,6 +34,9 @@
     "hashes": {},
     "licenses": [],
     "name": "distlib",
+    "properties": {
+      "ward:dependency:scope": "runtime"
+    },
     "purl": "pkg:pypi/distlib@0.4.4",
     "skipped_reason": null,
     "type": "library",
@@ -41,6 +48,9 @@
     "hashes": {},
     "licenses": [],
     "name": "filelock",
+    "properties": {
+      "ward:dependency:scope": "runtime"
+    },
     "purl": "pkg:pypi/filelock@4.3.0",
     "skipped_reason": null,
     "type": "library",
@@ -52,6 +62,9 @@
     "hashes": {},
     "licenses": [],
     "name": "packaging",
+    "properties": {
+      "ward:dependency:scope": "runtime"
+    },
     "purl": "pkg:pypi/packaging@26.3",
     "skipped_reason": null,
     "type": "library",
@@ -63,6 +76,9 @@
     "hashes": {},
     "licenses": [],
     "name": "packaging",
+    "properties": {
+      "ward:dependency:scope": "development"
+    },
     "purl": "pkg:pypi/packaging@26.3",
     "skipped_reason": null,
     "type": "library",

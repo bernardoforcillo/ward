@@ -7,7 +7,7 @@ use std::path::Path;
 
 use serde_json::Value;
 
-use crate::models::{Completeness, Component};
+use crate::models::{Completeness, Component, DependencyScope};
 use crate::sbom::cyclonedx::component_ref;
 use crate::sbom::native::inputs::xml_tag_end;
 use crate::sbom::native::msbuild::{attribute, exact_version, is_package_id};
@@ -134,9 +134,6 @@ impl LockfileParser for NugetLockParser {
     }
 }
 
-/// Property of a package that every file listing it marks as only needed for development.
-pub(crate) const DEVELOPMENT_PROP: &str = "nuget:developmentDependency";
-
 /// Parses .NET `packages.config`, the flat list of every package an older project installs.
 ///
 /// It does not say which of them the project asked for and which came with others.
@@ -236,8 +233,7 @@ impl NugetConfigParser {
                 if attribute(package, "developmentDependency")
                     .is_some_and(|value| value.eq_ignore_ascii_case("true"))
                 {
-                    comp.properties
-                        .insert(DEVELOPMENT_PROP.to_string(), "true".to_string());
+                    comp.set_dependency_scope(Some(DependencyScope::Development));
                 }
                 Some(comp)
             })
@@ -423,7 +419,10 @@ mod tests {
                 "nuget:Range@[1.0,2.0)",
             ]
         );
-        assert_eq!(parsed.components[1].properties[DEVELOPMENT_PROP], "true");
+        assert_eq!(
+            parsed.components[1].dependency_scope(),
+            Some(DependencyScope::Development)
+        );
         assert!(parsed.components[2].properties.is_empty());
         assert_eq!(parsed.completeness, Completeness::Unknown);
         assert_eq!(parsed.root_completeness, Completeness::Unknown);

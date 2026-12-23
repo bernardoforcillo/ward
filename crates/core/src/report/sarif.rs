@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 
 use serde_json::{Value, json};
 
-use crate::models::{ScanResult, VulnMatch};
-use crate::report::{cves_with_status, fixed_in};
+use crate::models::{Coverage, ScanResult, VulnMatch};
+use crate::report::{cves_with_status, fixed_in, scope_note};
 use crate::sanitize;
 use crate::workspace::WorkspaceScanResult;
 
@@ -95,7 +95,11 @@ fn message_text(value: &str) -> String {
 ///
 /// Findings a VEX statement rules out are not among them: GitHub code scanning does not read
 /// `suppressions`, so a suppressed result would become an open alert.
-fn build_sarif_document(entries: &[(String, &VulnMatch)]) -> Value {
+///
+/// Gaps of the scan are notifications of its `invocations`, which say that an incomplete scan failed.
+/// Code scanning does not read them either, so an incomplete scan without results has no document at all
+/// (see [`crate::report::missing_document`]).
+fn build_sarif_document(entries: &[(String, &VulnMatch)], coverage: &Coverage) -> Value {
     let mut rules_by_id: BTreeMap<String, Value> = BTreeMap::new();
     let mut results: Vec<Value> = Vec::with_capacity(entries.len());
 
@@ -148,8 +152,9 @@ fn build_sarif_document(entries: &[(String, &VulnMatch)]) -> Value {
         } else {
             ""
         };
+        let scope = scope_note(m).map_or_else(String::new, |note| format!(" ({note})"));
         let message = format!(
-            "{rule} in {pkg}@{ver} ({}) — {summary}{kev_note} ({})",
+            "{rule} in {pkg}@{ver} ({}){scope} — {summary}{kev_note} ({})",
             message_text(&m.purl),
             message_text(&fixed_in(m))
         );
@@ -175,11 +180,14 @@ fn build_sarif_document(entries: &[(String, &VulnMatch)]) -> Value {
                 "euvd_id": m.euvd_id,
                 "in_euvd_kev": m.in_euvd_kev,
                 "euvd_exploited_since": m.euvd_exploited_since,
-                "in_kev": m.in_kev,
+                "in_kev": coverage.in_kev(m),
                 "fixed_versions": m.fixed_versions,
                 "vex_status": m.vex_status,
             }
         });
+        if let Some(scope) = m.dependency_scope {
+            result["properties"]["dependency_scope"] = json!(scope);
+        }
         if let Some(stated) = &m.distributor_rating {
             result["properties"]["distributor_rating"] = json!(stated);
         }
@@ -200,7 +208,7 @@ fn build_sarif_document(entries: &[(String, &VulnMatch)]) -> Value {
 
     let rules: Vec<Value> = rules_by_id.into_values().collect();
 
-    json!({
+    let mut document = json!({
         "$schema": SARIF_SCHEMA,
         "version": "2.1.0",
         "runs": [{
@@ -214,7 +222,18 @@ fn build_sarif_document(entries: &[(String, &VulnMatch)]) -> Value {
             },
             "results": results,
         }]
-    })
+    });
+    if let Some(note) = coverage.note() {
+        let failed = !coverage.is_complete() || !coverage.has_current_kev();
+        document["runs"][0]["invocations"] = json!([{
+            "executionSuccessful": !failed,
+            "toolExecutionNotifications": [{
+                "level": if failed { "error" } else { "warning" },
+                "message": { "text": message_text(&note) },
+            }],
+        }]);
+    }
+    document
 }
 
 /// Render a single-target [`ScanResult`] as a SARIF 2.1.0 JSON value.
@@ -230,7 +249,7 @@ pub fn render_sarif(result: &ScanResult) -> Value {
             (uri, m)
         })
         .collect();
-    build_sarif_document(&entries)
+    build_sarif_document(&entries, &result.coverage())
 }
 
 /// Render a [`WorkspaceScanResult`] as a unified SARIF 2.1.0 JSON value.
@@ -248,7 +267,7 @@ pub fn render_workspace_sarif(result: &WorkspaceScanResult) -> Value {
             })
         })
         .collect();
-    build_sarif_document(&entries)
+    build_sarif_document(&entries, &result.coverage())
 }
 
 #[cfg(test)]

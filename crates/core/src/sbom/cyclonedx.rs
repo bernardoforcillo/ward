@@ -11,10 +11,15 @@ use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use crate::hashfetch;
-use crate::models::{Completeness, Component, SbomDocument, SbomEntity, SbomMetadata, SbomTool};
+use crate::models::{
+    Completeness, Component, DependencyScope, NOT_LOOKED_UP, SbomDocument, SbomEntity,
+    SbomMetadata, SbomTool,
+};
+use crate::sbom::image::{ImageIdentity, is_image_os};
 use crate::sbom::native::util::{
     DOWNLOAD_URL_PROP, FILENAME_PROP, PLATFORM_FILES_PROP, VCS_URL_PROP,
 };
+use crate::sbom::occurrences::component_key;
 use crate::sbom::purl::{normalize_purl, synthesize_purl};
 use crate::sbom::spdx::combined_license;
 
@@ -23,6 +28,11 @@ pub(crate) const UNKNOWN_PROP: &str = "ward:unknown";
 /// Property listing the `bsi:component:*` values Ward derived from the package type or the
 /// registry's naming scheme, rather than read from a lockfile or the artifact.
 pub(crate) const BSI_INFERRED_PROP: &str = "ward:bsi:inferred";
+/// Metadata property that says that no vulnerability data was asked for.
+pub(crate) const LOOKUP_PROP: &str = "ward:vulnerability-lookup";
+
+/// Set when a component was found in more files than its `evidence` names.
+const OCCURRENCES_INCOMPLETE_PROP: &str = "ward:occurrences:incomplete";
 /// Author and product supplier that older versions wrote when none was given.
 const LEGACY_AUTHOR: &str = "Ward SBOM Generator";
 
@@ -794,6 +804,7 @@ pub(crate) fn raw_components(payload: &Map<String, Value>) -> Vec<&Map<String, V
         "components",
         &mut out,
     );
+    out.retain(|component| !is_image_os(component));
     out
 }
 
@@ -1024,6 +1035,7 @@ pub fn parse_cyclonedx(payload: &Map<String, Value>) -> SbomDocument {
                 .and_then(|l| l.get("phase"))
                 .and_then(Value::as_str)
                 .map(ToString::to_string),
+            image: None,
         },
         components,
         root_dependencies,
@@ -1059,6 +1071,7 @@ pub fn serialize_cyclonedx(document: &SbomDocument) -> Value {
             .or_insert_with(|| Value::String(document.spec_version.clone()));
         // Any change would break the signature of the author.
         if !out.contains_key("signature") {
+            state_lookup(&mut out, document.not_looked_up);
             out.entry("serialNumber".to_string())
                 .or_insert_with(|| Value::String(document.serial_number.clone()));
         }
@@ -1072,7 +1085,7 @@ pub fn serialize_cyclonedx(document: &SbomDocument) -> Value {
         None => format!("pkg:generic/{root_name}"),
     };
 
-    let components: Vec<Value> = document
+    let mut components: Vec<Value> = document
         .components
         .iter()
         .map(|component| {
@@ -1085,6 +1098,11 @@ pub fn serialize_cyclonedx(document: &SbomDocument) -> Value {
             }
             if let Some(purl) = &component.purl {
                 item.insert("purl".to_string(), json!(purl));
+            }
+            // "Test and other non-runtime purposes". What is only for development gets no scope but
+            // the property: a bundler can put it into the product.
+            if component.dependency_scope() == Some(DependencyScope::Test) {
+                item.insert("scope".to_string(), json!("excluded"));
             }
             if let Some(supplier) = &component.supplier {
                 // Ward reads it from the author metadata of the package, so it is the creator too.
@@ -1114,16 +1132,32 @@ pub fn serialize_cyclonedx(document: &SbomDocument) -> Value {
             if !unknown.is_empty() {
                 properties.insert(UNKNOWN_PROP.to_string(), unknown.join(","));
             }
-            let properties: Vec<Value> = properties
+            let mut properties: Vec<Value> = properties
                 .iter()
                 .map(|(k, v)| json!({ "name": k, "value": v }))
                 .collect();
+            let found = document.occurrences.get(&component_key(component));
+            if let Some(found) = found {
+                let files = found.files.iter();
+                let occurrences: Vec<Value> =
+                    files.map(|file| json!({ "location": file })).collect();
+                item.insert(
+                    "evidence".to_string(),
+                    json!({ "occurrences": occurrences }),
+                );
+                if found.more {
+                    properties
+                        .push(json!({ "name": OCCURRENCES_INCOMPLETE_PROP, "value": "true" }));
+                }
+            }
             if !properties.is_empty() {
                 item.insert("properties".to_string(), Value::Array(properties));
             }
             Value::Object(item)
         })
         .collect();
+    let image = metadata.image.as_ref();
+    components.extend(image.and_then(ImageIdentity::cyclonedx_os));
 
     // A missing entry means that the dependencies are not known; an empty one that there are none.
     let mut dependencies: Vec<Value> = Vec::with_capacity(document.components.len() + 1);
@@ -1211,6 +1245,21 @@ pub fn serialize_cyclonedx(document: &SbomDocument) -> Value {
     if !unknown.is_empty() {
         root["properties"] = unknown_property(&unknown.join(","));
     }
+    if let Some(image) = image {
+        if let Some(purl) = image.purl() {
+            root["purl"] = json!(purl);
+        }
+        if let Some((alg, content)) = image.manifest_hash() {
+            root["hashes"] = json!([{ "alg": alg, "content": content }]);
+        }
+        let mut properties = image.cyclonedx_properties();
+        if !properties.is_empty() {
+            if let Some(Value::Array(own)) = root.get_mut("properties").map(Value::take) {
+                properties.splice(0..0, own);
+            }
+            root["properties"] = Value::Array(properties);
+        }
+    }
 
     let mut metadata_obj = Map::new();
     metadata_obj.insert("timestamp".to_string(), json!(ts.to_string()));
@@ -1235,7 +1284,7 @@ pub fn serialize_cyclonedx(document: &SbomDocument) -> Value {
         metadata_obj.insert("lifecycles".to_string(), json!([{ "phase": phase }]));
     }
 
-    json!({
+    let mut out = json!({
         "bomFormat": "CycloneDX",
         // An SPDX document that is converted has the version of that format.
         "specVersion": match document.bom_format.as_str() {
@@ -1248,7 +1297,45 @@ pub fn serialize_cyclonedx(document: &SbomDocument) -> Value {
         "components": components,
         "dependencies": dependencies,
         "compositions": compositions,
-    })
+    });
+    if document.not_looked_up
+        && let Some(out) = out.as_object_mut()
+    {
+        state_lookup(out, true);
+    }
+    out
+}
+
+/// Whether a CycloneDX document says that nothing was looked up.
+pub fn states_no_lookup(document: &Map<String, Value>) -> bool {
+    let properties = document
+        .get("metadata")
+        .and_then(|m| m.get("properties"))
+        .and_then(Value::as_array);
+    properties.is_some_and(|known| known.iter().any(|p| p["name"] == LOOKUP_PROP))
+}
+
+/// Say in the metadata of `document` that nothing was looked up, or take the statement of an earlier
+/// scan out, as this one did look.
+fn state_lookup(document: &mut Map<String, Value>, not_looked_up: bool) {
+    let known = document
+        .get_mut("metadata")
+        .and_then(|m| m.get_mut("properties"))
+        .and_then(Value::as_array_mut);
+    if let Some(known) = known {
+        known.retain(|p| p["name"] != LOOKUP_PROP);
+    }
+    if !not_looked_up {
+        return;
+    }
+    let metadata = document.entry("metadata").or_insert_with(|| json!({}));
+    let Some(metadata) = metadata.as_object_mut() else {
+        return;
+    };
+    let properties = metadata.entry("properties").or_insert_with(|| json!([]));
+    if let Some(properties) = properties.as_array_mut() {
+        properties.push(json!({ "name": LOOKUP_PROP, "value": NOT_LOOKED_UP }));
+    }
 }
 
 #[cfg(test)]

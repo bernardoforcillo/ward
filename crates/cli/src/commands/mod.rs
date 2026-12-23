@@ -11,6 +11,7 @@ pub mod review;
 pub mod scan;
 pub mod update;
 pub mod verify;
+pub mod vex;
 
 use std::io::{self, ErrorKind, Write};
 use std::process::ExitCode;
@@ -69,27 +70,6 @@ pub fn is_detached_signable(format: ward_core::models::OutputFormat) -> bool {
     matches!(format, OutputFormat::Openvex | OutputFormat::CsafVex)
 }
 
-/// Say why no `format` document is written for a scan without findings. The text also names what
-/// was not checked, so it does not pass for a clean result.
-pub fn no_findings_message(
-    format: ward_core::models::OutputFormat,
-    components: usize,
-    unverified: usize,
-    unread: usize,
-) -> String {
-    let mut text = "no findings".to_string();
-    if unverified > 0 {
-        text.push_str(&format!(", {unverified} component(s) unverified"));
-    }
-    if unread > 0 {
-        text.push_str(&format!(", {unread} input(s) not read"));
-    }
-    if components == 0 {
-        text.push_str(", no components checked");
-    }
-    format!("{text}: there is no {} statement to write", format.as_str())
-}
-
 /// Write `<path>.sig` for the file just written at `path`.
 pub fn write_detached_signature(
     path: &std::path::Path,
@@ -128,6 +108,38 @@ pub fn apply_cdx_version(
         doc.remove("signature");
     }
     serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())
+}
+
+/// Whether the CycloneDX output of `sbom` loses the signature that the scanned file has, because
+/// another one takes its place or the version changes. Then Ward can also correct what the file says
+/// about the lookup; otherwise it warns when that is wrong.
+pub fn drops_signature(
+    sbom: &ward_core::models::SbomDocument,
+    version: crate::cli::CdxVersionArg,
+    key: Option<&str>,
+) -> bool {
+    if !sbom.raw.contains_key("signature") {
+        return false;
+    }
+    let is_retargeted = version != crate::cli::CdxVersionArg::V16
+        && sbom
+            .raw
+            .get("specVersion")
+            .and_then(serde_json::Value::as_str)
+            != Some(version.as_str());
+    if key.is_some() || is_retargeted {
+        return true;
+    }
+    if ward_core::sbom::cyclonedx::states_no_lookup(&sbom.raw) != sbom.not_looked_up {
+        eprintln!(
+            "warn: the scanned SBOM is signed, so its CycloneDX output is left unchanged and {}.",
+            match sbom.not_looked_up {
+                true => "does not say that nothing was looked up",
+                false => "still says that nothing was looked up, although this scan did",
+            }
+        );
+    }
+    false
 }
 
 /// Sign `payload` when a key is configured and the format supports it; otherwise pass it through.

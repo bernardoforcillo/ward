@@ -339,7 +339,33 @@ pub fn set_baseline(report: &Path) -> ExitCode {
             Some(id) => store.read_bytes(id)?,
             None => fs::read(report).map_err(|error| in_file(&report.display(), &error))?,
         };
-        super::review::parse(&report.display(), &content)?;
+        let parsed = super::review::parse(&report.display(), &content)?;
+        if parsed.not_looked_up() {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "{}: only an inventory (--sbom-only). A baseline needs a scan that looked for vulnerabilities.",
+                    report.display()
+                ),
+            ));
+        }
+        let coverage = parsed.coverage();
+        if !coverage.has_current_kev() {
+            eprintln!(
+                "warn: {}: that scan had {}, so a review can list findings as newly exploited that were exploited before.",
+                report.display(),
+                match coverage.kev_unavailable {
+                    true => "no CISA KEV catalog",
+                    false => "an outdated CISA KEV catalog",
+                }
+            );
+        }
+        if !coverage.is_complete() {
+            eprintln!(
+                "warn: {}: that scan was incomplete, so a review can list findings as new that were there before.",
+                report.display()
+            );
+        }
         store.write(&baseline_key()?, &content)
     }
 
@@ -412,6 +438,11 @@ pub(super) fn history(limit: usize) -> io::Result<Value> {
             "target": report.target(),
             "scanned_at": report.scanned_at(),
             "components": summary.components,
+            "not_looked_up": summary.not_looked_up,
+            "nothing_answered": summary.nothing_answered,
+            "kev_unavailable": summary.kev_unavailable,
+            "kev_outdated": summary.kev_outdated,
+            "kev_fetched_at": summary.kev_fetched_at,
             "findings": summary.findings,
             "exploited": summary.exploited,
             "skipped": summary.skipped,
@@ -447,14 +478,17 @@ pub(super) fn compare(base: &str, current: &str) -> io::Result<Value> {
         .and_then(|v| v.get("scope"))
         .zip(current_metadata.as_ref().and_then(|v| v.get("scope")))
         .map(|(a, b)| a == b);
-    Ok(serde_json::json!({
+    let result = review(&head, Some(&baseline));
+    let value = serde_json::json!({
         "baseline": base,
         "current": current,
         "baseline_metadata": base_metadata,
         "current_metadata": current_metadata,
         "scope_matches": scope_matches,
-        "review": review(&head, Some(&baseline)),
-    }))
+        "review": result,
+        "totals": result.totals(),
+    });
+    Ok(value)
 }
 
 pub fn compare_command(base: &str, current: &str) -> ExitCode {

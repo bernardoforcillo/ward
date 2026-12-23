@@ -7,12 +7,12 @@ use std::path::Path;
 
 use serde_json::{Map, Value};
 
-use crate::models::{Completeness, Component, SbomEntity};
+use crate::models::{Completeness, Component, DependencyScope, SbomEntity};
 use crate::sbom::cyclonedx::component_ref;
 use crate::sbom::native::util::{
-    Known, VCS_URL_PROP, decode_sri_to_hex, make_library_component, make_skipped_component,
-    mark_private_registry, merge_lifecycle, normalize_vcs_url, parse_author_entity, public_vcs_url,
-    record_archive, record_lifecycle, without_userinfo,
+    Known, VCS_URL_PROP, decode_sri_to_hex, derive_scopes, make_library_component,
+    make_skipped_component, mark_private_registry, merge_lifecycle, normalize_vcs_url,
+    parse_author_entity, public_vcs_url, record_archive, record_lifecycle, without_userinfo,
 };
 use crate::sbom::native::{LockfileParser, ParsedLockfile, Roots};
 
@@ -173,6 +173,17 @@ fn non_registry_component(
     comp
 }
 
+/// Use of a package in a `package-lock.json`. npm marks everything that only `devDependencies` lead
+/// to, and with `extraneous` what nothing leads to.
+fn npm_scope(entry: &Map<String, Value>) -> Option<DependencyScope> {
+    let is_set = |key: &str| entry.get(key).and_then(Value::as_bool) == Some(true);
+    match (is_set("dev"), is_set("extraneous")) {
+        (true, _) => Some(DependencyScope::Development),
+        (_, true) => None,
+        _ => Some(DependencyScope::Runtime),
+    }
+}
+
 fn collect_v1_deps(deps: &Map<String, Value>, out: &mut Vec<Component>) {
     for (name, value) in deps {
         let Some(obj) = value.as_object() else {
@@ -180,6 +191,7 @@ fn collect_v1_deps(deps: &Map<String, Value>, out: &mut Vec<Component>) {
         };
         if let Some(version) = obj.get("version").and_then(Value::as_str) {
             let integrity = obj.get("integrity").and_then(Value::as_str);
+            let found = out.len();
             match npm_origin(name, version) {
                 NpmOrigin::Registry(real) => {
                     let version = version
@@ -202,6 +214,9 @@ fn collect_v1_deps(deps: &Map<String, Value>, out: &mut Vec<Component>) {
                 NpmOrigin::Other(reason) => {
                     out.push(non_registry_component(name, None, reason, version));
                 }
+            }
+            for comp in &mut out[found..] {
+                comp.set_dependency_scope(npm_scope(obj));
             }
         }
         if let Some(nested) = obj.get("dependencies").and_then(Value::as_object) {
@@ -311,6 +326,9 @@ fn parse_npm_packages(packages: &Map<String, Value>) -> ParsedLockfile {
         if let Some(message) = deprecation(obj.get("deprecated")) {
             record_lifecycle(&mut comp, "deprecated", &message);
         }
+        // A folder of the project is there whether something depends on it or not.
+        let scope = npm_scope(obj);
+        comp.set_dependency_scope(scope.filter(|s| !is_local || *s != DependencyScope::Runtime));
         refs.insert(key, component_ref(&comp));
         entries.push((key, obj, comp));
     }
@@ -763,8 +781,8 @@ struct PnpmLines {
     major: Option<u32>,
     /// `packages:` and `snapshots:` entries by key, in file order.
     packages: Vec<PnpmPackage>,
-    /// `(name, version)` of the direct dependencies of every importer.
-    direct: Vec<(String, String)>,
+    /// Kind, name and version of the direct dependencies of every importer.
+    direct: Vec<(String, String, String)>,
     has_importers: bool,
     /// An importer has fields that were not understood.
     unclear_importers: bool,
@@ -778,6 +796,8 @@ struct PnpmPackage {
     integrity: Option<String>,
     tarball: Option<String>,
     dependencies: Vec<(String, String)>,
+    /// The `dev:` field, which pnpm wrote up to lockfile version 6 unless a package has both uses.
+    dev: Option<bool>,
     /// The message of the `deprecated:` field.
     deprecated: Option<String>,
     /// The entry says something about its dependencies that was not understood.
@@ -930,6 +950,7 @@ fn read_pnpm_json(document: &str) -> Result<PnpmLines, String> {
             integrity: text(entry.get("integrity")),
             tarball: text(entry.get("resolution").and_then(|r| r.get("tarball"))),
             dependencies,
+            dev: None,
             deprecated: deprecation(entry.get("deprecated")),
             unclear,
         });
@@ -940,7 +961,9 @@ fn read_pnpm_json(document: &str) -> Result<PnpmLines, String> {
         let Some(project) = project.as_object() else {
             return Err("a `projects` entry of the pnpm lockfile is not a map".to_string());
         };
-        for (name, value) in dependency_names(project, &PNPM_DIRECT_DEPS) {
+        for (kind, (name, value)) in PNPM_DIRECT_DEPS.iter().flat_map(|kind| {
+            dependency_names(project, std::slice::from_ref(kind)).map(move |d| (kind, d))
+        }) {
             let catalog = value.as_str().and_then(|v| v.strip_prefix("catalog:"));
             let value = match catalog {
                 Some("") => catalogs.and_then(|c| c.get("default")?.get(name)),
@@ -949,7 +972,8 @@ fn read_pnpm_json(document: &str) -> Result<PnpmLines, String> {
             };
             // An empty version matches no package, so the list is not called complete.
             let version = value.and_then(locked).unwrap_or_default();
-            out.direct.push((name.to_string(), version));
+            out.direct
+                .push((kind.to_string(), name.to_string(), version));
         }
         out.unclear_importers |= project
             .keys()
@@ -1115,7 +1139,8 @@ fn read_pnpm_lines(content: &str) -> PnpmLines {
             | ["importers", _, kind, name, "version"]
                 if is_direct(kind) && !value.is_empty() =>
             {
-                out.direct.push((name.to_string(), value.to_string()));
+                out.direct
+                    .push((kind.to_string(), name.to_string(), value.to_string()));
             }
             ["packages" | "snapshots", key] => out.packages.push(PnpmPackage {
                 key: key.to_string(),
@@ -1123,6 +1148,7 @@ fn read_pnpm_lines(content: &str) -> PnpmLines {
                 integrity: None,
                 tarball: None,
                 dependencies: Vec::new(),
+                dev: None,
                 deprecated: None,
                 unclear: false,
             }),
@@ -1142,6 +1168,7 @@ fn read_pnpm_lines(content: &str) -> PnpmLines {
                         continues = written.starts_with('"') && escapes_line_break(raw_line);
                     }
                     ["version"] => package.version = Some(value.to_string()),
+                    ["dev"] => package.dev = value.parse().ok(),
                     ["resolution", "integrity"] => package.integrity = Some(value.to_string()),
                     ["resolution", "tarball"] => package.tarball = Some(value.to_string()),
                     [kind, name] if RUNTIME_DEPS.contains(kind) => {
@@ -1244,6 +1271,10 @@ fn pnpm_graph(lines: &PnpmLines, roots: &mut Roots) -> (Vec<Component>, BTreeSet
         if let Some(message) = &package.deprecated {
             record_lifecycle(&mut comp, "deprecated", message);
         }
+        comp.set_dependency_scope(package.dev.map(|dev| match dev {
+            true => DependencyScope::Development,
+            false => DependencyScope::Runtime,
+        }));
         let id = component_ref(&comp);
         let key = package.key.strip_prefix('/').unwrap_or(&package.key);
         refs.insert(key, id.clone());
@@ -1252,6 +1283,7 @@ fn pnpm_graph(lines: &PnpmLines, roots: &mut Roots) -> (Vec<Component>, BTreeSet
         match components.get_mut(at) {
             Some(known) => {
                 merge_lifecycle(known, &comp);
+                known.merge_dependency_scope(comp.dependency_scope());
                 for (alg, value) in comp.hashes {
                     known.hashes.entry(alg).or_insert(value);
                 }
@@ -1300,14 +1332,32 @@ fn pnpm_graph(lines: &PnpmLines, roots: &mut Roots) -> (Vec<Component>, BTreeSet
             }
         }
     }
-    for (name, version) in &lines.direct {
-        match resolve(name, version) {
-            Some(None) => {}
-            target => roots.add(target.flatten()),
+    let mut seeds = Vec::new();
+    let mut is_missing = lines.unclear_importers;
+    for (kind, name, version) in &lines.direct {
+        let target = resolve(name, version);
+        if target == Some(None) {
+            continue;
+        }
+        roots.add(target.flatten());
+        let scope = match kind.as_str() {
+            "dependencies" | "optionalDependencies" => Some(DependencyScope::Runtime),
+            "devDependencies" => Some(DependencyScope::Development),
+            // Plugins of pnpm's configuration, and pnpm itself.
+            _ => None,
+        };
+        match target.flatten() {
+            Some(id) => seeds.push((id.to_string(), scope)),
+            None => is_missing |= scope != Some(DependencyScope::Development),
         }
     }
     if lines.unclear_importers {
         roots.add(None);
+    }
+    // Newer releases of pnpm no longer write the use of each package.
+    let states_edges = lines.has_snapshots && lines.has_importers && !is_missing;
+    if states_edges && lines.major.is_some_and(|major| major >= 9) {
+        derive_scopes(&mut components, &seeds, &BTreeSet::new(), &incomplete);
     }
     (components, incomplete)
 }

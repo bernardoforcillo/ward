@@ -39,6 +39,10 @@ inputs:
     description: "Do not apply the ward.openvex.json at the root of the scanned directory, which a pull request can change."
     required: false
     default: "false"
+  sbom-only:
+    description: "Only take the inventory: write the SBOM without looking for vulnerabilities. Formats and inputs about findings (vex, sarif, markdown, bundle, enrich, license-deny, fail-on-ignore-dev, a fail-on other than kev) are refused."
+    required: false
+    default: "false"
   format:
     description: "Output format: table, json, cyclonedx, spdx, spdx3, vex, openvex, csaf-vex, sarif, or markdown."
     required: false
@@ -71,6 +75,10 @@ inputs:
     description: "Fail the workflow when threshold is met: none, kev, kev-overdue, critical, or high."
     required: false
     default: "kev"
+  fail-on-ignore-dev:
+    description: "Leave out findings in packages that the lockfiles list only for development or tests when fail-on decides. Never known malicious packages. The number left out is printed."
+    required: false
+    default: "false"
   allow-partial:
     description: "Allow exit 0/1 even when some components could not be verified."
     required: false
@@ -95,20 +103,22 @@ inputs:
 outputs:
   components:
     description: "Unique project components"
+  looked-up:
+    description: "false when the scan only took the inventory (sbom-only) or no component could be looked up or verified, so that nothing is known about findings; else true"
   findings:
-    description: "Current findings"
+    description: "Current findings. Empty when none is known but the scan was incomplete"
   exploited:
-    description: "Known exploited findings"
+    description: "Known exploited findings. Empty when none is known but the scan was incomplete or had no current CISA KEV catalog"
   skipped:
     description: "Skipped components"
   unverified:
     description: "Unverified components"
   newly-exploited:
-    description: "Findings exploited now that were absent or not exploited in the baseline"
+    description: "Findings exploited now that were absent or not exploited in the baseline. Empty when that is not known"
   new-findings:
-    description: "New findings when a baseline is provided"
+    description: "New findings when a baseline is provided. Empty when none is known but the scan was incomplete"
   removed-findings:
-    description: "Findings no longer observed when comparing"
+    description: "Findings no longer observed when comparing. Empty when there is none, but not everything was checked in both scans"
   scan-exit-code:
     description: "Original scan exit status"
 
@@ -126,9 +136,11 @@ runs:
     INPUT_EXCLUDE: ${{ inputs.exclude }}
     INPUT_PROJECT: ${{ inputs.project }}
     INPUT_NO_VEX: ${{ inputs.no-vex }}
+    INPUT_SBOM_ONLY: ${{ inputs.sbom-only }}
     INPUT_FORMAT: ${{ inputs.format }}
     INPUT_OUTPUT: ${{ inputs.output }}
     INPUT_FAIL_ON: ${{ inputs.fail-on }}
+    INPUT_FAIL_ON_IGNORE_DEV: ${{ inputs.fail-on-ignore-dev }}
     INPUT_CDX_VERSION: ${{ inputs.cdx-version }}
     INPUT_BUNDLE: ${{ inputs.bundle }}
     INPUT_LICENSE_LOOKUP: ${{ inputs.license-lookup }}

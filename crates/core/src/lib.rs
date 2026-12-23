@@ -34,7 +34,7 @@ use crate::models::{EnrichProvider, SbomEntity, ScanResult};
 use crate::pipeline::ScanPipeline;
 use crate::providers::{
     CisaKevProvider, EpssEnricher, EuvdEnricher, MatchEnricher, NativeSbomProvider, NvdEnricher,
-    OsvAdvisoryProvider,
+    OsvAdvisoryProvider, SbomProvider,
 };
 
 /// Configuration options for executing a scan via [`run_scan`].
@@ -52,6 +52,8 @@ pub struct ScanOptions {
     pub hash_download: bool,
     /// Look up missing licenses on deps.dev.
     pub license_lookup: bool,
+    /// Only take the inventory. Nothing is looked up, so the enrichment options above have no effect.
+    pub sbom_only: bool,
     /// Exclusions and project selection inside the target directory.
     pub scope: scope::Scope,
     /// Gets what the user should know while the scan runs, such as how long a lookup takes.
@@ -126,9 +128,25 @@ pub fn run_scan(opts: &ScanOptions, cache: &Cache) -> Result<ScanResult> {
         pipeline = pipeline.with_enricher(enricher.as_ref());
     }
 
-    let mut result = pipeline.execute(&opts.target)?;
-    apply_hash_download(&mut result, opts, cache);
-    apply_license_lookup(&mut result, opts, cache);
+    scan_target(&pipeline, &sbom_provider, &opts.target, opts, cache)
+}
+
+/// Scan `target` with `pipeline`, or only take its inventory from `sbom`, as `opts` say.
+pub(crate) fn scan_target(
+    pipeline: &ScanPipeline,
+    sbom: &dyn SbomProvider,
+    target: &str,
+    opts: &ScanOptions,
+    cache: &Cache,
+) -> Result<ScanResult> {
+    let mut result = if opts.sbom_only {
+        pipeline::inventory(sbom, target)?
+    } else {
+        let mut result = pipeline.execute(target)?;
+        apply_hash_download(&mut result, opts, cache);
+        apply_license_lookup(&mut result, opts, cache);
+        result
+    };
     if opts.sbom_author.is_some() {
         result.sbom.metadata.author = opts.sbom_author.clone();
     }

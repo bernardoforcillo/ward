@@ -74,7 +74,7 @@ for public forks. Do not use `pull_request_target` to run a checkout from a PR.
         if: >-
           always() && github.event_name == 'pull_request' &&
           github.event.pull_request.head.repo.full_name == github.repository &&
-          github.actor != 'dependabot[bot]' && steps.ward.outputs.findings != ''
+          github.actor != 'dependabot[bot]' && steps.ward.outputs.components != ''
         uses: actions/github-script@v8
         with:
           script: |

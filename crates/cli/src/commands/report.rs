@@ -4,14 +4,17 @@ use std::process::ExitCode;
 
 use ward_core::cache::Cache;
 use ward_core::models::OutputFormat;
-use ward_core::report::{format_payload, format_workspace_payload, requires_findings};
+use ward_core::report::{
+    check_looked_up, format_payload, format_workspace_payload, missing_document,
+    missing_workspace_document, requires_findings,
+};
 use ward_core::review::Report;
 use ward_core::sanitize::terminal;
 use ward_core::sbom::bsi_compliance_warnings;
 
 use crate::cli::{LogArgs, ReportArgs};
 use crate::commands::{
-    apply_cdx_version, exit_with, is_signable, load_sign_key, no_findings_message, sign_payload,
+    apply_cdx_version, drops_signature, exit_with, is_signable, load_sign_key, sign_payload,
 };
 use crate::{guide, render};
 
@@ -22,7 +25,7 @@ pub fn run(args: ReportArgs, log: LogArgs) -> ExitCode {
         Ok(c) => c,
         Err(err) => return exit_with(2, Some(&err.to_string())),
     };
-    let report = match cache.last_scan() {
+    let mut report = match cache.last_scan() {
         Ok(Some(report)) => report,
         Ok(None) => return exit_with(2, Some("No cached scans. Run `ward scan .` first.")),
         Err(err) => return exit_with(2, Some(&err.to_string())),
@@ -50,28 +53,28 @@ pub fn run(args: ReportArgs, log: LogArgs) -> ExitCode {
         };
     }
 
-    let (findings, components, unverified, unread) = match &report {
-        Report::Single(scan) => (
-            scan.all_findings().count(),
-            scan.sbom.components.len(),
-            scan.unverified_components.len(),
-            scan.sbom.unread_inputs.len(),
-        ),
-        Report::Workspace(ws) => (
-            ws.all_findings().count(),
-            ws.summary.total_components,
-            ws.summary.total_unverified,
-            ws.all_unread_inputs().len(),
-        ),
+    if let Err(err) = check_looked_up(format, report.not_looked_up()) {
+        return exit_with(2, Some(&err.to_string()));
+    }
+    let missing = match &report {
+        Report::Single(scan) => missing_document(scan, format),
+        Report::Workspace(ws) => missing_workspace_document(ws, format),
     };
-    if requires_findings(format) && findings == 0 {
-        eprintln!(
-            "ward: {}.",
-            no_findings_message(format, components, unverified, unread)
-        );
-        return ExitCode::SUCCESS;
+    if let Some(reason) = missing {
+        if requires_findings(format) {
+            eprintln!("ward: {reason}.");
+            return ExitCode::SUCCESS;
+        }
+        // The last scan was incomplete.
+        return exit_with(2, Some(&format!("{reason}.")));
     }
 
+    if let Report::Single(scan) = &mut report
+        && format == OutputFormat::Cyclonedx
+        && drops_signature(&scan.sbom, args.sign.spec_version, sign_key.as_deref())
+    {
+        scan.sbom.raw.remove("signature");
+    }
     let payload = match &report {
         Report::Single(scan) => format_payload(scan, format),
         Report::Workspace(ws) => format_workspace_payload(ws, format),

@@ -8,11 +8,14 @@
 //! Statements replace earlier ones on the same vulnerability and PURL, in all files together. When
 //! their timestamps give no order, one that leaves the vulnerability open wins.
 //!
-//! A distribution advisory can cover several CVEs. A statement on one of them says nothing about
-//! the others, so such a finding stays until all its CVEs, or the advisory itself, are covered.
+//! An advisory can cover several CVEs, whether it lists them as upstream ones or as aliases. A
+//! statement on one of them says nothing about the others, so such a finding stays until all its CVEs,
+//! or the advisory itself, are covered.
 //!
 //! A finding can stand for several advisories. A statement on any of them counts for it, but one that
 //! names an advisory only as an alias of another CVE does not.
+
+pub mod decisions;
 
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
@@ -21,7 +24,6 @@ use jiff::Timestamp;
 use serde_json::Value;
 
 use crate::error::{Result, WardError};
-use crate::kev::extract_cves;
 use crate::models::{ScanResult, Triage, VulnMatch};
 use crate::providers::{match_cves, set_euvd_id};
 use crate::sbom::native::python::normalize_pypi_name;
@@ -200,12 +202,10 @@ fn keep_open_cves(m: &mut VulnMatch, open: &[String]) {
     }
 }
 
-/// The CVEs of a finding that are separate vulnerabilities. Those in `upstream` are, unlike
-/// aliases. Empty when there is only one.
+/// The CVEs of a finding that are separate vulnerabilities, each to be decided on its own. Aliases
+/// count too: an advisory about two CVEs lists both, and so does its twin on the other one. Empty when
+/// there is only one.
 pub(crate) fn separate_cves(m: &VulnMatch) -> Vec<String> {
-    if extract_cves(&m.upstream, None).is_empty() {
-        return Vec::new();
-    }
     let cves = match_cves(m);
     if cves.len() < 2 { Vec::new() } else { cves }
 }
@@ -254,7 +254,7 @@ fn norm_purl(purl: &str) -> String {
 }
 
 /// A normalized PURL without its version, which names every version of the package.
-fn without_version(purl: &str) -> &str {
+pub(crate) fn without_version(purl: &str) -> &str {
     let name = purl.rfind('/').map_or(0, |slash| slash + 1);
     match purl[name..].rfind('@') {
         Some(at) => &purl[..name + at],
@@ -446,13 +446,15 @@ impl VexInput {
         let cves = separate_cves(m);
         let lower_cves: HashSet<String> = cves.iter().map(|c| c.to_ascii_lowercase()).collect();
 
-        // Identifiers of the whole advisory. With several CVEs, the EUVD ID stands for one of them.
-        let own_ids: HashSet<String> = [&m.cve_id, &m.osv_id, &m.euvd_id]
-            .into_iter()
-            .flatten()
+        // Identifiers of the whole advisory. With several CVEs, an alias may stand for one of them.
+        let advisory = m.osv_id.as_ref().map(|id| id.to_ascii_lowercase());
+        let others = [&m.cve_id, &m.euvd_id].into_iter().flatten();
+        let own_ids: HashSet<String> = others
             .chain(&m.aliases)
+            .filter(|_| cves.is_empty())
             .map(|id| id.to_ascii_lowercase())
-            .filter(|id| cves.is_empty() || !(id.starts_with("euvd-") || lower_cves.contains(id)))
+            .chain(advisory.clone())
+            .filter(|id| !lower_cves.contains(id))
             .collect();
         // A statement on one CVE may list the advisory as an alias: what counts is its name, which
         // comes first. One on an advisory that is also about other CVEs has to name that of the match.
@@ -470,18 +472,37 @@ impl VexInput {
         let names_merged = |a: &Assertion| {
             a.ids.first().is_some_and(|name| merged.contains(name)) && names_no_other_cve(a)
         };
+        // The finding may not name the CVE yet.
+        let has_no_cve = cves.is_empty() && !own_ids.iter().any(|id| id.starts_with("cve-"));
         let names_all = |a: &Assertion| {
+            let name = a.ids.first();
+            let is_own = |id: &String| own_ids.contains(id);
             names_merged(a)
-                || a.ids.first().is_some_and(|name| own_ids.contains(name))
-                || a.ids.iter().any(|id| own_ids.contains(id))
+                || name.is_some_and(|name| {
+                    advisory.as_ref() == Some(name) && is_own(name) || has_no_cve && is_own(name)
+                })
+                || a.ids.iter().any(is_own)
                     && !a.ids.iter().any(|id| lower_cves.contains(id))
-                    && (m.merged_advisories.is_empty() || names_no_other_cve(a))
+                    && (names_no_other_cve(a) || has_no_cve && m.merged_advisories.is_empty())
+        };
+        // One that keeps the finding open counts for all its CVEs through any alias: only what closes
+        // a finding has to say which CVE it is about.
+        let aliases: HashSet<String> = [&m.euvd_id]
+            .into_iter()
+            .flatten()
+            .chain(&m.aliases)
+            .map(|id| id.to_ascii_lowercase())
+            .collect();
+        let keeps_open = |a: &Assertion| {
+            a.status != Status::NotAffected
+                && a.ids.iter().any(|id| aliases.contains(id))
+                && !a.ids.iter().any(|id| lower_cves.contains(id))
         };
         // Statements on the whole advisory, and those on single CVEs of it.
         let mut on_all: Vec<&'v Assertion> = Vec::new();
         let mut on_cve: HashMap<&str, Vec<&'v Assertion>> = HashMap::new();
         for statement in on(&purl).chain(any_version) {
-            if names_all(statement) {
+            if names_all(statement) || keeps_open(statement) {
                 on_all.push(statement);
                 continue;
             }
@@ -601,8 +622,8 @@ impl VexInput {
         for p in &mut ws.projects {
             suppressed += self.apply(&mut p.result);
         }
-        ws.summary.total_matches = ws.projects.iter().map(|p| p.result.matches.len()).sum();
-        ws.summary.total_kev_hits = ws.projects.iter().map(|p| p.result.kev_hits().len()).sum();
+        ws.summary
+            .count_findings(&ws.projects, ws.unread_inputs.len());
         suppressed
     }
 }

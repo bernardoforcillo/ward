@@ -8,7 +8,8 @@
     "licenses": [],
     "name": "anyio",
     "properties": {
-      "bsi:component:filename": "anyio-4.13.0-py3-none-any.whl"
+      "bsi:component:filename": "anyio-4.13.0-py3-none-any.whl",
+      "ward:dependency:scope": "runtime"
     },
     "purl": "pkg:pypi/anyio@4.13.0",
     "skipped_reason": null,
@@ -26,7 +27,8 @@
     "licenses": [],
     "name": "anysqlite",
     "properties": {
-      "bsi:component:filename": "anysqlite-0.0.5.tar.gz"
+      "bsi:component:filename": "anysqlite-0.0.5.tar.gz",
+      "ward:dependency:scope": "runtime"
     },
     "purl": "pkg:pypi/anysqlite@0.0.5",
     "skipped_reason": null,

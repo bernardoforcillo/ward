@@ -5,12 +5,12 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::models::{Completeness, Component, SbomEntity};
+use crate::models::{Completeness, Component, DependencyScope, SbomEntity};
 use crate::sbom::cyclonedx::component_ref;
 use crate::sbom::native::util::{
-    Known, VCS_URL_PROP, make_skipped_component, mark_private_registry, normalize_vcs_url,
-    parse_author_entity, public_vcs_url, record_archive, record_filename, record_platform_files,
-    toml_array_depth, without_userinfo,
+    Known, VCS_URL_PROP, derive_scopes, make_skipped_component, mark_private_registry,
+    normalize_vcs_url, parse_author_entity, public_vcs_url, record_archive, record_filename,
+    record_platform_files, toml_array_depth, without_userinfo,
 };
 use crate::sbom::native::{LockfileParser, ParsedLockfile, Roots};
 use crate::sbom::purl::normalize_purl;
@@ -226,38 +226,41 @@ fn read_requirement_include(
 /// Replace the `-r` placeholders that parsing `file` appended to `out` (from index `start`) with
 /// the requirements of the included files. Includes that cannot be read, or that lie outside
 /// `root`, stay in `out` as skipped components. The canonical paths of the files that were read
-/// are added to `read`.
+/// are added to `read`. Returns the positions in `out` of what comes from each included file.
 pub(crate) fn follow_requirement_includes(
     root: &Path,
     file: &Path,
     start: usize,
     out: &mut Vec<Component>,
     read: &mut HashSet<PathBuf>,
-) {
+) -> HashMap<PathBuf, HashSet<usize>> {
+    let mut origins: HashMap<PathBuf, HashSet<usize>> = HashMap::new();
     if !out[start..]
         .iter()
         .any(|c| c.properties.contains_key(INCLUDE_PROP))
     {
-        return;
+        return origins;
     }
     let (Ok(root), Ok(file)) = (fs::canonicalize(root), fs::canonicalize(file)) else {
-        return;
+        return origins;
     };
-    let dir = file.parent().unwrap_or(&root).to_path_buf();
     let mut queue: VecDeque<(PathBuf, Component)> =
-        out.drain(start..).map(|c| (dir.clone(), c)).collect();
-    let mut visited = HashSet::from([file]);
-    while let Some((dir, mut comp)) = queue.pop_front() {
+        out.drain(start..).map(|c| (file.clone(), c)).collect();
+    let mut visited = HashSet::from([file.clone()]);
+    while let Some((from, mut comp)) = queue.pop_front() {
+        let dir = from.parent().unwrap_or(&root);
         let Some(target) = comp.properties.get(INCLUDE_PROP) else {
+            if from != file {
+                origins.entry(from).or_default().insert(out.len());
+            }
             out.push(comp);
             continue;
         };
-        match read_requirement_include(&root, &dir, target) {
+        match read_requirement_include(&root, dir, target) {
             Ok((path, text)) => {
                 if visited.insert(path.clone()) {
-                    let dir = path.parent().unwrap_or(&root);
                     let included = RequirementsTxtParser.parse(&text);
-                    queue.extend(included.into_iter().map(|c| (dir.to_path_buf(), c)));
+                    queue.extend(included.into_iter().map(|c| (path.clone(), c)));
                 }
             }
             Err(why) => {
@@ -267,6 +270,7 @@ pub(crate) fn follow_requirement_includes(
         }
     }
     read.extend(visited);
+    origins
 }
 
 /// Whether `content` is running text, such as a help page called `requirements.txt`, and no
@@ -699,6 +703,57 @@ pub(super) fn locked_python_component(
     comp
 }
 
+/// The name of a needed package, and what the list that names it is for, if that is known.
+type Need = (String, Option<DependencyScope>);
+
+/// A table of a `uv.lock` with lists of dependencies.
+#[derive(Clone, Copy)]
+enum UvGroups {
+    /// The extras of a project.
+    Extras,
+    /// Dependency groups, of a project or of the workspace.
+    Groups,
+    /// The table about the whole workspace.
+    Manifest,
+}
+
+/// The use of what a dependency group of a Python project lists, if the name of the group says it. A
+/// lockfile states nothing else about it, and any other group, such as `prod`, can be deployed.
+pub(super) fn group_scope(name: &str) -> Option<DependencyScope> {
+    match normalize_pypi_name(name).as_str() {
+        "test" | "tests" | "testing" => Some(DependencyScope::Test),
+        "dev" | "devel" | "develop" | "development" | "lint" | "linting" | "format"
+        | "formatting" | "doc" | "docs" | "documentation" | "typing" | "types" | "type-check"
+        | "typecheck" | "mypy" | "coverage" | "pre-commit" => Some(DependencyScope::Development),
+        _ => None,
+    }
+}
+
+/// The use of a package that a line of its entry in a `poetry.lock` states: its groups, or its
+/// category up to Poetry 1.4.
+fn poetry_scope(line: &str) -> Option<DependencyScope> {
+    let (key, value) = line.split_once('=')?;
+    let value = value.trim();
+    let names: Vec<&str> = match key.trim() {
+        "category" => vec![value],
+        "groups" => {
+            let list = value.strip_prefix('[')?.strip_suffix(']')?;
+            list.split(',').map(str::trim).collect()
+        }
+        _ => return None,
+    };
+    let names: Option<Vec<&str>> = names
+        .into_iter()
+        .filter(|name| !name.is_empty())
+        .map(|name| name.strip_prefix('"')?.strip_suffix('"'))
+        .collect();
+    let scopes = names?.into_iter().map(|name| match name {
+        "main" => Some(DependencyScope::Runtime),
+        name => group_scope(name),
+    });
+    scopes.reduce(DependencyScope::merge)?
+}
+
 impl LockfileParser for PythonTomlLockParser {
     fn ecosystem(&self) -> &'static str {
         "pypi"
@@ -722,7 +777,7 @@ impl LockfileParser for PythonTomlLockParser {
     fn parse_graph(&self, content: &str, manifest: Option<&str>) -> ParsedLockfile {
         // uv lists the project itself, with a source on this disk.
         let mut members: Vec<String> = Vec::new();
-        let mut parsed: Vec<(Component, Vec<String>)> = Vec::new();
+        let mut parsed: Vec<(Component, Vec<Need>)> = Vec::new();
         let mut packages = LockedPackages::default();
         let mut in_package = false;
         let mut in_poetry_deps = false;
@@ -731,22 +786,33 @@ impl LockfileParser for PythonTomlLockParser {
         let mut name: Option<String> = None;
         let mut version: Option<String> = None;
         let mut files: Vec<LockedFile> = Vec::new();
-        let mut deps: Vec<String> = Vec::new();
+        // Each with what the list of a uv project that names it is for.
+        let mut deps: Vec<Need> = Vec::new();
+        // What Poetry says the package is used for, before the first table of its entry.
+        let mut stated: Option<DependencyScope> = None;
+        let mut in_header = false;
         let mut in_poetry_source = false;
         let mut source: Option<(String, String)> = None;
 
-        let mut in_uv_groups = false;
+        let mut uv_groups: Option<UvGroups> = None;
+        // Open brackets of the list of a group, and what the group is for, unless it lists no dependencies.
+        let mut uv_group_depth = 0;
+        let mut uv_group: Option<Option<DependencyScope>> = None;
+        // What uv names for the workspace instead of a project, such as the groups of its root.
+        let mut workspace_deps: Vec<Need> = Vec::new();
         // Names some package needs only for an extra.
         let mut optional: HashSet<String> = HashSet::new();
 
-        let mut flush = |parsed: &mut Vec<(Component, Vec<String>)>,
+        let mut flush = |parsed: &mut Vec<(Component, Vec<Need>)>,
                          packages: &mut LockedPackages,
                          name: &mut Option<String>,
                          version: &mut Option<String>,
                          files: &mut Vec<LockedFile>,
-                         deps: &mut Vec<String>,
+                         deps: &mut Vec<Need>,
+                         stated: &mut Option<DependencyScope>,
                          source: &mut Option<(String, String)>| {
             let source = source.take();
+            let stated = stated.take();
             let files = std::mem::take(files);
             let is_member = source
                 .as_ref()
@@ -754,7 +820,8 @@ impl LockfileParser for PythonTomlLockParser {
             let version = version.take();
             // uv leaves out the version of a project that computes it when it is built.
             if let Some(n) = name.take().filter(|_| version.is_some() || is_member) {
-                let comp = locked_python_component(&n, version.as_deref(), &files, source);
+                let mut comp = locked_python_component(&n, version.as_deref(), &files, source);
+                comp.set_dependency_scope(stated);
                 if is_member {
                     members.push(component_ref(&comp));
                 }
@@ -775,21 +842,24 @@ impl LockfileParser for PythonTomlLockParser {
                     &mut version,
                     &mut files,
                     &mut deps,
+                    &mut stated,
                     &mut source,
                 );
                 in_package = true;
+                in_header = true;
                 in_poetry_source = false;
-                in_uv_groups = false;
+                uv_groups = None;
                 in_poetry_deps = false;
                 uv_deps_depth = 0;
                 continue;
             }
             in_poetry_source &= !line.starts_with('[');
+            in_header &= !line.starts_with('[');
             if line == "[package.source]" {
                 in_poetry_source = in_package;
             }
             if line == "[package.dependencies]" {
-                in_uv_groups = false;
+                uv_groups = None;
                 in_poetry_deps = in_package;
                 uv_deps_depth = 0;
                 continue;
@@ -803,6 +873,7 @@ impl LockfileParser for PythonTomlLockParser {
                         &mut version,
                         &mut files,
                         &mut deps,
+                        &mut stated,
                         &mut source,
                     );
                     in_package = false;
@@ -810,16 +881,36 @@ impl LockfileParser for PythonTomlLockParser {
                 in_poetry_deps = false;
                 uv_deps_depth = 0;
                 // uv keeps extras and development groups apart from `dependencies`.
-                in_uv_groups = in_package
-                    && matches!(
-                        line,
-                        "[package.optional-dependencies]" | "[package.dev-dependencies]"
-                    );
+                uv_groups = match line {
+                    "[package.optional-dependencies]" if in_package => Some(UvGroups::Extras),
+                    "[package.dev-dependencies]" if in_package => Some(UvGroups::Groups),
+                    "[manifest.dependency-groups]" => Some(UvGroups::Groups),
+                    "[manifest]" => Some(UvGroups::Manifest),
+                    _ => None,
+                };
+                uv_group_depth = 0;
                 continue;
             }
-            if in_uv_groups {
-                for dep_name in extract_uv_inline_dep_names(line) {
-                    deps.push(dep_name);
+            if let Some(kind) = uv_groups {
+                if uv_group_depth == 0 {
+                    let key = line.split_once('=').map_or("", |(key, _)| key);
+                    let key = key.trim().trim_matches(['"', '\'']);
+                    uv_group = match kind {
+                        UvGroups::Extras => Some(Some(DependencyScope::Runtime)),
+                        UvGroups::Groups => Some(group_scope(key)),
+                        // The other lists of the table are constraints and the like.
+                        UvGroups::Manifest => (key == "requirements").then_some(None),
+                    };
+                }
+                uv_group_depth = toml_array_depth(line, uv_group_depth);
+                if let Some(scope) = uv_group {
+                    let list = if in_package {
+                        &mut deps
+                    } else {
+                        &mut workspace_deps
+                    };
+                    let names = extract_uv_inline_dep_names(line).into_iter();
+                    list.extend(names.map(|name| (name, scope)));
                 }
                 continue;
             }
@@ -847,21 +938,21 @@ impl LockfileParser for PythonTomlLockParser {
                     // Several constraints for one name continue on lines that start with `{`.
                     let is_name = dep_name.starts_with(|c: char| c.is_ascii_alphanumeric());
                     if is_name && dep_name != "python" {
-                        deps.push(dep_name);
+                        deps.push((dep_name, Some(DependencyScope::Runtime)));
                     }
                 }
                 continue;
             }
             if uv_deps_depth > 0 {
                 for dep_name in extract_uv_inline_dep_names(line) {
-                    deps.push(dep_name);
+                    deps.push((dep_name, Some(DependencyScope::Runtime)));
                 }
                 uv_deps_depth = toml_array_depth(line, uv_deps_depth);
                 continue;
             }
             if line.starts_with("dependencies") && line.contains('[') {
                 for dep_name in extract_uv_inline_dep_names(line) {
-                    deps.push(dep_name);
+                    deps.push((dep_name, Some(DependencyScope::Runtime)));
                 }
                 uv_deps_depth = toml_array_depth(line, 0);
             } else if line.starts_with("source = {") && source.is_none() {
@@ -870,6 +961,8 @@ impl LockfileParser for PythonTomlLockParser {
                 name = parse_quoted_value(line);
             } else if line.starts_with("version") && version.is_none() {
                 version = parse_quoted_value(line);
+            } else if in_header && stated.is_none() && line.starts_with(['g', 'c']) {
+                stated = poetry_scope(line);
             } else if line.contains("hash = \"") || line.contains("sha256:") {
                 files.push(LockedFile {
                     archive: locked_archive(line),
@@ -884,23 +977,41 @@ impl LockfileParser for PythonTomlLockParser {
             &mut version,
             &mut files,
             &mut deps,
+            &mut stated,
             &mut source,
         );
 
         let mut incomplete = BTreeSet::new();
         let mut out = Vec::with_capacity(parsed.len());
+        let mut seeds = Vec::new();
+        let is_limited = |scope: Option<DependencyScope>| {
+            scope.is_some_and(|scope| scope != DependencyScope::Runtime)
+        };
+        // Whether something that is not only for development could not be found.
+        let mut is_missing = false;
+        for (dep, scope) in workspace_deps {
+            match packages.resolve(&dep) {
+                Some(target) => seeds.push((target.to_string(), scope)),
+                None => is_missing |= !is_limited(scope),
+            }
+        }
         for (mut comp, dep_names) in parsed {
             let self_ref = component_ref(&comp);
+            let is_member = members.contains(&self_ref);
             let mut known = Known::default();
-            for dep in dep_names {
+            for (dep, scope) in dep_names {
                 match packages.resolve(&dep) {
                     Some(target) if target != self_ref => {
+                        if is_member {
+                            seeds.push((target.to_string(), scope));
+                        }
                         known.push(&mut comp.dependencies, target.to_string());
                     }
                     Some(_) => {}
                     None if optional.contains(&dep)
                         && !packages.0.contains_key(&normalize_pypi_name(&dep)) => {}
                     None => {
+                        is_missing |= is_member && !is_limited(scope);
                         incomplete.insert(self_ref.clone());
                     }
                 }
@@ -908,6 +1019,14 @@ impl LockfileParser for PythonTomlLockParser {
             out.push(comp);
         }
 
+        if !members.is_empty() && !is_missing {
+            derive_scopes(
+                &mut out,
+                &seeds,
+                &members.iter().cloned().collect(),
+                &incomplete,
+            );
+        }
         let roots = if members.is_empty() {
             manifest.and_then(pyproject_direct_names).map(|names| {
                 let mut roots = Roots::default();

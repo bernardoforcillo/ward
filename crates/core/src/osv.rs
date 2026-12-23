@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use jiff::Timestamp;
 use serde_json::{Value, json};
@@ -132,9 +133,48 @@ enum Record {
     Failed,
 }
 
-fn fetch_record(agent: &ureq::Agent, id: &str) -> Record {
+/// Remembers during a scan that OSV cannot be reached, so that not every project and every batch
+/// waits for the timeouts of its own requests.
+#[derive(Debug, Default)]
+pub(crate) struct Connection {
+    /// How many requests got an answer. An error status is one, too.
+    answers: AtomicUsize,
+    is_lost: AtomicBool,
+}
+
+impl Connection {
+    /// Send `request` with retries. When all of them fail to reach OSV, and no other request got an
+    /// answer in the meantime, this and every later one fails without another attempt.
+    fn send<T>(
+        &self,
+        mut request: impl FnMut() -> std::result::Result<T, ureq::Error>,
+    ) -> std::result::Result<T, ureq::Error> {
+        let before = self.answers.load(Ordering::Relaxed);
+        let answer = http::with_retry(|| {
+            if self.is_lost.load(Ordering::Relaxed) {
+                let text = "OSV could not be reached before, so it was not asked again";
+                return Err(ureq::Error::Other(text.into()));
+            }
+            request()
+        });
+        match &answer {
+            Ok(_) | Err(ureq::Error::StatusCode(_)) => {
+                self.answers.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(err) if http::is_transient(err) => {
+                if self.answers.load(Ordering::Relaxed) == before {
+                    self.is_lost.store(true, Ordering::Relaxed);
+                }
+            }
+            Err(_) => {}
+        }
+        answer
+    }
+}
+
+fn fetch_record(osv: &Connection, agent: &ureq::Agent, id: &str) -> Record {
     let url = format!("{OSV_VULN}/{id}");
-    match http::with_retry(|| agent.get(&url).call()) {
+    match osv.send(|| agent.get(&url).call()) {
         Ok(mut answer) => match answer.body_mut().read_json::<Value>() {
             Ok(record) if record.is_object() => Record::Found(record),
             _ => Record::Failed,
@@ -145,12 +185,12 @@ fn fetch_record(agent: &ureq::Agent, id: &str) -> Record {
 }
 
 /// Fetch advisory details in parallel, with retry. `None` for those that could not be fetched.
-fn fetch_details(ids: &[String]) -> Vec<Option<Value>> {
+fn fetch_details(osv: &Connection, ids: &[String]) -> Vec<Option<Value>> {
     if ids.is_empty() {
         return Vec::new();
     }
     let agent = http::build_agent(HTTP_TIMEOUT);
-    http::parallel_map(ids, |vid| match fetch_record(&agent, vid) {
+    http::parallel_map(ids, |vid| match fetch_record(osv, &agent, vid) {
         Record::Found(record) => Some(record),
         Record::Missing | Record::Failed => None,
     })
@@ -165,10 +205,14 @@ fn has_unrated_advisory(m: &VulnMatch) -> bool {
 /// Give the findings with an unrated advisory the severity of the OSV records of their CVEs, unless
 /// theirs is higher, and return a warning when some of those could not be fetched. A CVE without a
 /// rated record leaves a finding as it is.
-pub(crate) fn rate_unscored(matches: &mut [VulnMatch], cache: &Cache) -> Result<Vec<String>> {
+pub(crate) fn rate_unscored(
+    matches: &mut [VulnMatch],
+    cache: &Cache,
+    osv: &Connection,
+) -> Result<Vec<String>> {
     rate_unscored_with(matches, cache, |ids| {
         let agent = http::build_agent(HTTP_TIMEOUT);
-        http::parallel_map(ids, |id| fetch_record(&agent, id))
+        http::parallel_map(ids, |id| fetch_record(osv, &agent, id))
     })
 }
 
@@ -345,13 +389,16 @@ impl From<String> for QueryError {
 type Answer = std::result::Result<Value, QueryError>;
 
 /// Send one `querybatch` request and return its JSON body, or a description of the failure.
-fn post_querybatch(agent: &ureq::Agent, payload: &Value) -> Answer {
-    let mut answer =
-        http::with_retry(|| agent.post(OSV_QUERYBATCH).send_json(payload)).map_err(|err| {
-            QueryError {
-                reason: format!("request failed: {err}"),
-                is_rejected: matches!(err, ureq::Error::StatusCode(400)),
-            }
+fn post_querybatch(osv: &Connection, agent: &ureq::Agent, payload: &Value) -> Answer {
+    let mut answer = osv
+        .send(|| agent.post(OSV_QUERYBATCH).send_json(payload))
+        .map_err(|err| QueryError {
+            reason: match &err {
+                // Its own text, without the name of the variant.
+                ureq::Error::Other(why) => format!("request failed: {why}"),
+                err => format!("request failed: {err}"),
+            },
+            is_rejected: matches!(err, ureq::Error::StatusCode(400)),
         })?;
     let body = answer.body_mut().read_json();
     body.map_err(|err| format!("returned unreadable JSON: {err}").into())
@@ -493,9 +540,18 @@ fn query_chunk<'a>(chunk: &[&'a String], post: impl Fn(&Value) -> Answer) -> Chu
 /// failures are explicitly reported in [`OsvBatchResult::unverified_purls`] instead of being
 /// treated as clean.
 pub fn query_batch(purls: &[String], cache: &Cache) -> Result<OsvBatchResult> {
+    query_batch_over(purls, cache, &Connection::default())
+}
+
+/// [`query_batch`] over the connection that the lookups of a scan share.
+pub(crate) fn query_batch_over(
+    purls: &[String],
+    cache: &Cache,
+    osv: &Connection,
+) -> Result<OsvBatchResult> {
     let agent = http::build_agent(HTTP_TIMEOUT);
-    let post = |payload: &Value| post_querybatch(&agent, payload);
-    query_batch_with(purls, cache, post, fetch_details)
+    let post = |payload: &Value| post_querybatch(osv, &agent, payload);
+    query_batch_with(purls, cache, post, |ids| fetch_details(osv, ids))
 }
 
 /// [`query_batch`] with the `querybatch` and the detail requests as parameters.
@@ -658,6 +714,43 @@ pub fn ping() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn osv_is_not_asked_again_once_it_cannot_be_reached() {
+        let osv = Connection::default();
+        let calls = std::cell::Cell::new(0);
+        let fail = |err: fn() -> ureq::Error| {
+            calls.set(0);
+            let answer: std::result::Result<(), _> = osv.send(|| {
+                calls.set(calls.get() + 1);
+                Err(err())
+            });
+            answer.expect_err("no answer").to_string()
+        };
+        // An answer, even a refusal, shows that OSV can be reached.
+        fail(|| ureq::Error::StatusCode(400));
+        assert_eq!(calls.get(), 1);
+        fail(|| ureq::Error::StatusCode(404));
+        assert_eq!(calls.get(), 1);
+        fail(|| ureq::Error::ConnectionFailed);
+        assert_eq!(calls.get(), http::MAX_ATTEMPTS);
+        let reason = fail(|| ureq::Error::ConnectionFailed);
+        assert_eq!(calls.get(), 0);
+        assert!(reason.contains("was not asked again"), "{reason}");
+    }
+
+    #[test]
+    fn one_lost_request_among_answered_ones_does_not_end_the_lookup() {
+        let osv = Connection::default();
+        let answer: std::result::Result<(), _> = osv.send(|| {
+            // Another worker gets its answer meanwhile.
+            osv.send(|| Ok(())).expect("answer");
+            Err(ureq::Error::ConnectionFailed)
+        });
+        assert!(answer.is_err());
+        assert!(osv.send(|| Ok(())).is_ok());
+    }
+
     use std::sync::Mutex;
 
     fn open_cache() -> (tempfile::TempDir, Cache) {

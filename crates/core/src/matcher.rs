@@ -9,7 +9,9 @@ use serde_json::Value;
 use crate::fixes::fixed_versions;
 use crate::kev::extract_cves;
 use crate::merge::merge_same_problem;
-use crate::models::{Component, CveStatus, DistributorRating, KevEntry, VulnMatch};
+use crate::models::{
+    Component, CveStatus, DependencyScope, DistributorRating, KevEntry, VulnMatch,
+};
 use crate::rpm_advisory::InstalledRpms;
 
 fn normalize_severity_label(raw: &str) -> Option<String> {
@@ -233,6 +235,17 @@ pub fn merge_matches<V: Borrow<Value>>(
     let mut matches = Vec::new();
     let mut seen: HashSet<&str> = HashSet::new();
     let rpms = InstalledRpms::new(components);
+    // An SBOM can list a package several times.
+    let mut scopes: HashMap<&str, Option<DependencyScope>> = HashMap::new();
+    for component in components {
+        let scope = component.dependency_scope();
+        if let Some(purl) = &component.purl {
+            scopes
+                .entry(purl)
+                .and_modify(|known| *known = DependencyScope::merge(*known, scope))
+                .or_insert(scope);
+        }
+    }
 
     for component in components {
         let Some(purl) = &component.purl else {
@@ -323,6 +336,7 @@ pub fn merge_matches<V: Borrow<Value>>(
                 purl: purl.clone(),
                 component_name: Some(component.name.clone()),
                 component_version: component.version.clone(),
+                dependency_scope: scopes.get(purl.as_str()).copied().flatten(),
                 osv_id: if osv_id.is_empty() {
                     None
                 } else {

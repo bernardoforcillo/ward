@@ -7,7 +7,7 @@ use jiff::Timestamp;
 use crate::distribution::Handover;
 use crate::error::Result;
 use crate::matcher;
-use crate::models::{Component, SbomDocument, ScanResult};
+use crate::models::{Component, NOT_LOOKED_UP, SbomDocument, ScanResult};
 use crate::providers::{
     AdvisoryBatchResult, AdvisoryProvider, MatchEnricher, SbomProvider, ThreatIntelProvider,
 };
@@ -132,6 +132,31 @@ fn causes(skipped: &[&Component]) -> String {
         .map(|(cause, names)| format!("{cause}: {}", list_files(&names)))
         .collect();
     causes.join("; ")
+}
+
+/// Take only the inventory of `target`: no vulnerability data is asked for.
+///
+/// Every component with a PURL counts as unverified, so that also a reader that does not know
+/// [`SbomDocument::not_looked_up`] cannot take the result for a clean one.
+pub fn inventory(sbom: &dyn SbomProvider, target: &str) -> Result<ScanResult> {
+    let mut document = sbom.load_sbom(target)?;
+    document.not_looked_up = true;
+    let mut warnings = vec![NOT_LOOKED_UP.to_string()];
+    warnings.append(&mut document.warnings);
+    let components = document.components.iter().cloned();
+    let (unverified_components, others): (Vec<_>, Vec<_>) =
+        components.partition(|c| c.purl.is_some());
+    Ok(ScanResult {
+        target: target.to_string(),
+        scanned_at: Timestamp::now(),
+        sbom: document,
+        matches: Vec::new(),
+        triaged: Vec::new(),
+        skipped_components: others.into_iter().filter(|c| !is_own_package(c)).collect(),
+        unverified_components,
+        warnings,
+        kev_catalog: None,
+    })
 }
 
 /// Composable dependency vulnerability scanning pipeline.

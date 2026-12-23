@@ -1,5 +1,5 @@
 //! Offline comparison of Ward JSON scans. Keep project identity in monorepos.
-use crate::models::{Component, CveStatus, ScanResult, VulnMatch};
+use crate::models::{Component, Coverage, CveStatus, ScanResult, VulnMatch};
 use crate::providers::match_cves;
 use crate::sbom::native::python::normalize_pypi_name;
 use crate::sbom::purl::comparable_purl;
@@ -31,6 +31,22 @@ impl Report {
         match self {
             Self::Single(scan) => scan.scanned_at,
             Self::Workspace(ws) => ws.scanned_at,
+        }
+    }
+
+    /// Whether the scan only took the inventory (`--sbom-only`).
+    pub fn not_looked_up(&self) -> bool {
+        match self {
+            Self::Single(scan) => scan.sbom.not_looked_up,
+            Self::Workspace(ws) => ws.not_looked_up(),
+        }
+    }
+
+    /// What the scan checked, and what not.
+    pub fn coverage(&self) -> Coverage {
+        match self {
+            Self::Single(scan) => scan.coverage(),
+            Self::Workspace(ws) => ws.coverage(),
         }
     }
 }
@@ -172,6 +188,73 @@ impl<'a> ById<'a> {
     }
 }
 
+/// The packages of a project that have no answer. A finding of theirs that is missing now says nothing.
+#[derive(Default)]
+struct Unchecked<'a> {
+    /// Project and package without a version, for components that were looked up and answered.
+    answered: BTreeSet<(&'a str, String)>,
+    /// The same with the version.
+    versions: BTreeSet<(&'a str, String)>,
+    /// The same for components without an answer.
+    packages: BTreeSet<(&'a str, String)>,
+    /// Project and lowercase name of components without a PURL.
+    names: BTreeSet<(&'a str, String)>,
+}
+
+/// The normalized PURL without version and qualifiers, which names every version of a package.
+fn any_version(purl: &str) -> String {
+    let purl = comparable_purl(purl);
+    let path = purl.split(['?', '#']).next().unwrap_or_default();
+    crate::vexfile::without_version(path).to_string()
+}
+
+impl<'a> Unchecked<'a> {
+    fn add(&mut self, project: &'a str, scan: &'a ScanResult) {
+        let skipped = scan.skipped_components.iter();
+        let skipped = skipped.filter(|c| !c.is_looked_up_in_part());
+        let mut purls = BTreeSet::new();
+        for c in scan.unverified_components.iter().chain(skipped) {
+            if let Some(purl) = &c.purl {
+                purls.insert(purl.as_str());
+                self.packages.insert((project, any_version(purl)));
+            } else {
+                self.names.insert((project, c.name.to_lowercase()));
+            }
+        }
+        for purl in scan
+            .sbom
+            .components
+            .iter()
+            .filter_map(|c| c.purl.as_deref())
+        {
+            if !purls.contains(purl) {
+                self.answered.insert((project, any_version(purl)));
+                self.versions.insert((project, comparable_purl(purl)));
+            }
+        }
+    }
+
+    /// Whether `m`, a finding of the baseline, was not looked for again. `coverage` is that of the
+    /// current scan.
+    fn has(&self, project: &'a str, m: &VulnMatch, coverage: &Coverage, unread_rpm: bool) -> bool {
+        let package = (project, any_version(&m.purl));
+        if coverage.not_looked_up || self.packages.contains(&package) {
+            return true;
+        }
+        // Another version says that the package was updated only when no file is missing.
+        let unread = coverage.unread > 0 || unread_rpm && m.purl.starts_with("pkg:rpm/");
+        if self.versions.contains(&(project, comparable_purl(&m.purl)))
+            || !unread && self.answered.contains(&package)
+        {
+            return false;
+        }
+        // The package is gone, or in something that could not be read.
+        let name = m.component_name.as_deref();
+        let name = name.or(package.1.rsplit('/').next()).unwrap_or_default();
+        unread || self.names.contains(&(project, name.to_lowercase()))
+    }
+}
+
 #[derive(Default)]
 struct Index<'a> {
     components: BTreeSet<Identity<'a>>,
@@ -183,14 +266,17 @@ struct Index<'a> {
     found: ById<'a>,
     triaged: Vec<(Identity<'a>, &'a VulnMatch)>,
     skipped: usize,
-    unverified: usize,
     warnings: usize,
+    coverage: Coverage,
+    unchecked: Unchecked<'a>,
+    unread_rpm: bool,
 }
 impl<'a> Index<'a> {
     fn add(&mut self, project: &'a str, scan: &'a ScanResult) {
         self.skipped += scan.skipped_components.len();
-        self.unverified += scan.unverified_components.len() + scan.sbom.unread_inputs.len();
         self.warnings += scan.warnings.len();
+        self.unread_rpm |= !scan.sbom.unread_rpm_databases.is_empty();
+        self.unchecked.add(project, scan);
         for c in &scan.sbom.components {
             let id = c.purl.as_deref().unwrap_or(&c.name);
             let package = package(c);
@@ -214,11 +300,13 @@ impl<'a> Index<'a> {
             .extend(scan.triaged.iter().map(|m| (key(m), m)));
     }
     fn from_report(report: &'a Report) -> Self {
-        let mut index = Self::default();
+        let mut index = Self {
+            coverage: report.coverage(),
+            ..Self::default()
+        };
         match report {
             Report::Single(scan) => index.add(".", scan),
             Report::Workspace(ws) => {
-                index.unverified += ws.unread_inputs.len();
                 index.warnings += ws.warnings.len();
                 for p in &ws.projects {
                     index.add(&p.relative_path, &p.result);
@@ -303,10 +391,35 @@ fn newly_exploited<'a>(
 pub struct Review<'a> {
     /// Unique project/component/version combinations.
     pub components: usize,
-    /// Current open findings.
-    pub findings: usize,
-    /// Current open findings that are exploited.
-    pub exploited: usize,
+    /// Whether the current scan only took the inventory (`--sbom-only`).
+    pub not_looked_up: bool,
+    /// Whether the baseline scan only took the inventory. Every current finding counts as new then.
+    pub baseline_not_looked_up: bool,
+    /// Whether the current scan had no CISA KEV catalog, so that exploited findings can be missing.
+    pub kev_unavailable: bool,
+    /// Whether the baseline scan had none. A finding can be listed as newly exploited then, although
+    /// it was exploited before.
+    pub baseline_kev_unavailable: bool,
+    /// Whether the catalog of the current scan was too old to rely on, with the same effect as none.
+    pub kev_outdated: bool,
+    /// Whether that of the baseline scan was.
+    pub baseline_kev_outdated: bool,
+    /// When the catalog of the current scan was downloaded.
+    pub kev_fetched_at: Option<jiff::Timestamp>,
+    /// When that of the baseline scan was.
+    pub baseline_kev_fetched_at: Option<jiff::Timestamp>,
+    /// Whether the current scan asked for its components, but got an answer for none.
+    pub nothing_answered: bool,
+    /// Whether the current scan had no component that could be looked up.
+    pub nothing_to_check: bool,
+    /// Which RPM packages the current scan did not check.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unchecked_rpm: Option<String>,
+    /// Current open findings. `None` when there is none, but not everything was looked up.
+    pub findings: Option<usize>,
+    /// Current open findings that are exploited. `None` when there is none, but not everything was
+    /// looked up or there was no current CISA KEV catalog to compare with.
+    pub exploited: Option<usize>,
     /// Components without a usable package identity.
     pub skipped: usize,
     /// Components whose verification failed.
@@ -321,7 +434,8 @@ pub struct Review<'a> {
     pub compared: bool,
     /// Components absent from baseline, when comparing.
     pub added_components: Option<usize>,
-    /// Components absent from current, when comparing.
+    /// Components absent from current, when comparing. `None` also when some are, but the current scan
+    /// could not read everything.
     pub removed_components: Option<usize>,
     /// New project, package and license associations.
     pub added_licenses: Vec<Key<'a>>,
@@ -333,9 +447,90 @@ pub struct Review<'a> {
     pub changes: Vec<Finding<'a>>,
     /// No longer observed. This alone does not establish remediation.
     pub removed: Vec<Finding<'a>>,
+    /// Findings of the baseline that the current scan does not have because it did not check their
+    /// packages. They are not in [`Self::removed`].
+    pub not_checked_again: usize,
     /// Current findings an applied VEX statement rules out, one for each CVE. They count neither as
     /// findings nor as removed.
     pub triaged: Vec<Finding<'a>>,
+    #[serde(skip)]
+    coverage: Coverage,
+    /// Of the baseline, if there is one.
+    #[serde(skip)]
+    baseline: Option<Coverage>,
+}
+
+/// A list of findings in a [`Review`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum View {
+    /// All open findings of the current scan.
+    Current,
+    /// [`Review::changes`].
+    Changes,
+    /// [`Review::newly_exploited`].
+    NewlyExploited,
+    /// [`Review::removed`].
+    Removed,
+    /// [`Review::triaged`].
+    Triaged,
+}
+
+/// How many entries the lists of a [`Review`] have. `None` for an empty list that only is empty
+/// because nobody looked or there is no baseline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Totals {
+    /// Of [`Review::newly_exploited`].
+    pub newly_exploited: Option<usize>,
+    /// Of [`Review::changes`].
+    pub changes: Option<usize>,
+    /// Of [`Review::removed`].
+    pub removed: Option<usize>,
+    /// Of [`Review::triaged`].
+    pub triaged: Option<usize>,
+    /// Of [`Review::added_licenses`]. `None` without a baseline.
+    pub added_licenses: Option<usize>,
+}
+
+impl Review<'_> {
+    /// The numbers of entries, without calling an unknown one zero.
+    pub fn totals(&self) -> Totals {
+        let total = |view, rows: &[Finding<'_>]| self.total(view, rows.len(), false);
+        Totals {
+            newly_exploited: total(View::NewlyExploited, &self.newly_exploited),
+            changes: total(View::Changes, &self.changes),
+            removed: total(View::Removed, &self.removed),
+            triaged: total(View::Triaged, &self.triaged),
+            added_licenses: self.compared.then_some(self.added_licenses.len()),
+        }
+    }
+
+    /// The number of entries of `view`, of which `count` are left after filtering, or `None` when a zero
+    /// would only mean that something was not checked or not compared.
+    pub fn total(&self, view: View, count: usize, exploited_only: bool) -> Option<usize> {
+        let coverage = &self.coverage;
+        match (view, &self.baseline) {
+            (View::NewlyExploited | View::Removed, None) => None,
+            (View::NewlyExploited, Some(_)) => coverage.exploited(count),
+            (View::Removed, Some(baseline)) => {
+                let known = coverage.is_complete()
+                    && baseline.is_complete()
+                    && self.not_checked_again == 0
+                    && (!exploited_only || baseline.has_current_kev());
+                (known || count > 0).then_some(count)
+            }
+            _ if exploited_only => coverage.exploited(count),
+            _ => coverage.findings(count),
+        }
+    }
+
+    /// Whether a finding of `view` is in the CISA KEV catalog, or `None` when it is not marked and the
+    /// scan that found it had no current catalog.
+    pub fn in_kev(&self, view: View, m: &VulnMatch) -> Option<bool> {
+        match (view, &self.baseline) {
+            (View::Removed, Some(baseline)) => baseline.in_kev(m),
+            _ => self.coverage.in_kev(m),
+        }
+    }
 }
 
 /// Compare by project, versioned PURL in its normalized spelling and OSV identifier (falling back to
@@ -362,29 +557,48 @@ pub fn review<'a>(current: &'a Report, base: Option<&'a Report>) -> Review<'a> {
             })
         })
         .collect();
-    let removed = old
+    let (not_checked_again, removed): (Vec<_>, Vec<_>) = old
         .matches
         .iter()
         .filter(|(key, m)| !now.found.covers(key, m))
         .map(|(key, m)| Finding::new(key, m))
-        .collect();
+        .partition(|row| {
+            let (coverage, unread_rpm) = (&now.coverage, now.unread_rpm);
+            now.unchecked
+                .has(row.project, row.finding, coverage, unread_rpm)
+        });
     let triaged = now
         .triaged
         .iter()
         .map(|(key, m)| Finding::new(key, m))
         .collect();
+    let exploited = now.matches.values().filter(|m| m.is_exploited()).count();
+    let removed_components = old.components.difference(&now.components).count();
     Review {
         components: now.components.len(),
-        findings: now.matches.len(),
-        exploited: now.matches.values().filter(|m| m.is_exploited()).count(),
+        not_looked_up: now.coverage.not_looked_up,
+        baseline_not_looked_up: old.coverage.not_looked_up,
+        kev_unavailable: now.coverage.kev_unavailable,
+        baseline_kev_unavailable: old.coverage.kev_unavailable,
+        kev_outdated: now.coverage.kev_outdated,
+        baseline_kev_outdated: old.coverage.kev_outdated,
+        kev_fetched_at: now.coverage.kev_fetched_at,
+        baseline_kev_fetched_at: old.coverage.kev_fetched_at,
+        nothing_answered: now.coverage.nothing_answered(),
+        nothing_to_check: now.coverage.nothing_to_check(),
+        unchecked_rpm: now.coverage.rpm.clone(),
+        findings: now.coverage.findings(now.matches.len()),
+        exploited: now.coverage.exploited(exploited),
         skipped: now.skipped,
-        unverified: now.unverified,
+        unverified: now.coverage.unverified + now.coverage.unread,
         warnings: now.warnings,
-        baseline_unverified: old.unverified,
+        baseline_unverified: old.coverage.unverified + old.coverage.unread,
         baseline_skipped: old.skipped,
         compared: base.is_some(),
         added_components: base.map(|_| now.components.difference(&old.components).count()),
-        removed_components: base.map(|_| old.components.difference(&now.components).count()),
+        removed_components: (base.is_some()
+            && (removed_components == 0 || now.coverage.unread == 0))
+            .then_some(removed_components),
         added_licenses: if base.is_some() {
             let added = now.licenses.iter();
             added
@@ -397,7 +611,10 @@ pub fn review<'a>(current: &'a Report, base: Option<&'a Report>) -> Review<'a> {
         newly_exploited,
         changes,
         removed,
+        not_checked_again: not_checked_again.len(),
         triaged,
+        baseline: base.map(|_| old.coverage),
+        coverage: now.coverage,
     }
 }
 
@@ -458,7 +675,7 @@ mod tests {
         .expect("report");
         for base in [&open, &empty, &triaged] {
             let review = review(&triaged, Some(base));
-            assert_eq!((review.findings, review.exploited), (0, 0));
+            assert_eq!((review.findings, review.exploited), (Some(0), Some(0)));
             assert!(review.changes.is_empty() && review.newly_exploited.is_empty());
             assert!(review.removed.is_empty());
             assert_eq!(review.triaged.len(), 1);
@@ -647,5 +864,85 @@ mod tests {
         let mut two = row("DEBIAN-CVE-2024-2", &["CVE-2024-2"], &["DSA-1"]);
         two["in_kev"] = json!(true);
         assert_eq!(counts(json!([two]), json!([dsa])), (0, 1, 1));
+    }
+
+    /// A scan of `pkg:npm/a@1.0.0` that has the finding or not, with more fields.
+    fn scan(found: bool, more: Value) -> Report {
+        let purl = "pkg:npm/a@1.0.0";
+        let mut scan = json!({
+            "target": ".", "scanned_at": "2026-01-01T00:00:00Z",
+            "sbom": {"components": [{"name": "a", "version": "1.0.0", "purl": purl}]},
+            "matches": if found { json!([{"purl": purl, "osv_id": "OSV-1"}]) } else { json!([]) },
+        });
+        for (key, value) in more.as_object().expect("object") {
+            scan[key] = value.clone();
+        }
+        serde_json::from_value(scan).expect("scan")
+    }
+
+    #[test]
+    fn what_was_not_checked_is_neither_clean_nor_removed() {
+        let base = scan(true, json!({}));
+        let gone = scan(false, json!({}));
+        let row = |version: &str| {
+            let purl = format!("pkg:npm/a@{version}");
+            json!([{"name": "a", "version": version, "purl": purl}])
+        };
+        let checked = review(&gone, Some(&base));
+        assert_eq!(checked.totals().removed, Some(1));
+        assert_eq!(checked.not_checked_again, 0);
+        assert!(!checked.nothing_to_check);
+        assert!(review(&scan(false, json!({"sbom": {}})), None).nothing_to_check);
+
+        // Also when the package has another version now, or cannot be read.
+        for gaps in [
+            json!({"unverified_components": row("1.0.0")}),
+            json!({"unverified_components": row("2.0.0"), "sbom": {"components": row("2.0.0")}}),
+            json!({"skipped_components": [{"name": "A"}], "sbom": {}}),
+            json!({"sbom": {"unread_inputs": [{"path": "x", "reason": "y"}]}}),
+            json!({"sbom": {"unread_inputs": [{"path": "x", "reason": "y"}], "components": row("2.0.0")}}),
+        ] {
+            let now = scan(false, gaps.clone());
+            let review = review(&now, Some(&base));
+            assert!(review.removed.is_empty(), "{gaps}");
+            assert_eq!(review.not_checked_again, 1, "{gaps}");
+            assert_eq!(review.totals().removed, None, "{gaps}");
+            if gaps["skipped_components"].is_null() {
+                assert_eq!((review.findings, review.exploited), (None, None), "{gaps}");
+                let totals = review.totals();
+                assert_eq!((totals.changes, totals.newly_exploited), (None, None));
+            }
+        }
+        let silent = scan(false, json!({"unverified_components": row("1.0.0")}));
+        assert!(review(&silent, None).nothing_answered);
+
+        // What was found still counts.
+        let partly = json!({"sbom": {"unread_inputs": [{"path": "x", "reason": "y"}]}});
+        assert_eq!(review(&scan(true, partly), None).findings, Some(1));
+    }
+
+    #[test]
+    fn nothing_is_compared_without_a_baseline() {
+        let now = scan(true, json!({}));
+        let totals = review(&now, None).totals();
+        assert_eq!((totals.newly_exploited, totals.removed), (None, None));
+        assert_eq!(totals.added_licenses, None);
+        assert_eq!(totals.changes, Some(1));
+    }
+
+    #[test]
+    fn an_outdated_kev_catalog_leaves_the_exploited_findings_unknown() {
+        let old = json!({"kev_catalog": {"fetched_at": "2023-01-01T00:00:00Z", "outdated": true}});
+        let (now, known) = (scan(true, old), scan(true, json!({})));
+        let of_now = review(&now, Some(&known));
+        assert!(of_now.kev_outdated && !of_now.baseline_kev_outdated);
+        assert!(of_now.kev_fetched_at.is_some());
+        assert_eq!((of_now.findings, of_now.exploited), (Some(1), None));
+        assert_eq!(of_now.totals().newly_exploited, None);
+        let all = review(&now, None);
+        assert_eq!(all.in_kev(View::Current, all.changes[0].finding), None);
+        let of_known = review(&known, Some(&now));
+        assert!(of_known.baseline_kev_outdated && of_known.baseline_kev_fetched_at.is_some());
+        assert_eq!(of_known.totals().newly_exploited, Some(0));
     }
 }

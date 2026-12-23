@@ -49,7 +49,12 @@ jobs:
             printf '# %s\n\n' "$name" >> "$GITHUB_STEP_SUMMARY"
             if ward review "$report" --baseline "releases/$name.baseline.json" \
               --github-output "$counts" >> "$GITHUB_STEP_SUMMARY"; then
-              grep -qx 'newly-exploited=0' "$counts" || exploited="$exploited $name"
+              # Empty: not known, for example without the CISA KEV catalog.
+              if grep -qx 'newly-exploited=' "$counts"; then
+                complete=no
+              elif ! grep -qx 'newly-exploited=0' "$counts"; then
+                exploited="$exploited $name"
+              fi
               # A comparison with itself counts the entries of the SBOM that Ward cannot read.
               coverage="$(grep -E '^(components|skipped)=' "$counts" | paste -sd ' ' -)"
               coverage="$coverage unread=$(ward sbom diff "$sbom" "$sbom" --format json |

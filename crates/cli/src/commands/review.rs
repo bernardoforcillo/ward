@@ -7,6 +7,7 @@ use std::{
     path::Path,
     process::ExitCode,
 };
+use ward_core::models::NOT_LOOKED_UP;
 use ward_core::report::{DISCLAIMER, open_vex_status, severity_text, triaged_rows, vex_summary};
 use ward_core::review::{Finding, Report, Review};
 use ward_core::sanitize::markdown_code;
@@ -99,6 +100,13 @@ fn newly_exploited(rows: &[Finding<'_>], mut out: impl Write) -> io::Result<()> 
     writeln!(out, "\n> {DISCLAIMER}\n")
 }
 
+/// When a catalog was downloaded, if that is known.
+fn downloaded(at: Option<jiff::Timestamp>) -> String {
+    at.map_or_else(String::new, |at| {
+        format!(" (downloaded {})", at.strftime("%Y-%m-%d"))
+    })
+}
+
 fn markdown(r: &Review<'_>, reports: &Reports, mut out: impl Write) -> io::Result<()> {
     writeln!(out, "## Ward security review\n")?;
     // Say what is being reviewed, so a stale or foreign report cannot pass for the current scan.
@@ -116,11 +124,50 @@ fn markdown(r: &Review<'_>, reports: &Reports, mut out: impl Write) -> io::Resul
             )?;
         }
     }
+    let found = match (r.findings, r.exploited) {
+        (Some(findings), Some(exploited)) => {
+            format!("{findings} findings · {exploited} known exploited")
+        }
+        (Some(findings), None) => format!("{findings} findings · exploited ones not known"),
+        (None, _) if r.not_looked_up => "vulnerabilities not looked up".to_string(),
+        (None, _) => "findings not known".to_string(),
+    };
     writeln!(
         out,
-        "**{} components** · {} findings · {} known exploited · {} skipped · {} unverified · {} warnings\n",
-        r.components, r.findings, r.exploited, r.skipped, r.unverified, r.warnings
+        "**{} components** · {found} · {} skipped · {} unverified · {} warnings\n",
+        r.components, r.skipped, r.unverified, r.warnings
     )?;
+    if r.not_looked_up {
+        writeln!(out, "> **{NOT_LOOKED_UP}**\n")?;
+    }
+    if r.nothing_answered {
+        writeln!(
+            out,
+            "> **No component could be verified**, so this says nothing about vulnerabilities.\n"
+        )?;
+    }
+    if r.nothing_to_check {
+        writeln!(
+            out,
+            "> **No component could be looked up**, so this says nothing about vulnerabilities. Check the target of the scan.\n"
+        )?;
+    }
+    if let Some(gap) = &r.unchecked_rpm {
+        writeln!(out, "> **Not everything was checked:** {}.\n", cell(gap))?;
+    }
+    if r.kev_unavailable {
+        writeln!(
+            out,
+            "> **There was no CISA KEV catalog**, so exploited findings may not be marked.\n"
+        )?;
+    }
+    if r.kev_outdated {
+        writeln!(
+            out,
+            "> **The CISA KEV catalog was outdated**{}, so findings exploited since then may not be marked.\n",
+            downloaded(r.kev_fetched_at)
+        )?;
+    }
     let triaged = triaged_rows(r.triaged.iter().map(|row| (row.project, row.finding)));
     if !triaged.is_empty() {
         writeln!(
@@ -135,15 +182,55 @@ fn markdown(r: &Review<'_>, reports: &Reports, mut out: impl Write) -> io::Resul
             "> **Incomplete coverage.** Check skipped and unverified components before relying on this report.\n"
         )?;
     }
-    if let (Some(added), Some(removed)) = (r.added_components, r.removed_components) {
+    if let Some(added) = r.added_components {
+        let removed = r
+            .removed_components
+            .map_or_else(|| "not known".to_string(), |count| count.to_string());
+        let totals = r.totals();
+        let found = match r.not_looked_up {
+            true => "findings not compared".to_string(),
+            false => [
+                (totals.newly_exploited, "newly exploited"),
+                (totals.changes, "new findings"),
+                (totals.removed, "no longer observed"),
+            ]
+            .map(|(count, what)| match count {
+                Some(count) => format!("{count} {what}"),
+                None => format!("{what}: not known"),
+            })
+            .join(" · "),
+        };
         writeln!(
             out,
-            "Components +{added} / −{removed} · {} newly exploited · {} new findings · {} no longer observed · {} new license associations\n",
-            r.newly_exploited.len(),
-            r.changes.len(),
-            r.removed.len(),
+            "Components +{added} / −{removed} · {found} · {} new license associations\n",
             r.added_licenses.len()
         )?;
+        if r.baseline_not_looked_up && !r.not_looked_up {
+            writeln!(
+                out,
+                "> The baseline only took the inventory (--sbom-only), so every finding counts as new.\n"
+            )?;
+        }
+        if r.baseline_kev_unavailable && !r.not_looked_up {
+            writeln!(
+                out,
+                "> The baseline had no CISA KEV catalog, so what is listed as newly exploited may have been exploited before.\n"
+            )?;
+        }
+        if r.baseline_kev_outdated && !r.not_looked_up {
+            writeln!(
+                out,
+                "> The baseline had an outdated CISA KEV catalog{}, so what is listed as newly exploited may have been exploited before.\n",
+                downloaded(r.baseline_kev_fetched_at)
+            )?;
+        }
+        if r.not_checked_again > 0 {
+            writeln!(
+                out,
+                "> {} finding(s) of the baseline were not checked again, because their packages could not be. They do not count as no longer observed.\n",
+                r.not_checked_again
+            )?;
+        }
         writeln!(
             out,
             "Baseline coverage gaps — {} skipped, {} unverified. A missing match does not prove a fix.\n",
@@ -175,7 +262,13 @@ fn markdown(r: &Review<'_>, reports: &Reports, mut out: impl Write) -> io::Resul
                 cell(&m.purl),
                 advisory(row),
                 cell(&severity_text(m).unwrap_or_else(|| "unknown".to_string())),
-                if m.is_exploited() { "Yes" } else { "—" },
+                if m.is_exploited() {
+                    "Yes"
+                } else if r.kev_unavailable || r.kev_outdated {
+                    "not known"
+                } else {
+                    "—"
+                },
                 fixes
             )?;
         }
@@ -227,6 +320,7 @@ fn execute(args: ReviewArgs) -> io::Result<()> {
     let mut out = io::stdout().lock();
     let written = if args.json {
         let mut value = serde_json::to_value(&result)?;
+        value["totals"] = serde_json::json!(result.totals());
         reports.identify(&mut value);
         serde_json::to_writer_pretty(&mut out, &value)
             .map_err(io::Error::from)
@@ -236,6 +330,8 @@ fn execute(args: ReviewArgs) -> io::Result<()> {
     };
     super::unless_reader_left(written)?;
     if let Some(path) = args.github_output {
+        // Empty instead of 0 for a number that is not known.
+        let count = |count: Option<usize>| count.map_or_else(String::new, |n| n.to_string());
         let mut file = fs::OpenOptions::new()
             .append(true)
             .create(true)
@@ -243,16 +339,22 @@ fn execute(args: ReviewArgs) -> io::Result<()> {
             .map_err(|e| in_file(&path.display(), &e))?;
         writeln!(
             file,
-            "components={}\nfindings={}\nexploited={}\nunverified={}\nskipped={}",
-            result.components, result.findings, result.exploited, result.unverified, result.skipped
+            "components={}\nfindings={}\nexploited={}\nunverified={}\nskipped={}\nlooked-up={}",
+            result.components,
+            count(result.findings),
+            count(result.exploited),
+            result.unverified,
+            result.skipped,
+            !result.not_looked_up && !result.nothing_answered && !result.nothing_to_check
         )?;
         if result.compared {
+            let totals = result.totals();
             writeln!(
                 file,
                 "newly-exploited={}\nnew-findings={}\nremoved-findings={}",
-                result.newly_exploited.len(),
-                result.changes.len(),
-                result.removed.len()
+                count(totals.newly_exploited),
+                count(totals.changes),
+                count(totals.removed)
             )?;
         }
     }

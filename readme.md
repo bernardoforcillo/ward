@@ -124,7 +124,7 @@ Source repository: [github.com/bernardoforcillo/ward](https://github.com/bernard
 | Capability | Details |
 |---|---|
 | **SBOM formats** | CycloneDX 1.6 / 1.7 JSON (`bom-ref`, `dependencies`, hashes — recommended for BSI TR-03183-2), SPDX 2.3 JSON (`DESCRIBES`/`DEPENDS_ON` relationships, `checksums`, multi-license expressions), **SPDX 3.0.1 JSON-LD** (`--format spdx3`: Core, Software and SimpleLicensing profiles; the version BSI TR-03183-2 v2.1.0 accepts) |
-| **Security reports** | Terminal table, JSON, **SARIF 2.1.0** (GitHub/GitLab), **Markdown** (PR/MR comments), **CycloneDX VEX** (vulnerabilities only, linked to the SBOM by serial number), **OpenVEX v0.2.0** (`--format openvex`, readable by Trivy, Grype and Docker Scout), **CSAF 2.0 `csaf_vex`** (`--format csaf-vex`, the advisory format BSI recommends) |
+| **Security reports** | Terminal table, JSON, **SARIF 2.1.0** (GitHub/GitLab), **Markdown** (PR/MR comments), **CycloneDX VEX** (vulnerabilities only, linked to the SBOM by serial number), **OpenVEX v0.2.0** (`--format openvex`, readable by Trivy, Grype and Docker Scout; `ward vex add` records decisions), **CSAF 2.0 `csaf_vex`** (`--format csaf-vex`, the advisory format BSI recommends) |
 | **Compliance profiles** | `cra`, `bsi`, `ntia`, `cisa`, `certin`, `acn` via `--profile` (see [SBOM compliance profiles](#sbom-compliance-profiles)) |
 | **Signing** | Optional Ed25519 signature (JSF for CycloneDX/VEX, detached `.sig` for OpenVEX, CSAF and the bundle manifest), verified with `ward sbom verify`; `ward bundle verify` checks a whole bundle |
 | **Vulnerability feeds** | OSV (`querybatch` + `/v1/vulns/{id}` hydration), CISA KEV catalog, ENISA EUVD (`--enrich euvd`, SQLite-cached), FIRST EPSS (`--enrich epss`), CVSS v3 and v4.0 vector scoring, optional NVD 2.0 (`--enrich nvd`) |
@@ -192,6 +192,9 @@ ward scan --dir ./monorepo --project web --project services/api
 # Generate a CycloneDX 1.6 SBOM (with dependency graph and hashes)
 ward scan . --output sbom.cdx.json
 
+# Only the SBOM: no vulnerability lookup, and no network access for a local target
+ward scan . --sbom-only --output sbom.cdx.json
+
 # Generate SARIF 2.1.0 for GitHub Code Scanning / GitLab Security
 ward scan . --output results.sarif
 
@@ -252,7 +255,19 @@ even if another CVE of the same advisory was already exploited. The list is a tr
 not proof that your product is exploited. The comparison is with the baseline you select: with a
 fixed release baseline the same finding is listed on every run, so move the baseline forward
 (`ward set-baseline CHECK_ID`) after you have assessed it. Use the same `--enrich` providers for both
-scans, because EUVD data is only present with `--enrich euvd`.
+scans, because EUVD data is only present with `--enrich euvd`. When the baseline had no CISA KEV catalog or
+an outdated one, review says that a listed finding may have been exploited before.
+
+A number that a scan could not know is never shown as 0. It is `null` in JSON and MCP, empty in the
+GitHub outputs, and named as unknown in text. This holds for a zero when:
+
+- packages could not be verified or files not read, for all numbers of findings,
+- there was no CISA KEV catalog, or only one over 7 days old, for the exploited findings,
+- there is no baseline, for what is newly exploited or no longer observed.
+
+A scan with [`--sbom-only`](#only-the-inventory---sbom-only) has no number of findings at all. A finding of
+the baseline whose package was not checked this time is not listed as no longer observed; review counts it
+as not checked again.
 
 The summary lists up to 25 findings, exploited first, and up to 10 new license
 associations. JSON retains all changes.
@@ -373,7 +388,7 @@ See the [local comparison and reproduction steps](benchmarks/README.md).
 Use a trusted directory and run `cargo run --release --locked --manifest-path benchmarks/Cargo.toml -- PATH --runs 5` with
 Ward, Trivy, Syft and Grype on PATH. Select one pipeline with `--tools ward`,
 `--tools trivy` or `--tools syft-grype`. Each must generate a CycloneDX inventory
-and look up vulnerabilities. Trivy includes development dependencies. The first
+and look up vulnerabilities. Trivy and Ward include development dependencies. The first
 run can download a database. The median covers subsequent runs. Record the input
 revision, cache state, database timestamps and machine alongside results.
 Counts reflect tool-specific advisory grouping. Compare package lists as well as counts.
@@ -397,16 +412,33 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: bernardoforcillo/ward@v0.3.3
+        id: ward
         with:
           target: .
           format: sarif
           output: ward.sarif
           fail-on: kev
       - uses: github/codeql-action/upload-sarif@v4
-        if: always()
+        # Also when the policy failed, but only if Ward wrote the file.
+        if: ${{ !cancelled() && hashFiles('ward.sarif') != '' }}
         with:
           sarif_file: ward.sarif
 ```
+
+Code scanning closes every alert that is missing in the next upload, and it does not read the `invocations`
+in which a SARIF file says that a scan failed. So after an incomplete scan without findings Ward writes no
+SARIF file, and removes the one of an earlier scan (unreleased; v0.3.3 writes an empty file). When an
+incomplete scan did find something, the file is written with `executionSuccessful: false` and a
+notification about what was not checked. Uploading it still closes the alerts it misses. To keep them, upload
+complete scans only, with the unreleased output `scan-exit-code`:
+
+```yaml
+        if: >-
+          !cancelled() && hashFiles('ward.sarif') != '' &&
+          contains(fromJSON('["0", "1"]'), steps.ward.outputs.scan-exit-code)
+```
+
+With `allow-partial` an incomplete scan can also end with 0 or 1.
 
 The SARIF file holds open findings only. GitHub code scanning does not read the `suppressions` of
 SARIF, so Ward leaves out what a [VEX statement](#vex-and-signatures) rules out instead of marking it.
@@ -436,6 +468,7 @@ Action inputs
 | `exclude` | | `--exclude` (comma-separated globs) |
 | `project` | | `--project` (comma-separated names or paths) |
 | `no-vex` | `false` | `--no-vex` (unreleased) |
+| `sbom-only` | `false` | `--sbom-only`; `fail-on: kev` is then ignored (unreleased) |
 | `format` | `table` | `--format`; with `output` set, it becomes `--output FORMAT=PATH` |
 | `output` | | `--output` |
 | `bundle` | | `--bundle` |
@@ -445,14 +478,18 @@ Action inputs
 | `hash-download` | `false` | adds `hashes` to `--enrich` |
 | `license-deny` | | `--license-deny` |
 | `fail-on` | `kev` | `--fail-on` |
+| `fail-on-ignore-dev` | `false` | `--fail-on-ignore-dev` (unreleased) |
 | `allow-partial` | `false` | `--allow-partial` |
 | `sbom-sign-key` | | `WARD_SBOM_SIGN_KEY` (pass a secret) |
 | `quiet` / `verbose` | `false` | `--quiet` / `--verbose` |
 
-The unreleased Action exposes numeric outputs `components`, `findings`, `exploited`,
-`skipped`, `unverified` and `scan-exit-code`. A baseline adds `newly-exploited`,
+The unreleased Action exposes the outputs `components`, `findings`, `exploited`,
+`skipped`, `unverified`, `looked-up` and `scan-exit-code`. A baseline adds `newly-exploited`,
 `new-findings` and `removed-findings`. Read these with `${{ steps.ward.outputs.findings }}` after
-assigning `id: ward`. Missing metrics indicate a failed review or missing scan.
+assigning `id: ward`. With `sbom-only`, or when no component could be looked up or verified, `looked-up` is `false`. The
+numbers of findings are empty instead of 0 when the scan was incomplete, and `exploited` and
+`newly-exploited` also without a current CISA KEV catalog, so do not read an empty value as 0. Other missing
+metrics indicate a failed review or missing scan.
 
 **VEX decisions in pull requests (unreleased).** The Action applies a `ward.openvex.json` at the root
 of the scanned directory without any input. A pull request can add or change this file and so rule
@@ -534,6 +571,7 @@ ward scan [TARGET]                         (flags are grouped like in `ward scan
     --no-workspace                         (a directory with several projects is a workspace by default)
     --vex FILE                             (repeatable; OpenVEX or CycloneDX VEX)
     --no-vex                               (do not apply ward.openvex.json of the scanned directory)
+    --sbom-only                            (only the inventory: no vulnerability lookup, no findings or gates)
   Output
     --format {table,json,cyclonedx,spdx,spdx3,vex,openvex,csaf-vex,sarif,markdown}   (stdout; default table)
     -o, --output [FORMAT=]PATH             (repeatable; format from the extension unless FORMAT= is given)
@@ -553,6 +591,7 @@ ward scan [TARGET]                         (flags are grouped like in `ward scan
                                             hashes, all; `all` = everything except `hashes`)
   Policy
     --fail-on {none,kev,kev-overdue,critical,high}  (default: kev)
+    --fail-on-ignore-dev                   (--fail-on leaves out packages only for development or tests)
     --license-deny SPDX[,SPDX...]          (exit 1 on denied licenses, e.g. 'GPL-*,AGPL-*')
     --allow-partial
     --profile {cra,bsi,ntia,cisa,certin,acn}   (repeatable; warnings only)
@@ -567,11 +606,55 @@ ward history [--limit N]                   (1 to 50, default 10)
 ward mcp [CURRENT] [--baseline REPORT]     (read-only MCP server on stdio)
 ward sbom verify FILE [--public-key PUBLIC_KEY_PEM]
 ward bundle verify DIR [--public-key PUBLIC_KEY_PEM]
+ward vex add ID --status {not_affected,affected,fixed,under_investigation} [--justification CODE] [--impact TEXT]
+             [--action TEXT] [--notes TEXT] [--product PURL]... [--author NAME] [--report FILE] [--dir PATH] [--force]
+ward vex list [--report FILE] [--dir PATH]
 ward sbom lint FILE [--profile {cra,bsi,ntia,cisa,certin,acn}]... [--strict]
 ward sbom diff OLD NEW [--format {table,json,markdown}]   (default: table)
 
 Global (every command): --quiet, --verbose
 ```
+
+### Only the inventory (`--sbom-only`)
+
+`ward scan . --sbom-only -o sbom.cdx.json` writes the SBOM without asking OSV, CISA or any other
+vulnerability service. A local target needs no network access; a remote image is still downloaded. The
+exit code is `0`, or `2` when an input could not be read.
+
+The result says nothing about vulnerabilities, and says so: in the table, in JSON (`sbom.not_looked_up`), in
+CycloneDX (metadata property `ward:vulnerability-lookup`) and in SPDX (comment). `ward report`, `ward
+review`, `ward history` and the MCP server show it too. The formats `vex`, `openvex`, `csaf-vex`, `sarif` and
+`markdown` are refused, as are `--vex`, `--enrich`, `--bundle`, `--save-check`, `--fail-on`,
+`--fail-on-ignore-dev` and `--license-deny`. `ward set-baseline` and `ward vex add` refuse such a report. A
+`ward.openvex.json` in the scanned directory is not applied.
+
+A scanned CycloneDX file with a signature is written unchanged, and Ward warns when it then lacks the
+statement, or when a later scan with a lookup leaves the statement in. With `--sign-key` the statement is
+correct, and your signature replaces the earlier one.
+
+### Development and test packages
+
+Ward records whether a lockfile lists a package only for development or tests, in the property
+`ward:dependency:scope` with the value `runtime`, `development` or `test`. It reads this from npm, pnpm,
+Poetry, uv, Pipenv, PDM and Composer lockfiles, Maven scopes, Gradle configurations, `packages.config` and
+`only:` in `mix.exs`. Runtime use anywhere wins: a package that a runtime dependency needs, or that another
+project of a monorepo uses at runtime, is `runtime`. What a file does not state stays unknown and has no
+property. `yarn.lock`, `Gemfile.lock`, `bun.lock`, `Cargo.lock` and `packages.lock.json` give no value, and
+`pubspec.lock` only that of direct runtime packages.
+
+Dependency groups of Poetry, uv and PDM count as development or test only when their name says so, such as
+`dev`, `lint`, `docs`, `typing` or `test`. A package of any other group, such as `prod`, stays unknown,
+because the group can be deployed.
+
+The table and Markdown mark such findings with `development only` or `test only` and count them. JSON and
+SARIF have `dependency_scope`, CycloneDX the property, and SPDX a package comment. CycloneDX
+`scope: excluded` is set only for test packages: it says that a package is not reachable at runtime, and a
+bundler can ship a development package.
+
+Findings in these packages are listed and count for `--fail-on` like all others. With
+`--fail-on-ignore-dev` they do not count, and Ward prints on stderr how many it left out and how many of
+them would meet the threshold, also with `--quiet`. Unknown use always counts, and a known malicious package
+always does, because it does its harm where it is installed.
 
 ### Scope: context, exclusions and projects
 
@@ -619,7 +702,7 @@ than silently writing another format.
 |---|---|
 | `0` | No findings at or above the `--fail-on` threshold. Read the warnings: dependencies without a supported lockfile are not checked |
 | `1` | `--fail-on` threshold met. A known malicious package (OSV `MAL-*`) meets every threshold except `none`, and the failure line names it |
-| `2` | Configuration, target or cache error, output that cannot be written (for example on a full disk), a file target Ward does not recognize, an image that cannot be read completely, or a partial scan: unverified components, files that could not be read, or a CISA KEV catalog over 7 days old that cannot be refreshed (override a partial scan with `--allow-partial`) |
+| `2` | Configuration, target or cache error, output that cannot be written (for example on a full disk), a file target Ward does not recognize, an image that cannot be read completely, or a partial scan: unverified components, files that could not be read, or a CISA KEV catalog over 7 days old that cannot be refreshed (override a partial scan with `--allow-partial`). Without any CISA KEV catalog the code stays `2` also with `--allow-partial`; the requested files are written |
 
 When the reader of the output leaves early, as in `ward scan . | head`, Ward finishes the scan and keeps its
 exit code. In a shell pipeline you only see it with `set -o pipefail`.
@@ -855,7 +938,8 @@ not mean that these packages have no known vulnerabilities.
   any count when nothing else sets them. Scan the root of the project, not a single
   module, so that Ward finds the parents and knows which artifacts are modules of the same project: all
   POMs connected by `<parent>` or `<modules>`. A POM in the repository that is not connected with the
-  others, such as a copy of a library, does not count: the artifact is looked up. When
+  others, such as a copy of a library, does not count: the artifact is looked up. The
+  scope of an entry in `<dependencyManagement>` is not taken as the use of the package. When
   the POMs of a scan are more than 256 MiB or take too much work to connect, those with a parent or modules
   are reported as not read (exit code 2).
 - **`vcpkg.json`**: only `overrides` give an exact version. Other dependencies, also those of features, are
@@ -910,7 +994,8 @@ not mean that these packages have no known vulnerabilities.
   are reported as not read (exit code 2).
 - **Packages in a bundle:** when a lockfile in an image was installed next to it, packages
   that were only built into a bundle (webpack, esbuild) are left out with the others that are not
-  installed. The warning counts them.
+  installed. The warning counts them. An entry stays when the package in the folder of that name states
+  another name or version.
 - Installed Python, npm and Composer packages are read from **container images**, not from arbitrary
   directories such as a local virtualenv.
 - Findings are left to a [distribution package](#libraries-of-distribution-packages) only while Ward scans
@@ -1023,7 +1108,8 @@ This is off by default because it adds network traffic.
 `ward scan . --bundle ./evidence` writes, from one scan:
 
 - `sbom.cdx.json` and `sbom.spdx3.json`
-- `vex.cdx.json`, and `vex.csaf.json` when there are open or triaged findings
+- `vex.cdx.json`, left out after an incomplete scan without findings, and `vex.csaf.json` when there are
+  open or triaged findings
 - `result.json`, the Ward JSON result with warnings, VEX suppressions, skipped and unverified
   components, unread files and the date of the CISA KEV catalog
 - `vex-input-1.json` and so on, copies of the applied VEX files: those given with `--vex`, then
@@ -1158,6 +1244,11 @@ is `unspecified` with the namespace `urn:ward:unspecified`, so set one before pu
 provider rules ask for. Ward does not submit documents to any platform, and it does not populate
 CVSS `scores` because it keeps the base score, not the full vector.
 
+**Incomplete scans.** When packages could not be verified, files not read, or the CISA KEV catalog was
+missing or outdated, CycloneDX VEX says so in the metadata property `ward:scan:incomplete` and CSAF in a
+document note. OpenVEX has no field for it. A CycloneDX VEX without findings is not written after a scan that
+could not verify or read everything.
+
 **Consuming VEX.** `ward scan --vex FILE` (repeatable) reads an OpenVEX or CycloneDX VEX file.
 Findings it marks `not_affected` (or CycloneDX `false_positive`) for the **exact component PURL**,
 ignoring qualifiers, become triaged: they no longer count for `--fail-on`, as open findings or as
@@ -1179,10 +1270,11 @@ are equal, missing or unreadable, `affected` and `under_investigation` win over 
 give the finding its status, and Ward prints a warning. A statement on a PURL without a version can
 reopen a finding in every version, but never suppresses one. The order of the `--vex` arguments does
 not matter. An `--output` file must not be one of the applied VEX files: Ward exits with code 2
-before scanning, because writing the result would destroy your triage decisions. A distribution
-advisory such as a DSA or USN can cover several CVEs. A `not_affected` statement on one of them
-triages that CVE only: the finding stays open until statements cover all its CVEs, or name the
-advisory itself. Statements from several VEX files count together. Ward warns which CVEs are not
+before scanning, because writing the result would destroy your triage decisions. An advisory can
+cover several CVEs, such as a DSA or USN, or a GitHub advisory that lists them as aliases. A
+`not_affected` statement on one of them triages that CVE only: the finding stays open until statements
+cover all its CVEs, or name the advisory itself. A finding with a single CVE is also closed by a statement
+on one of its aliases, unless that statement names another CVE. Statements from several VEX files count together. Ward warns which CVEs are not
 covered. Only those decide whether the finding counts as exploited, so `--fail-on kev` passes when
 the exploited CVE is covered and the others are not exploited. Severity and scores stay those of the
 whole advisory.
@@ -1200,6 +1292,30 @@ when the base branch has none:
 ```sh
 ward scan ./current --no-vex --vex ./base/ward.openvex.json
 ```
+
+`ward vex add` records a decision in that file, and `ward vex list` shows all of them:
+
+```sh
+ward scan .
+ward vex add CVE-2024-0011 --status not_affected --justification vulnerable_code_not_in_execute_path \
+  --impact "The parser is never called." --author "Example Ltd"
+ward vex list
+```
+
+The ID must be one of a finding in the last scan, or in the Ward JSON report named with `--report`. Without
+`--product` the decision counts for every package that has the finding there, and Ward prints them, along
+with every CVE and advisory that the decision counts for, the other CVEs of these advisories that it leaves
+open, and the earlier decisions it replaces. Several `ward vex add` at the same time wait for each other.
+`not_affected` needs a justification and `affected` an `--action`, as OpenVEX requires. Run the commands on
+the directory that you scan, or name it with `--dir`: for a monorepo that is the root. A new decision is a
+new statement with its own time. Earlier ones stay in the file, and the newest counts. If an earlier one is
+dated later and would still count for one of the CVEs, nothing is written. `--force` writes the decision
+anyway, and also accepts an ID or product that the report does not have. Ward does not change a file that is
+not a valid OpenVEX document.
+
+`ward vex list` says for each decision whether it matches a finding of that report, and whether it counts
+for all of its CVEs. A decision is "not checked" when there is no report, the scan ran with `--sbom-only`, or
+the scan could not look up the package. "Matches no finding" is only as complete as the scan was.
 
 **Signing.** `--sign-key` signs `cyclonedx` and `vex` output with an Ed25519 key,
 using a JSF `signature` object over the RFC 8785 canonical form of the document. OpenVEX and CSAF
@@ -1261,6 +1377,19 @@ BSI TR-03183-2 field handling notes:
 - **Container image version**: Container scans populate `metadata.component.version`
   from the image tag, OCI annotations, or manifest digest (falling back to
   `/etc/os-release` `VERSION_ID` when present).
+- **Container image identity**: the described component of an image SBOM states what its manifest and config
+  say: the manifest digest (as SHA-256 hash), platform, image ID, layer digests and labels as `ward:image:*`
+  properties, and the operating system as an `operating-system` component. An image from a registry also gets a
+  package URL such as `pkg:oci/busybox@sha256%3A…?arch=amd64&repository_url=docker.io/library/busybox&tag=latest`.
+  The digest is that of the scanned platform, not of the multi-platform index. SPDX has the package URL and
+  checksum as fields and the rest in the comment of the package. Labels are statements of the author of the
+  image, often inherited from a base image; Ward does not check them and does not use them as supplier. A
+  `docker save` archive states no manifest digest, so it gets no package URL.
+- **Where a component was found**: components of a directory or file scan name the lockfiles or files they
+  were found in, relative to the scanned directory: `evidence.occurrences` in CycloneDX, `sourceInfo` in SPDX
+  2.3 and the package comment in SPDX 3. At most 50 files are named for each component; the CycloneDX property
+  `ward:occurrences:incomplete`, or "and more" in SPDX, says that there are others. Packages inside container
+  images have no such entry. Paths can name internal projects, so check them before you hand on the SBOM.
 
 ### How do I check an SBOM against a country's requirements?
 Run `ward scan . --output sbom.cdx.json --profile <profile>` (repeat the flag for several
@@ -1274,6 +1403,8 @@ releases do not pass silently (pass `--allow-partial` to override). The same app
 splits a large answer into pages and a later page cannot be read.
 When OSV refuses a request because of one invalid package URL, Ward splits the request, so only that
 package stays unverified. A warning names it, and the scan exits with code `2`.
+When OSV cannot be reached after all retries, Ward does not ask it again in the same scan. Everything that
+was not asked for is unverified.
 
 ### How does Ward handle ENISA EUVD, CISA KEV, and FIRST EPSS enrichment?
 By default, Ward matches OSV advisories against the local **CISA KEV** catalog.
@@ -1285,7 +1416,9 @@ and trigger `--fail-on kev`. EUVD lookups are persisted in the local SQLite cach
 date as stated (`euvd_exploited_since` in JSON). It can be the day on which a catalog listed the CVE, not
 the day of the first attack. If the KEV catalog cannot be refreshed, Ward uses the cached
 copy and prints a warning with its date. Once that copy is over 7 days old, the scan counts as
-partial and exits with code `2` unless `--allow-partial` is passed. Failed EUVD, EPSS and NVD
+partial and exits with code `2` unless `--allow-partial` is passed. If there is no copy at all, Ward still
+writes the requested files, says that the number of exploited findings is not known, and exits with code `2`
+also with `--allow-partial`. Failed EUVD, EPSS and NVD
 lookups are reported as warnings that name the CVEs (up to 100). They do not change
 the exit code. When an advisory covers several CVEs, the finding gets the highest
 CVSS and EPSS score among them, and the JSON finding lists the exploitation status of each in `cves`.

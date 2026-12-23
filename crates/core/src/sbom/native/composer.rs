@@ -5,7 +5,7 @@ use std::path::Path;
 
 use serde_json::{Map, Value};
 
-use crate::models::{Completeness, Component, SbomEntity};
+use crate::models::{Completeness, Component, DependencyScope, SbomEntity};
 use crate::sbom::cyclonedx::component_ref;
 use crate::sbom::native::installed::mark_installed;
 use crate::sbom::native::util::{
@@ -68,6 +68,8 @@ pub(crate) fn parse_installed_list(content: &str) -> Option<Vec<Component>> {
     let mut components = parse_packages(&root, None).components;
     for component in &mut components {
         mark_installed(component);
+        // All that is installed is in one list.
+        component.set_dependency_scope(None);
     }
     Some(components)
 }
@@ -76,7 +78,10 @@ fn parse_packages(root: &Map<String, Value>, manifest: Option<&str>) -> ParsedLo
     let mut parsed: Vec<(Component, Vec<String>)> = Vec::new();
     let mut name_to_ref: HashMap<String, String> = HashMap::new();
 
-    for key in ["packages", "packages-dev"] {
+    for (key, scope) in [
+        ("packages", DependencyScope::Runtime),
+        ("packages-dev", DependencyScope::Development),
+    ] {
         let Some(items) = root.get(key).and_then(Value::as_array) else {
             continue;
         };
@@ -175,6 +180,7 @@ fn parse_packages(root: &Map<String, Value>, manifest: Option<&str>) -> ParsedLo
                 properties,
                 skipped_reason,
             };
+            comp.set_dependency_scope(Some(scope));
             // `true`, or the name of the package to use instead.
             match obj.get("abandoned") {
                 Some(Value::Bool(true)) => record_lifecycle(&mut comp, "abandoned", ""),

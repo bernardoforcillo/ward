@@ -9,10 +9,11 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use jiff::Timestamp;
 use serde_json::{Map, Value};
 
-use crate::models::{Completeness, Component, SbomDocument, SbomEntity, SbomTool};
+use crate::models::{Completeness, Component, DependencyScope, SbomDocument, SbomEntity, SbomTool};
 use crate::sbom::cyclonedx::{BSI_INFERRED_PROP, is_unknown_license, is_valid_hash, valid_hash};
 use crate::sbom::native::rpm::LICENSE_PROP;
 use crate::sbom::native::util::FILENAME_PROP;
+use crate::sbom::occurrences::FOUND_COMMENT;
 use crate::sbom::spdx::RPM_LICENSE_COMMENT;
 use crate::sbom::spdx3::{INFERRED_COMMENT, NO_ASSERTION_ELEMENT, NONE_ELEMENT, UNSTATED_COMMENT};
 
@@ -126,6 +127,31 @@ fn entity_v2(raw: &str) -> Option<SbomEntity> {
 
 /// What Ward writes when a declared license is no SPDX expression.
 const LICENSE_COMMENT: &str = "Declared license is not an SPDX expression: ";
+
+/// What Ward writes when the lockfile states what a package is used for: the last line of the
+/// package's comment.
+pub(super) const SCOPE_COMMENT: &str = "Use of the package, as the lockfile states it: ";
+
+/// Split the lines that Ward adds to the `comment` of a package from it: the files the package was
+/// found in, which are not read back, and its scope, which is.
+fn split_comment(comment: Option<&str>) -> (Option<&str>, Option<DependencyScope>) {
+    let Some(mut rest) = comment else {
+        return (None, None);
+    };
+    let last_line = |text: &'_ str| text.rfind('\n').map_or(0, |at| at + 1);
+    let start = last_line(rest);
+    let scope = rest[start..]
+        .strip_prefix(SCOPE_COMMENT)
+        .and_then(DependencyScope::parse);
+    if scope.is_some() {
+        rest = rest[..start].trim_end_matches('\n');
+    }
+    let start = last_line(rest);
+    if rest[start..].starts_with(FOUND_COMMENT) {
+        rest = rest[..start].trim_end_matches('\n');
+    }
+    (Some(rest), scope)
+}
 
 /// Take the [`RPM_LICENSE_COMMENT`] out of the comment on a package.
 fn split_rpm_license(comment: Option<&str>) -> (Option<&str>, Option<&str>) {
@@ -390,6 +416,7 @@ fn parse_v2(payload: &Map<String, Value>) -> (SbomDocument, Option<Component>) {
             item.properties
                 .insert(FILENAME_PROP.to_string(), filename.to_string());
         }
+        item.set_dependency_scope(split_comment(text(package, "comment")).1);
         for checksum in list(package, "checksums") {
             if let (Some(alg), Some(value)) =
                 (text(checksum, "algorithm"), text(checksum, "checksumValue"))
@@ -631,7 +658,9 @@ fn parse_v3(graph: &[Value]) -> (SbomDocument, Option<Component>) {
                 .find_map(|i| filled(text(i, "identifier")))
         });
         item.licenses = licenses.remove(id).unwrap_or_default();
-        read_comment(&mut item, text(package, "comment"));
+        let (comment, scope) = split_comment(text(package, "comment"));
+        read_comment(&mut item, comment);
+        item.set_dependency_scope(scope);
         // BSI TR-03183-2 accepts either list, if its completeness is stated.
         let is_stated = |lists: &HashMap<&str, (Vec<String>, Option<Completeness>)>| {
             lists.get(id).is_some_and(|(_, stated)| stated.is_some())
@@ -721,6 +750,29 @@ mod tests {
         doc.components[0].dependencies = vec!["pkg:cargo/b@1.0.0".into()];
         doc.root_dependencies = vec!["pkg:cargo/a@1.0.0".into()];
         doc
+    }
+
+    #[test]
+    fn everything_ward_writes_into_one_comment_is_read_back() {
+        let purl = "pkg:rpm/redhat/a@1-1?distro=redhat-9";
+        let mut item = crate::sbom::native::util::make_library_component("a", "1-1", purl);
+        item.licenses = vec!["ASL 2.0 with extras".to_string()];
+        let property = LICENSE_PROP.to_string();
+        item.properties.insert(property, "ASL 2.0".to_string());
+        item.set_dependency_scope(Some(DependencyScope::Test));
+        let key = crate::sbom::occurrences::component_key(&item);
+        let mut document = SbomDocument::default();
+        let found = document.occurrences.entry(key).or_default();
+        found.files.insert("a/package-lock.json".to_string());
+        document.components.push(item.clone());
+        for written in [cyclonedx_to_spdx(&document), serialize_spdx3(&document)] {
+            assert!(written.to_string().contains("a/package-lock.json"));
+            let read = parse_spdx(written.as_object().expect("object")).expect("SPDX");
+            let read = &read.components[0];
+            assert_eq!(read.licenses, item.licenses);
+            assert_eq!(read.properties[LICENSE_PROP], "ASL 2.0");
+            assert_eq!(read.dependency_scope(), Some(DependencyScope::Test));
+        }
     }
 
     #[test]

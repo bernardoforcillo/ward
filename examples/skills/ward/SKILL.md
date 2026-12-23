@@ -70,7 +70,10 @@ the baseline. History reads the configured store on each request.
 1. Start with `ward_summary`. Confirm that `current_report` names the expected
    target and scan time, and restart the session if `newer_check_available` is
    true. Record whether a baseline was used. Highlight
-   skipped and unverified counts in both reports and any warnings.
+   skipped and unverified counts in both reports and any warnings. A count
+   that is `null` is unknown, not 0: see `not_looked_up`, `nothing_answered`,
+   `unverified`, `kev_unavailable` and `kev_outdated`. `not_checked_again` counts
+   findings of the baseline that are missing only because nobody checked.
 2. Call `ward_findings` with `view: changes` for a baseline comparison or
    `view: current` for the whole selected scan. Prioritize exploited findings
    using `exploited_only: true`, then review the remaining severities.

@@ -1,9 +1,10 @@
 //! Markdown report rendering for single-target and workspace scans (PR/MR comments).
 
-use crate::models::{ScanResult, UnreadInput, VulnMatch};
+use crate::models::{Coverage, ScanResult, UnreadInput, VulnMatch};
 use crate::report::{
-    DISCLAIMER, LIFECYCLE_NOTE, LifecycleRow, fixed_in, lifecycle_rows, open_vex_status,
-    severity_text, triaged_rows, vex_summary,
+    DISCLAIMER, LIFECYCLE_NOTE, LifecycleRow, UNKNOWN, development_note, fixed_in, lifecycle_rows,
+    no_matches, open_vex_status, scope_note, severity_text, triaged_rows, unknown_exploited,
+    vex_summary,
 };
 use crate::sanitize::markdown_code;
 use crate::workspace::WorkspaceScanResult;
@@ -42,6 +43,22 @@ fn id_cell(m: &VulnMatch) -> String {
     match open_vex_status(m) {
         Some(status) => format!("{id} (VEX: {})", markdown_code(&status)),
         None => id,
+    }
+}
+
+/// The installed version, with a mark when the package is only for development or tests.
+fn version_cell(m: &VulnMatch) -> String {
+    let version = markdown_code(m.component_version.as_deref().unwrap_or(""));
+    match scope_note(m) {
+        Some(note) => format!("{version} ({note})"),
+        None => version,
+    }
+}
+
+/// How many of the open findings are in packages that are only for development, if any.
+fn push_development<'a>(lines: &mut Vec<String>, findings: impl Iterator<Item = &'a VulnMatch>) {
+    if let Some(note) = development_note(findings) {
+        lines.extend([format!("Of these matches, {note}."), String::new()]);
     }
 }
 
@@ -141,55 +158,21 @@ fn push_lifecycle(lines: &mut Vec<String>, rows: &[LifecycleRow<'_>]) {
     }
 }
 
-/// What a scan did not cover.
-struct Gaps {
-    unverified: usize,
-    /// Where the unverified components are, in a workspace report.
-    place: &'static str,
-    unread: usize,
-    /// Which RPM packages were not checked.
-    rpm: Option<String>,
-    kev_outdated: bool,
+/// Number of findings, or that nobody knows it.
+fn match_count(count: usize, coverage: &Coverage) -> String {
+    let count = coverage.findings(count).map(|count| count.to_string());
+    count.unwrap_or_else(|| UNKNOWN.to_string())
 }
 
-/// Verdict when there are no matches. `clean` is only for a scan without gaps.
-fn no_matches(clean: &str, looked_up: usize, gaps: &Gaps) -> String {
-    let mut missing = Vec::new();
-    if gaps.unverified > 0 {
-        missing.push(format!(
-            "{} component(s){} could not be verified",
-            gaps.unverified, gaps.place
-        ));
-    }
-    if gaps.unread > 0 {
-        missing.push(format!("{} input(s) could not be read", gaps.unread));
-    }
-    missing.extend(gaps.rpm.clone());
-    if gaps.kev_outdated {
-        missing.push("the CISA KEV catalog is outdated".to_string());
-    }
-    if !missing.is_empty() {
-        let scope = if gaps.unverified > 0 {
-            " among verified components"
-        } else if gaps.unread > 0 || gaps.rpm.is_some() {
-            " in what was read"
-        } else {
-            ""
-        };
-        format!(
-            "No vulnerability matches{scope}; {}.",
-            missing.join(" and ")
-        )
-    } else if looked_up == 0 {
-        "Nothing was checked: no supported dependency files were found, or none of their packages could be looked up."
-            .to_string()
-    } else {
-        clean.to_string()
-    }
+/// Number of exploited findings, or why nobody knows it.
+fn exploited_count(count: usize, coverage: &Coverage) -> String {
+    let count = coverage.exploited(count).map(|count| count.to_string());
+    count.unwrap_or_else(|| unknown_exploited(coverage).to_string())
 }
 
 /// Render a Markdown scan report for a single target.
 pub fn render_markdown(result: &ScanResult) -> String {
+    let coverage = result.coverage();
     let mut lines = vec![
         "# Ward scan report".to_string(),
         String::new(),
@@ -201,8 +184,8 @@ pub fn render_markdown(result: &ScanResult) -> String {
         format!(
             "Components: {} · Matches: {} · Exploited (KEV/EUVD): {} · Unverified: {}{}",
             result.sbom.components.len(),
-            result.matches.len(),
-            result.kev_hits().len(),
+            match_count(result.matches.len(), &coverage),
+            exploited_count(result.kev_hits().len(), &coverage),
             result.unverified_components.len(),
             malicious_count(result.malicious_packages().len())
         ),
@@ -212,22 +195,19 @@ pub fn render_markdown(result: &ScanResult) -> String {
     push_gaps(&mut lines, &result.warnings, &result.sbom.unread_inputs);
 
     if result.matches.is_empty() {
-        lines.push(no_matches(
-            if result.triaged.is_empty() {
-                "No vulnerability matches found."
-            } else {
-                "No open vulnerability matches."
-            },
-            result.looked_up(),
-            &Gaps {
-                unverified: result.unverified_components.len(),
-                place: "",
-                unread: result.sbom.unread_inputs.len(),
-                rpm: result.unchecked_rpm(),
-                kev_outdated: result.kev_outdated(),
-            },
-        ));
+        lines.push(
+            no_matches(
+                if result.triaged.is_empty() {
+                    "No vulnerability matches found."
+                } else {
+                    "No open vulnerability matches."
+                },
+                &coverage,
+            )
+            .0,
+        );
     } else {
+        push_development(&mut lines, result.matches.iter());
         let has_enrichment = result
             .matches
             .iter()
@@ -240,7 +220,7 @@ pub fn render_markdown(result: &ScanResult) -> String {
             lines.push("|---|---|---|---|---|---|---|---|".to_string());
             for m in &result.matches {
                 let pkg = markdown_code(m.component_name.as_deref().unwrap_or(&m.purl));
-                let ver = markdown_code(m.component_version.as_deref().unwrap_or(""));
+                let ver = version_cell(m);
                 let id = id_cell(m);
                 let sev = markdown_code(&severity_text(m).unwrap_or_default());
                 let epss = m
@@ -261,7 +241,7 @@ pub fn render_markdown(result: &ScanResult) -> String {
             lines.push("|---|---|---|---|---|---|".to_string());
             for m in &result.matches {
                 let pkg = markdown_code(m.component_name.as_deref().unwrap_or(&m.purl));
-                let ver = markdown_code(m.component_version.as_deref().unwrap_or(""));
+                let ver = version_cell(m);
                 let id = id_cell(m);
                 let sev = markdown_code(&severity_text(m).unwrap_or_default());
                 let exploited = exploited_badge(m.in_kev, m.in_euvd_kev);
@@ -283,6 +263,7 @@ pub fn render_markdown(result: &ScanResult) -> String {
 
 /// Render a Markdown report for a monorepo workspace scan (suitable for PR/MR comments).
 pub fn render_workspace_markdown(result: &WorkspaceScanResult) -> String {
+    let coverage = result.coverage();
     let ecosystems = if result.summary.ecosystems.is_empty() {
         "none".to_string()
     } else {
@@ -302,8 +283,8 @@ pub fn render_workspace_markdown(result: &WorkspaceScanResult) -> String {
             result.summary.project_count,
             ecosystems,
             result.summary.total_components,
-            result.summary.total_matches,
-            result.summary.total_kev_hits,
+            match_count(result.summary.total_matches.unwrap_or_default(), &coverage),
+            exploited_count(result.summary.total_kev_hits.unwrap_or_default(), &coverage),
             result.summary.total_unverified,
             malicious_count(result.malicious_packages().len())
         ),
@@ -315,6 +296,7 @@ pub fn render_workspace_markdown(result: &WorkspaceScanResult) -> String {
     ];
 
     for p in &result.projects {
+        let coverage = p.result.coverage();
         let eco = if p.ecosystems.is_empty() {
             "—".to_string()
         } else {
@@ -326,8 +308,8 @@ pub fn render_workspace_markdown(result: &WorkspaceScanResult) -> String {
             markdown_code(&p.relative_path),
             eco,
             p.result.sbom.components.len(),
-            p.result.matches.len(),
-            p.result.kev_hits().len()
+            match_count(p.result.matches.len(), &coverage),
+            exploited_count(p.result.kev_hits().len(), &coverage)
         ));
     }
 
@@ -345,23 +327,21 @@ pub fn render_workspace_markdown(result: &WorkspaceScanResult) -> String {
             p.result.triaged.iter().map(move |m| (path, m))
         })
         .collect();
-    if result.summary.total_matches == 0 {
-        lines.push(no_matches(
-            if triaged.is_empty() {
-                "No vulnerability matches across workspace."
-            } else {
-                "No open vulnerability matches across workspace."
-            },
-            result.looked_up(),
-            &Gaps {
-                unverified: result.summary.total_unverified,
-                place: " across the workspace",
-                unread: unread.len(),
-                rpm: result.unchecked_rpm(),
-                kev_outdated: result.kev_outdated(),
-            },
-        ));
+    if result.summary.total_matches.unwrap_or_default() == 0 {
+        lines.push(
+            no_matches(
+                if triaged.is_empty() {
+                    "No vulnerability matches across workspace."
+                } else {
+                    "No open vulnerability matches across workspace."
+                },
+                &coverage,
+            )
+            .0,
+        );
     } else {
+        let findings = result.projects.iter().flat_map(|p| &p.result.matches);
+        push_development(&mut lines, findings);
         lines.push(
             "| Project | Package | Version | ID | Severity | Exploited (KEV/EUVD) | Fix |"
                 .to_string(),
@@ -370,7 +350,7 @@ pub fn render_workspace_markdown(result: &WorkspaceScanResult) -> String {
         for p in &result.projects {
             for m in &p.result.matches {
                 let pkg = markdown_code(m.component_name.as_deref().unwrap_or(&m.purl));
-                let ver = markdown_code(m.component_version.as_deref().unwrap_or(""));
+                let ver = version_cell(m);
                 let id = id_cell(m);
                 let sev = markdown_code(&severity_text(m).unwrap_or_default());
                 let exploited = exploited_badge(m.in_kev, m.in_euvd_kev);

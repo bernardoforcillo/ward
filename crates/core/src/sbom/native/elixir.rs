@@ -3,10 +3,11 @@
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 
-use crate::models::{Completeness, Component};
+use crate::models::{Completeness, Component, DependencyScope};
 use crate::sbom::cyclonedx::component_ref;
 use crate::sbom::native::util::{
-    Known, MAX_REF_LEN, make_library_component, make_skipped_component, with_repository,
+    Known, MAX_REF_LEN, derive_scopes, make_library_component, make_skipped_component,
+    with_repository,
 };
 use crate::sbom::native::{LockfileParser, ParsedLockfile, Roots};
 
@@ -234,6 +235,77 @@ fn locked(app: String, entry: &Term) -> Locked {
     }
 }
 
+/// The direct dependencies that a `mix.exs` lists, with the use of each. It is a program, so `None`
+/// unless it has the form that `mix new` gives it: `deps: deps()`, and a function with a plain list.
+fn declared_uses(manifest: &str) -> Option<Vec<(String, Option<DependencyScope>)>> {
+    // An umbrella project, whose applications have dependencies of their own.
+    if manifest.contains("apps_path") {
+        return None;
+    }
+    let (_, after) = manifest.split_once("deps: deps()")?;
+    if !after.trim_start().starts_with([',', ']']) {
+        return None;
+    }
+    let mut bodies = ["def deps do", "defp deps do"]
+        .into_iter()
+        .flat_map(|head| manifest.split(head).skip(1));
+    let body = bodies.next().filter(|_| bodies.next().is_none())?;
+    // Phoenix writes `runtime: Mix.env() == :dev`, which does not say where a package is used.
+    let body = body.replace("Mix.env() == ", "");
+    let mut reader = Reader {
+        rest: &body,
+        terms: MAX_TERMS,
+    };
+    let Term::Sequence(items) = reader.term(0)? else {
+        return None;
+    };
+    reader.skip();
+    if !reader.rest.starts_with("end") {
+        return None;
+    }
+    let use_of = |item: &Term| {
+        let (name, options) = item.items().split_first()?;
+        // `{:a, "~> 1.0", [only: :dev]}` is the same as without brackets.
+        let options: Vec<(&str, &Term)> = options
+            .iter()
+            .flat_map(|option| match option {
+                Term::Pair(..) => std::slice::from_ref(option),
+                other => other.items(),
+            })
+            .filter_map(|option| match option {
+                Term::Pair(key, value) => Some((key.as_str(), &**value)),
+                _ => None,
+            })
+            .collect();
+        // What another folder of the project needs is in the lockfile too.
+        let is_local = |(key, _): &(&str, &Term)| matches!(*key, "path" | "in_umbrella");
+        if name.text().is_empty() || options.iter().any(is_local) {
+            return None;
+        }
+        let only = options.iter().find(|(key, _)| *key == "only");
+        let scope = only.map_or(Some(DependencyScope::Runtime), |(_, only)| {
+            let environments = match only {
+                Term::Sequence(list) => list.as_slice(),
+                single => std::slice::from_ref(*single),
+            };
+            let is = |name: &'static str| move |environment: &Term| environment.text() == name;
+            if environments.iter().any(is("prod")) {
+                Some(DependencyScope::Runtime)
+            } else if environments.is_empty() {
+                None
+            } else if environments.iter().all(is("test")) {
+                Some(DependencyScope::Test)
+            } else {
+                let is_known = |e: &Term| matches!(e.text(), "dev" | "test");
+                let is_known = environments.iter().all(is_known);
+                is_known.then_some(DependencyScope::Development)
+            }
+        });
+        Some((name.text().to_string(), scope))
+    };
+    items.iter().map(use_of).collect()
+}
+
 impl MixLockParser {
     /// The packages of a lockfile, and why some are missing, if they are.
     fn read(content: &str) -> (Vec<Locked>, Option<String>) {
@@ -291,7 +363,11 @@ impl LockfileParser for MixLockParser {
         self.parse_graph(content, None).components
     }
 
-    fn parse_graph(&self, content: &str, _manifest: Option<&str>) -> ParsedLockfile {
+    fn manifest(&self) -> Option<&'static str> {
+        Some("mix.exs")
+    }
+
+    fn parse_graph(&self, content: &str, manifest: Option<&str>) -> ParsedLockfile {
         let (found, _) = Self::read(content);
         let mut refs: HashMap<String, String> = HashMap::new();
         for package in &found {
@@ -320,6 +396,14 @@ impl LockfileParser for MixLockParser {
                 incomplete.insert(own);
             }
             out.push(comp);
+        }
+        // The lockfile does not say what is used where.
+        let seeds: Option<Vec<_>> = manifest.and_then(declared_uses).and_then(|uses| {
+            let find = |(app, scope)| Some((refs.get(&app)?.clone(), scope));
+            uses.into_iter().map(find).collect()
+        });
+        if let Some(seeds) = seeds {
+            derive_scopes(&mut out, &seeds, &BTreeSet::new(), &incomplete);
         }
         // Mix keeps entries of packages that are no longer used, and does not say what a Git package
         // needs. So one that nothing depends on is not certain to be a direct dependency.

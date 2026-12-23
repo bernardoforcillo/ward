@@ -10,7 +10,7 @@ use jiff::Timestamp;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::models::{SbomDocument, ScanResult, VulnMatch};
+use crate::models::{Coverage, SbomDocument, ScanResult, VulnMatch};
 use crate::report::openvex::{VexState, vex_state};
 use crate::report::triage::{NO_REASON, action_text, openvex_reason, statements, status_notes};
 use crate::workspace::WorkspaceScanResult;
@@ -86,7 +86,11 @@ fn add_id(group: &mut Group, system: &str, text: &str) {
     }
 }
 
-fn build<'a>(sbom: &SbomDocument, findings: impl Iterator<Item = &'a VulnMatch>) -> Value {
+fn build<'a>(
+    sbom: &SbomDocument,
+    findings: impl Iterator<Item = &'a VulnMatch>,
+    coverage: &Coverage,
+) -> Value {
     let matches = statements(findings);
     // Stable product ids, one per distinct PURL.
     let mut purls: Vec<&str> = matches.iter().map(|m| m.purl.as_str()).collect();
@@ -268,7 +272,7 @@ fn build<'a>(sbom: &SbomDocument, findings: impl Iterator<Item = &'a VulnMatch>)
         sbom.metadata.name.as_deref().unwrap_or("unknown product"),
         sbom.metadata.version.as_deref().unwrap_or("")
     );
-    json!({
+    let mut document = json!({
         "document": {
             "category": "csaf_vex",
             "csaf_version": "2.0",
@@ -297,7 +301,12 @@ fn build<'a>(sbom: &SbomDocument, findings: impl Iterator<Item = &'a VulnMatch>)
         },
         "product_tree": { "full_product_names": full_product_names },
         "vulnerabilities": vulnerabilities,
-    })
+    });
+    if let Some(note) = coverage.note() {
+        let note = json!({ "category": "general", "title": "Incomplete scan", "text": note });
+        document["document"]["notes"] = json!([note]);
+    }
+    document
 }
 
 fn add_id_front(v: &mut serde_json::Map<String, Value>, id: &str) {
@@ -332,12 +341,16 @@ fn publisher(sbom: &SbomDocument) -> (String, String, &'static str) {
 
 /// Render a CSAF 2.0 `csaf_vex` document for one scan.
 pub fn render_csaf(result: &ScanResult) -> Value {
-    build(&result.sbom, result.all_findings())
+    build(&result.sbom, result.all_findings(), &result.coverage())
 }
 
 /// Render one CSAF 2.0 `csaf_vex` document for a whole workspace.
 pub fn render_workspace_csaf(result: &WorkspaceScanResult) -> Value {
-    build(&result.merged_sbom(), result.all_findings())
+    build(
+        &result.merged_sbom(),
+        result.all_findings(),
+        &result.coverage(),
+    )
 }
 
 #[cfg(test)]
@@ -367,6 +380,7 @@ mod tests {
                 vuln("pkg:cargo/c@1.0.0", None, "GHSA-3", Some("not_affected")),
             ]
             .iter(),
+            &Coverage::default(),
         );
         assert_eq!(doc["document"]["category"], "csaf_vex");
         assert_eq!(doc["document"]["csaf_version"], "2.0");

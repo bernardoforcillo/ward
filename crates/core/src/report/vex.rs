@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::matcher::{severity_from_cvss, severity_from_cvss_v2};
-use crate::models::{SbomDocument, ScanResult, VulnMatch};
+use crate::models::{Coverage, SbomDocument, ScanResult, VulnMatch};
 use crate::report::triage::{cyclonedx_reason, fixed_text, statements};
 use crate::sbom::cyclonedx::component_ref;
 use crate::vexfile::separate_cves;
@@ -235,7 +235,14 @@ fn merge(entry: &mut Value, other: Value) {
     }
 }
 
-fn build<'a>(sbom: &SbomDocument, findings: impl Iterator<Item = &'a VulnMatch>) -> Value {
+/// Property of the metadata that says what the scan did not check.
+const GAPS_PROP: &str = "ward:scan:incomplete";
+
+fn build<'a>(
+    sbom: &SbomDocument,
+    findings: impl Iterator<Item = &'a VulnMatch>,
+    coverage: &Coverage,
+) -> Value {
     let sbom_uuid = sbom
         .serial_number
         .strip_prefix("urn:uuid:")
@@ -286,6 +293,9 @@ fn build<'a>(sbom: &SbomDocument, findings: impl Iterator<Item = &'a VulnMatch>)
         },
         "vulnerabilities": vulns,
     });
+    if let Some(note) = coverage.note() {
+        vex["metadata"]["properties"] = json!([{ "name": GAPS_PROP, "value": note }]);
+    }
     // A signed SBOM without a serial number is written without one, so there is nothing to link to.
     if !sbom.raw.contains_key("signature") || sbom.raw.contains_key("serialNumber") {
         vex["externalReferences"] = json!([{
@@ -299,12 +309,16 @@ fn build<'a>(sbom: &SbomDocument, findings: impl Iterator<Item = &'a VulnMatch>)
 
 /// Render a CycloneDX VEX document for one scan.
 pub fn render_vex(result: &ScanResult) -> Value {
-    build(&result.sbom, result.all_findings())
+    build(&result.sbom, result.all_findings(), &result.coverage())
 }
 
 /// Render one VEX document for a whole workspace, referencing the merged SBOM.
 pub fn render_workspace_vex(result: &WorkspaceScanResult) -> Value {
-    build(&result.merged_sbom(), result.all_findings())
+    build(
+        &result.merged_sbom(),
+        result.all_findings(),
+        &result.coverage(),
+    )
 }
 
 #[cfg(test)]
@@ -363,7 +377,11 @@ mod tests {
     fn a_cve_of_two_advisories_has_one_entry_per_component() {
         let found = overlapping();
         // A second project of a workspace may have the same findings.
-        let doc = build(&SbomDocument::default(), found.iter().chain(&found));
+        let doc = build(
+            &SbomDocument::default(),
+            found.iter().chain(&found),
+            &Coverage::default(),
+        );
         let entries = doc["vulnerabilities"].as_array().expect("entries");
         let ids: Vec<_> = entries.iter().filter_map(|v| v["id"].as_str()).collect();
         assert_eq!(
@@ -396,7 +414,7 @@ mod tests {
             vuln(Some("CVE-1"), "open", None),
         ];
         found[1].purl = "pkg:cargo/b@1.0.0".to_string();
-        let doc = build(&SbomDocument::default(), found.iter());
+        let doc = build(&SbomDocument::default(), found.iter(), &Coverage::default());
         assert_eq!(doc["vulnerabilities"].as_array().map(Vec::len), Some(2));
     }
 
@@ -450,13 +468,13 @@ mod tests {
         let mut sbom = SbomDocument::default();
         sbom.raw.insert("signature".into(), json!({}));
         assert!(
-            build(&sbom, std::iter::empty())
+            build(&sbom, std::iter::empty(), &Coverage::default())
                 .get("externalReferences")
                 .is_none()
         );
         sbom.raw.insert("serialNumber".into(), json!("urn:uuid:1"));
         assert!(
-            build(&sbom, std::iter::empty())
+            build(&sbom, std::iter::empty(), &Coverage::default())
                 .get("externalReferences")
                 .is_some()
         );
@@ -469,14 +487,14 @@ mod tests {
             ..SbomDocument::default()
         };
         let mut fixable = vuln(Some("CVE-2025-1"), "open", None);
-        let unknown = build(&sbom, std::iter::once(&fixable));
+        let unknown = build(&sbom, std::iter::once(&fixable), &Coverage::default());
         assert!(
             unknown["vulnerabilities"][0]
                 .get("recommendation")
                 .is_none()
         );
         fixable.fixed_versions = vec!["1.0.1".to_string()];
-        let doc = build(&sbom, std::iter::once(&fixable));
+        let doc = build(&sbom, std::iter::once(&fixable), &Coverage::default());
         assert_eq!(doc["externalReferences"][0]["url"], "urn:cdx:1111-2222/1");
         assert!(doc.get("components").is_none());
         let v = &doc["vulnerabilities"][0];

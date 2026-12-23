@@ -9,14 +9,16 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use jiff::Timestamp;
 use serde_json::{Value, json};
 
-use crate::models::{Completeness, Component, SbomDocument, SbomEntity};
+use crate::models::{Completeness, Component, NOT_LOOKED_UP, SbomDocument, SbomEntity};
 use crate::sbom::cyclonedx::{
     BSI_INFERRED_PROP, archive_url, bsi_properties, component_ref, is_left_out, is_unknown_license,
     is_valid_hash, spdx_license_expression, stated_completeness, stated_root_completeness,
     valid_hash, written_completeness,
 };
 use crate::sbom::native::util::FILENAME_PROP;
+use crate::sbom::occurrences::{Occurrences, component_key};
 use crate::sbom::spdx::license_comment;
+use crate::sbom::spdx_parse::SCOPE_COMMENT;
 
 const CONTEXT: &str = "https://spdx.org/rdf/3.0.1/spdx-context.jsonld";
 /// SPDX's own elements for "there are none" and "not known".
@@ -160,6 +162,19 @@ pub fn serialize_spdx3(document: &SbomDocument) -> Value {
     if let Some(version) = &document.metadata.version {
         root["software_packageVersion"] = json!(version);
     }
+    if let Some(image) = &document.metadata.image {
+        if let Some(purl) = image.purl() {
+            root["software_packageUrl"] = json!(purl);
+        }
+        let hash = image.manifest_hash();
+        if let Some((algorithm, value)) =
+            hash.and_then(|(alg, value)| Some((hash_algorithm(alg)?, value)))
+        {
+            root["verifiedUsing"] =
+                json!([{ "type": "Hash", "algorithm": algorithm, "hashValue": value }]);
+        }
+        root["comment"] = json!(image.comment());
+    }
     if let Some(supplier) = &document.metadata.supplier {
         let supplier_id = organization(supplier, &mut agents);
         root["originatedBy"] = json!([supplier_id]);
@@ -219,11 +234,18 @@ pub fn serialize_spdx3(document: &SbomDocument) -> Value {
             }));
         }
         let problem = (!free_text.is_empty()).then(|| {
-            let licenses = free_text.join("; ");
+            // The comment has a line for each statement.
+            let licenses = free_text.join("; ").replace('\n', " ");
             format!("Declared license is not an SPDX expression: {licenses}")
         });
-        if let Some(comment) = license_comment(problem, component) {
-            package["comment"] = json!(comment);
+        let mut comments = Vec::from_iter(license_comment(problem, component));
+        let found = document.occurrences.get(&component_key(component));
+        comments.extend(found.map(Occurrences::text));
+        if let Some(scope) = component.dependency_scope() {
+            comments.push(format!("{SCOPE_COMMENT}{}", scope.as_str()));
+        }
+        if !comments.is_empty() {
+            package["comment"] = json!(comments.join("\n"));
         }
         packages.push(package);
         if let Some(file) = file_value(document, component, &id("file", idx + 1)) {
@@ -332,7 +354,7 @@ pub fn serialize_spdx3(document: &SbomDocument) -> Value {
             .filter_map(|r| r["spdxId"].as_str().map(ToString::to_string)),
     );
 
-    graph.push(json!({
+    let mut about = json!({
         "type": "SpdxDocument",
         "spdxId": ns,
         "creationInfo": CREATION_INFO,
@@ -341,7 +363,11 @@ pub fn serialize_spdx3(document: &SbomDocument) -> Value {
         "dataLicense": data_license_id,
         "rootElement": [root_id],
         "element": all_elements,
-    }));
+    });
+    if document.not_looked_up {
+        about["comment"] = json!(NOT_LOOKED_UP);
+    }
+    graph.push(about);
     graph.extend(packages);
     graph.extend(files);
     graph.extend(license_elements);

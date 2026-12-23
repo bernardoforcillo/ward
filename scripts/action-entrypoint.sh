@@ -39,6 +39,12 @@ else
   fi
 fi
 
+# An inventory has no findings to fail on. `kev` is the default of the input, so it is no request.
+if [ "${INPUT_SBOM_ONLY:-false}" = "true" ]; then
+  set -- "$@" --sbom-only
+  [ "${INPUT_FAIL_ON:-}" != "kev" ] || INPUT_FAIL_ON=""
+fi
+
 if [ -n "${INPUT_FAIL_ON:-}" ]; then
   set -- "$@" --fail-on "$INPUT_FAIL_ON"
 fi
@@ -53,6 +59,10 @@ fi
 
 if [ -n "${INPUT_LICENSE_DENY:-}" ]; then
   set -- "$@" --license-deny "$INPUT_LICENSE_DENY"
+fi
+
+if [ "${INPUT_FAIL_ON_IGNORE_DEV:-false}" = "true" ]; then
+  set -- "$@" --fail-on-ignore-dev
 fi
 
 if [ "${INPUT_ALLOW_PARTIAL:-false}" = "true" ]; then

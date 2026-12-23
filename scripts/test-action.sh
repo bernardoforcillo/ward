@@ -39,3 +39,23 @@ sh scripts/action-entrypoint.sh 2> "$tmp/log"
 grep -q '^ward: applied .*ward.openvex.json from the scan root' "$tmp/log"
 INPUT_NO_VEX=true sh scripts/action-entrypoint.sh 2> "$tmp/log"
 if grep -q 'ward: applied' "$tmp/log"; then exit 1; fi
+if grep -q 'fail-on-ignore-dev' "$tmp/log"; then exit 1; fi
+INPUT_FAIL_ON_IGNORE_DEV=true sh scripts/action-entrypoint.sh 2> "$tmp/log"
+grep -q '^note: --fail-on-ignore-dev leaves out 0 finding' "$tmp/log"
+# An inventory needs no network, and its outputs do not pass for a clean scan.
+export INPUT_TARGET="$tmp/test.cdx.json" INPUT_OUTPUT="$tmp/inventory.json" INPUT_SBOM_ONLY=true
+: > "$GITHUB_OUTPUT"
+: > "$GITHUB_STEP_SUMMARY"
+INPUT_FAIL_ON=kev HTTPS_PROXY=http://127.0.0.1:9 sh scripts/action-entrypoint.sh
+grep -q '^scan-exit-code=0$' "$GITHUB_OUTPUT"
+grep -q '^looked-up=false$' "$GITHUB_OUTPUT"
+grep -q '^findings=$' "$GITHUB_OUTPUT"
+grep -q 'ward:vulnerability-lookup' "$INPUT_SBOM_OUTPUT"
+grep -q 'Inventory only' "$GITHUB_STEP_SUMMARY"
+status=0
+INPUT_FAIL_ON=high sh scripts/action-entrypoint.sh || status=$?
+test "$status" = 2
+status=0
+INPUT_FAIL_ON=kev INPUT_FAIL_ON_IGNORE_DEV=true sh scripts/action-entrypoint.sh 2> "$tmp/log" || status=$?
+test "$status" = 2
+grep -q -e '--fail-on-ignore-dev' "$tmp/log"

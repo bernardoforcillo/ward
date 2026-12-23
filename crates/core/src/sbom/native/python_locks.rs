@@ -6,13 +6,13 @@ use std::path::Path;
 use serde_json::{Map, Value};
 
 use super::python::{
-    LockedFile, LockedPackages, extract_sha256_token, locked_python_component, normalize_pypi_name,
-    parse_requirement, pinned_version, pyproject_direct_names, release_file,
+    LockedFile, LockedPackages, extract_sha256_token, group_scope, locked_python_component,
+    normalize_pypi_name, parse_requirement, pinned_version, pyproject_direct_names, release_file,
 };
 use super::toml;
 use super::util::{Known, make_skipped_component};
 use super::{LockfileParser, ParsedLockfile, Roots};
-use crate::models::{Completeness, Component};
+use crate::models::{Completeness, Component, DependencyScope};
 use crate::sbom::cyclonedx::component_ref;
 
 type Table = Map<String, Value>;
@@ -192,7 +192,12 @@ impl LockfileParser for PipfileLockParser {
                 let source =
                     direct_source(entry).or_else(|| unknown_index().filter(|_| !from_public));
                 let version = text(entry, "version").and_then(pinned_version);
-                let comp = component(name, version, &files, source);
+                let mut comp = component(name, version, &files, source);
+                comp.set_dependency_scope(match section {
+                    "default" => Some(DependencyScope::Runtime),
+                    "develop" => Some(DependencyScope::Development),
+                    _ => None,
+                });
                 refs.insert((section, normalize_pypi_name(name)), component_ref(&comp));
                 components.push(comp);
             }
@@ -217,6 +222,36 @@ impl LockfileParser for PipfileLockParser {
         });
         ParsedLockfile::new(components, Completeness::Unknown, BTreeSet::new(), roots)
     }
+}
+
+/// The use of a package of a `pdm.lock`, which names the groups that need it. Only the
+/// `pyproject.toml` says which groups are extras of the project, and which are for development.
+fn pdm_scope(entry: &Table, project: Option<&Table>) -> Option<DependencyScope> {
+    let groups = entry.get("groups")?.as_array()?.iter();
+    let groups: Vec<String> = groups
+        .map(|group| group.as_str().map(normalize_pypi_name))
+        .collect::<Option<_>>()?;
+    let lists = |path: &[&str], group: &str| {
+        let mut table = project;
+        for key in path {
+            table = table.and_then(|t| t.get(*key)?.as_object());
+        }
+        let mut names = table.into_iter().flat_map(Map::keys);
+        names.any(|name| normalize_pypi_name(name) == group)
+    };
+    let scopes = groups.iter().map(|group| {
+        if group == "default" || lists(&["project", "optional-dependencies"], group) {
+            Some(DependencyScope::Runtime)
+        } else if lists(&["tool", "pdm", "dev-dependencies"], group) {
+            // The older table is only for development, whatever its groups are called.
+            group_scope(group).or(Some(DependencyScope::Development))
+        } else if lists(&["dependency-groups"], group) {
+            group_scope(group)
+        } else {
+            None
+        }
+    });
+    scopes.reduce(DependencyScope::merge)?
 }
 
 /// Parses PDM's `pdm.lock`. The direct dependencies are in the `pyproject.toml` next to it.
@@ -280,7 +315,8 @@ impl LockfileParser for PdmLockParser {
                 })
                 .collect();
             let source = direct_source(entry).or_else(|| unknown_index().filter(|_| !only_public));
-            let comp = component(name, version, &files, source);
+            let mut comp = component(name, version, &files, source);
+            comp.set_dependency_scope(pdm_scope(entry, project.as_ref()));
             packages.add(name, version.unwrap_or(""), component_ref(&comp));
             let needs = entry.get("dependencies").and_then(Value::as_array);
             let needs: Vec<&str> = needs

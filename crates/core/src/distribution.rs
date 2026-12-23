@@ -728,6 +728,7 @@ mod tests {
                 sbom_supplier: None,
                 hash_download: false,
                 license_lookup: false,
+                sbom_only: false,
                 scope: crate::scope::Scope::default(),
                 notice: None,
             };

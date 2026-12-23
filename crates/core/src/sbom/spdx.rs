@@ -9,13 +9,15 @@ use jiff::Timestamp;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::models::{Completeness, Component, SbomDocument, SbomEntity};
+use crate::models::{Completeness, Component, NOT_LOOKED_UP, SbomDocument, SbomEntity};
 use crate::sbom::cyclonedx::{
     archive_url, bsi_properties, component_ref, is_left_out, is_unknown_license, is_valid_hash,
     spdx_license_expression, stated_completeness, stated_root_completeness, written_completeness,
 };
 use crate::sbom::native::rpm::LICENSE_PROP;
 use crate::sbom::native::util::{FILENAME_PROP, encode_hex};
+use crate::sbom::occurrences::component_key;
+use crate::sbom::spdx_parse::SCOPE_COMMENT;
 
 fn spdx_id(name: &str, version: Option<&str>) -> String {
     let base = format!("{name}-{}", version.unwrap_or("unknown"));
@@ -129,6 +131,14 @@ fn spdx_supplier(entity: Option<&SbomEntity>) -> String {
     }
 }
 
+fn purl_reference(purl: &str) -> Value {
+    json!([{
+        "referenceCategory": "PACKAGE-MANAGER",
+        "referenceType": "purl",
+        "referenceLocator": purl,
+    }])
+}
+
 /// Convert a normalized [`SbomDocument`] into an SPDX 2.3 JSON object including
 /// root `DESCRIBES` and package `DEPENDS_ON` relationships, `checksums`, and full license expressions.
 pub fn cyclonedx_to_spdx(document: &SbomDocument) -> Value {
@@ -152,6 +162,21 @@ pub fn cyclonedx_to_spdx(document: &SbomDocument) -> Value {
         "supplier".to_string(),
         json!(spdx_supplier(document.metadata.supplier.as_ref())),
     );
+    if let Some(image) = &document.metadata.image {
+        if let Some(purl) = image.purl() {
+            root_pkg.insert("externalRefs".to_string(), purl_reference(&purl));
+        }
+        let hash = image.manifest_hash();
+        if let Some((algorithm, value)) =
+            hash.and_then(|(alg, value)| Some((spdx_checksum_algorithm(alg)?, value)))
+        {
+            root_pkg.insert(
+                "checksums".to_string(),
+                json!([{ "algorithm": algorithm, "checksumValue": value }]),
+            );
+        }
+        root_pkg.insert("comment".to_string(), json!(image.comment()));
+    }
     packages.push(Value::Object(root_pkg));
 
     let ids = spdx_ids(&document.components);
@@ -178,16 +203,10 @@ pub fn cyclonedx_to_spdx(document: &SbomDocument) -> Value {
             pkg.insert("versionInfo".to_string(), json!(version));
         }
         if let Some(purl) = &component.purl {
-            pkg.insert(
-                "externalRefs".to_string(),
-                json!([
-                    {
-                        "referenceCategory": "PACKAGE-MANAGER",
-                        "referenceType": "purl",
-                        "referenceLocator": purl,
-                    }
-                ]),
-            );
+            pkg.insert("externalRefs".to_string(), purl_reference(purl));
+        }
+        if let Some(found) = document.occurrences.get(&component_key(component)) {
+            pkg.insert("sourceInfo".to_string(), json!(found.text()));
         }
         let checksums: Vec<Value> = component
             .hashes
@@ -230,6 +249,10 @@ pub fn cyclonedx_to_spdx(document: &SbomDocument) -> Value {
             pkg.insert("licenseComments".to_string(), json!(comment));
         }
         pkg.insert("licenseConcluded".to_string(), json!(license_expr));
+        if let Some(scope) = component.dependency_scope() {
+            let comment = format!("{SCOPE_COMMENT}{}", scope.as_str());
+            pkg.insert("comment".to_string(), json!(comment));
+        }
         packages.push(Value::Object(pkg));
     }
 
@@ -321,6 +344,9 @@ pub fn cyclonedx_to_spdx(document: &SbomDocument) -> Value {
         "packages": packages,
         "relationships": relationships,
     });
+    if document.not_looked_up {
+        out["creationInfo"]["comment"] = json!(NOT_LOOKED_UP);
+    }
     if !custom_licenses.is_empty() {
         // SPDX 2.3 requires every `LicenseRef-` to be defined in the document.
         out["hasExtractedLicensingInfos"] = custom_licenses

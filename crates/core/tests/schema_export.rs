@@ -8,7 +8,9 @@ use std::path::PathBuf;
 
 use serde_json::json;
 use ward_core::models::{OutputFormat, ScanResult};
-use ward_core::report::{format_payload, requires_findings};
+use ward_core::report::{format_payload, requires_findings, states_findings};
+use ward_core::review::Report;
+use ward_core::vexfile::decisions::{Decision, record};
 
 fn fixture() -> ScanResult {
     serde_json::from_value(json!({
@@ -22,6 +24,11 @@ fn fixture() -> ScanResult {
             },
             "root_dependencies": ["pkg:maven/org.apache.logging.log4j/log4j-core@2.14.1"],
             "root_completeness": "incomplete",
+            "occurrences": {
+                "pkg:cargo/serde@1.0.0": {
+                    "files": ["a/Cargo.lock", "b/Cargo.lock"], "more": true},
+                "pkg:npm/odd@0.1": {"files": ["web/package-lock.json"]}
+            },
             "dependency_completeness": {
                 "pkg:maven/org.apache.logging.log4j/log4j-core@2.14.1": "complete",
                 "pkg:cargo/serde@1.0.0": "complete"
@@ -38,12 +45,14 @@ fn fixture() -> ScanResult {
                 {
                     "type": "library", "name": "serde", "version": "1.0.0",
                     "purl": "pkg:cargo/serde@1.0.0",
+                    "properties": {"ward:dependency:scope": "runtime"},
                     "licenses": ["MIT/Apache-2.0"],
                     "hashes": {"SHA-256": "zz"}
                 },
                 {
                     "type": "library", "name": "odd", "version": "0.1",
                     "purl": "pkg:npm/odd@0.1",
+                    "properties": {"ward:dependency:scope": "development"},
                     "licenses": ["Custom Internal License"]
                 },
                 {
@@ -54,6 +63,7 @@ fn fixture() -> ScanResult {
                 {
                     "type": "library", "name": "libodd", "version": "1.0-1",
                     "purl": "pkg:deb/debian/libodd@1.0-1",
+                    "properties": {"ward:dependency:scope": "test"},
                     "licenses": ["MIT", "MIT OR GPL-3.0-or-later", "Custom Internal License"]
                 }
             ]
@@ -78,6 +88,7 @@ fn fixture() -> ScanResult {
             {
                 "purl": "pkg:npm/odd@0.1", "osv_id": "DSA-1-1", "cve_id": "CVE-2024-0012",
                 "severity": "HIGH", "cvss_v3": 7.5, "cvss_v4": 7.1,
+                "dependency_scope": "development",
                 "upstream": ["CVE-2024-0011", "CVE-2024-0012", "CVE-2024-0013"],
                 "cves": [
                     {"cve_id": "CVE-2024-0012", "vex_status": "affected", "triage": {
@@ -106,6 +117,42 @@ fn fixture() -> ScanResult {
     .expect("fixture parses")
 }
 
+/// The file that `ward vex add` writes, after a first decision and after more of them.
+#[test]
+fn recorded_decisions_are_valid_openvex() {
+    let report = Report::Single(Box::new(fixture()));
+    let mut text = None;
+    let decisions = [
+        ("CVE-2021-44228", "not_affected"),
+        ("RUSTSEC-2099-0001", "affected"),
+        ("CVE-2024-0011", "fixed"),
+        ("CVE-2021-44228", "under_investigation"),
+    ];
+    for (hour, (id, status)) in decisions.into_iter().enumerate() {
+        let decision = Decision {
+            id: id.to_string(),
+            status: status.to_string(),
+            justification: (status == "not_affected")
+                .then(|| "vulnerable_code_not_present".to_string()),
+            impact_statement: (status == "not_affected").then(|| "Not built.".to_string()),
+            action_statement: (status == "affected").then(|| "Update.".to_string()),
+            notes: Some("Checked.".to_string()),
+            ..Decision::default()
+        };
+        let now = format!("2026-12-02T0{hour}:00:00Z").parse().expect("time");
+        let recorded = record(text.as_deref(), Some(&report), &decision, None, now);
+        text = Some(recorded.expect("recorded").text);
+    }
+    let text = text.expect("a file");
+    let document: serde_json::Value = serde_json::from_str(&text).expect("valid JSON");
+    assert_eq!(document["statements"].as_array().map(Vec::len), Some(4));
+    assert_eq!(document["version"], 4);
+    if let Some(dir) = std::env::var_os("WARD_SCHEMA_EXPORT_DIR").map(PathBuf::from) {
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("decisions.openvex.json"), text).unwrap();
+    }
+}
+
 const OUTPUTS: [(OutputFormat, &str); 6] = [
     (OutputFormat::Cyclonedx, "sbom.cdx.json"),
     (OutputFormat::Spdx, "sbom.spdx.json"),
@@ -130,10 +177,51 @@ fn export(result: &ScanResult, format: OutputFormat, name: &str) {
     }
 }
 
+/// The inventory of a container image, for which nothing was looked up.
+fn image_inventory() -> ScanResult {
+    let digest = |digit: &str| format!("sha256:{}", digit.repeat(64));
+    let mut result = fixture();
+    result.matches.clear();
+    result.triaged.clear();
+    result.sbom.not_looked_up = true;
+    result.sbom.metadata.component_type = "container".to_string();
+    // Without an author, the metadata lists what is unknown next to the other properties.
+    result.sbom.metadata.author = None;
+    result.sbom.metadata.image = Some(
+        serde_json::from_value(json!({
+            "repository_url": "docker.io/library/fixture", "tag": "1.0",
+            "manifest_digest": digest("a"), "image_id": digest("b"),
+            "os": "linux", "architecture": "arm64", "variant": "v8",
+            "layers": [digest("c"), digest("d")], "diff_ids": [digest("e")],
+            "distribution": "alpine", "distribution_version": "3.20",
+            "distribution_name": "Alpine Linux v3.20",
+            "labels": {"org.opencontainers.image.source": "https://acme.example/src"},
+            "labels_left_out": 2
+        }))
+        .expect("image parses"),
+    );
+    result
+}
+
+#[test]
+fn an_inventory_exports_only_documents_without_findings() {
+    for (format, name) in OUTPUTS {
+        if states_findings(format) {
+            let error = format_payload(&image_inventory(), format).expect_err(name);
+            assert!(error.to_string().contains("--sbom-only"), "{error}");
+        } else {
+            export(&image_inventory(), format, &format!("image-{name}"));
+        }
+    }
+}
+
 #[test]
 fn every_format_serializes_and_optionally_exports() {
+    // With a gap, which the documents about findings state.
+    let mut result = fixture();
+    result.unverified_components = result.sbom.components[..1].to_vec();
     for (format, name) in OUTPUTS {
-        export(&fixture(), format, name);
+        export(&result, format, name);
     }
 }
 

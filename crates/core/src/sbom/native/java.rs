@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::path::Path;
 
-use crate::models::{Completeness, Component};
+use crate::models::{Completeness, Component, DependencyScope};
 use crate::sbom::cyclonedx::component_ref;
 use crate::sbom::native::pom::{Model, PomFiles, dependency_kind, in_project};
 use crate::sbom::native::util::make_skipped_component;
@@ -224,19 +224,50 @@ fn parse_pom(content: &str, model: &Model) -> ParsedLockfile {
         spans.get(next).is_some_and(|span| span.contains(&at))
     };
     let mut roots = Roots::default();
-    let mut components = Vec::new();
+    let mut components: Vec<Component> = Vec::new();
+    // Positions of the entries of `<dependencyManagement>`.
+    let mut managed_at: Vec<usize> = Vec::new();
     for span in spans(content, "<dependency>", "</dependency>") {
         let is_managed = !is_in(&managed, span.start) && !is_in(&plugins, span.start);
         // An exclusion has its own <groupId> and <artifactId>.
         let block = strip_spans(&content[span.clone()], "<exclusions>", "</exclusions>");
-        let Some(comp) = maven_dependency(&block, model, is_managed) else {
+        let Some(mut comp) = maven_dependency(&block, model, is_managed) else {
             continue;
         };
+        comp.set_dependency_scope(match extract_xml_tag(&block, "scope").as_deref() {
+            _ if is_in(&plugins, span.start) => Some(DependencyScope::Development),
+            // Only defaults for whoever asks for the package. Another module may state its own scope, so
+            // `test` here does not say that the package is only for tests.
+            _ if is_in(&managed, span.start) => None,
+            Some("test") => Some(DependencyScope::Test),
+            Some("compile" | "runtime") => Some(DependencyScope::Runtime),
+            // `provided` and `system` say nothing about the product, and without a scope a managed
+            // entry, maybe of a parent that was not found, can state one.
+            _ => None,
+        });
+        if is_in(&managed, span.start) {
+            managed_at.push(components.len());
+        }
         // Managed, plugin and profile dependencies are listed, but the project may not use them.
         if is_managed && !is_in(&profiles, span.start) {
             roots.add(Some(&component_ref(&comp)));
         }
         components.push(comp);
+    }
+    // An entry that only manages the version of a package is no use of it.
+    let mut used: BTreeMap<String, Option<DependencyScope>> = BTreeMap::new();
+    for (at, comp) in components.iter().enumerate() {
+        if managed_at.binary_search(&at).is_err() {
+            let scope = comp.dependency_scope();
+            used.entry(component_ref(comp))
+                .and_modify(|known| *known = DependencyScope::merge(*known, scope))
+                .or_insert(scope);
+        }
+    }
+    for at in managed_at {
+        if let Some(scope) = used.get(&component_ref(&components[at])) {
+            components[at].set_dependency_scope(*scope);
+        }
     }
     // A parent, a module or a profile can add dependencies this file does not show.
     if ["<parent>", "<modules>", "<profiles>"]
@@ -251,6 +282,52 @@ fn parse_pom(content: &str, model: &Model) -> ParsedLockfile {
         BTreeSet::new(),
         Some(roots),
     )
+}
+
+/// What the packages of a Gradle configuration are used for, if it is one that Gradle, its own
+/// plugins or those for Kotlin and Android create. A build can add others with any meaning.
+fn gradle_scope(configuration: &str) -> Option<DependencyScope> {
+    const TOOLS: [&str; 10] = [
+        "checkstyle",
+        "codenarc",
+        "jacocoAgent",
+        "jacocoAnt",
+        "kotlinBuildToolsApiClasspath",
+        "kotlinCompilerClasspath",
+        "kotlinCompilerPluginClasspath",
+        "kotlinKlibCommonizerClasspath",
+        "pmd",
+        "spotbugs",
+    ];
+    if TOOLS.contains(&configuration) {
+        return Some(DependencyScope::Development);
+    }
+    let (source_set, is_processor) = [
+        ("untimeClasspath", false),
+        ("ompileClasspath", false),
+        ("nnotationProcessor", true),
+        ("nnotationProcessorClasspath", true),
+    ]
+    .into_iter()
+    .find_map(|(end, is_processor)| {
+        // The first letter is a capital one unless the source set is `main`, which is left out.
+        let rest = configuration.strip_suffix(end)?;
+        let source_set = rest.strip_suffix(['r', 'R', 'c', 'C', 'a', 'A'])?;
+        Some((source_set, is_processor))
+    })?;
+    let is_test = source_set == "test"
+        || source_set.ends_with("UnitTest")
+        || source_set.ends_with("AndroidTest");
+    let is_product = matches!(source_set, "" | "release" | "debug" | "production")
+        || source_set.ends_with("Release");
+    match (is_test, is_product) {
+        (true, _) => Some(DependencyScope::Test),
+        (_, true) if is_processor => Some(DependencyScope::Development),
+        // What is only there to compile, such as `compileOnly`, can be part of the product's
+        // surroundings.
+        (_, true) if configuration.ends_with("untimeClasspath") => Some(DependencyScope::Runtime),
+        _ => None,
+    }
 }
 
 /// Parses Gradle `gradle.lockfile` (`group:artifact:version=configs`).
@@ -273,14 +350,18 @@ impl LockfileParser for GradleLockParser {
             if line.is_empty() || line.starts_with('#') || line.starts_with("empty=") {
                 continue;
             }
-            let coord = line.split('=').next().unwrap_or("").trim();
+            let (coord, configurations) = line.split_once('=').unwrap_or((line, ""));
+            let coord = coord.trim();
             let parts: Vec<&str> = coord.split(':').collect();
             if parts.len() == 3
                 && !parts[0].is_empty()
                 && !parts[1].is_empty()
                 && !parts[2].is_empty()
             {
-                out.push(make_maven_component(parts[0], parts[1], parts[2]));
+                let mut comp = make_maven_component(parts[0], parts[1], parts[2]);
+                let scopes = configurations.split(',').map(|c| gradle_scope(c.trim()));
+                comp.set_dependency_scope(scopes.reduce(DependencyScope::merge).flatten());
+                out.push(comp);
             }
         }
         out

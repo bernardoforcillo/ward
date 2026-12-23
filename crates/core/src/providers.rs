@@ -292,24 +292,31 @@ impl SbomProvider for NativeSbomProvider {
 }
 
 /// Default [`AdvisoryProvider`] backed by the OSV API and local SQLite cache.
+///
+/// Share one provider between the projects of a scan: once OSV cannot be reached, it stops asking.
+/// What it was not asked for stays unverified.
 pub struct OsvAdvisoryProvider<'a> {
     cache: &'a Cache,
+    connection: osv::Connection,
 }
 
 impl<'a> OsvAdvisoryProvider<'a> {
     /// Create an OSV advisory provider using `cache`.
     pub fn new(cache: &'a Cache) -> Self {
-        Self { cache }
+        Self {
+            cache,
+            connection: osv::Connection::default(),
+        }
     }
 }
 
 impl AdvisoryProvider for OsvAdvisoryProvider<'_> {
     fn query_purls(&self, purls: &[String]) -> Result<AdvisoryBatchResult> {
-        osv::query_batch(purls, self.cache)
+        osv::query_batch_over(purls, self.cache, &self.connection)
     }
 
     fn rate_unscored(&self, matches: &mut [VulnMatch]) -> Result<Vec<String>> {
-        osv::rate_unscored(matches, self.cache)
+        osv::rate_unscored(matches, self.cache, &self.connection)
     }
 }
 
@@ -337,7 +344,12 @@ impl<'a> CisaKevProvider<'a> {
         if let Some(index) = self.loaded.get() {
             return Ok(index.clone());
         }
-        let index = kev::load_catalog_with(self.cache, self.force_refresh, refresh)?;
+        let index = match kev::load_catalog_with(self.cache, self.force_refresh, refresh) {
+            // The inventory and the advisories are still worth reporting. The status keeps the scan
+            // from passing.
+            Err(WardError::Kev(reason)) => kev::KevIndex::unavailable(&reason),
+            index => index?,
+        };
         Ok(self.loaded.get_or_init(|| index).clone())
     }
 }
@@ -974,6 +986,7 @@ mod tests {
                 sbom_supplier: None,
                 hash_download: false,
                 license_lookup: false,
+                sbom_only: false,
                 scope: crate::scope::Scope::default(),
                 notice: None,
             };

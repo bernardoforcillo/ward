@@ -5,10 +5,35 @@ All notable changes to this project will be documented here.
 ## Unreleased
 
 ### Added
+- Ward records whether a lockfile lists a package only for development or tests (npm, pnpm, Poetry, uv, Pipenv,
+  PDM, Composer, Maven, Gradle, `packages.config` and Mix), in the property `ward:dependency:scope`. Runtime
+  use anywhere wins, and what a file does not state stays unknown. Groups of Poetry, uv and PDM count only when
+  their name says what they are for. The table, Markdown, JSON, SARIF, CycloneDX and SPDX show it.
+- `--fail-on-ignore-dev` (Action input `fail-on-ignore-dev`) leaves findings in packages only for development or
+  tests out of the `--fail-on` decision and always prints how many. Known malicious packages still fail the scan.
+- `ward vex add` records a triage decision in `ward.openvex.json`, with the affected packages taken from the last
+  scan or `--report`. Earlier decisions stay in the file. `ward vex list` shows the decisions and whether they
+  match a finding, count for only some of its CVEs, or were not checked.
+- `ward scan --sbom-only` writes the inventory without looking for vulnerabilities, and without network access
+  for local targets. Every output says that nothing was looked up, and `ward report`, `ward review`,
+  `ward history` and the MCP server show it. Formats, gates and options about findings are refused. The Action
+  has the input `sbom-only` and the output `looked-up`.
+- SBOMs of container images identify the image in CycloneDX, SPDX 2.3 and SPDX 3: a `pkg:oci` package URL (for
+  images from a registry), the manifest digest as hash, platform, image ID, layer digests, operating system and
+  labels. Name, version and `bom-ref` are unchanged.
+- Components of directory and file scans name the files they were found in: `evidence.occurrences` in CycloneDX,
+  `sourceInfo` in SPDX 2.3 and the package comment in SPDX 3, with paths relative to the scanned directory.
+- `ward review --json`, `ward history` and the MCP tools `ward_summary` and `ward_findings` have the fields
+  `not_looked_up` and `kev_unavailable`. A review also says when the baseline had no CISA KEV catalog.
 - Packages that `package-lock.json` (version 2 and 3), `pnpm-lock.yaml` or `composer.lock` marks as
   deprecated or abandoned are listed in the table and Markdown, and recorded in the properties
   `ward:lifecycle:status` and `ward:lifecycle:note` in JSON and CycloneDX. This is information only and does
   not change the exit code.
+- An incomplete scan is marked in SARIF (a failed invocation with a notification), CycloneDX VEX (the property
+  `ward:scan:incomplete`) and CSAF (a document note).
+- Reviews, `ward history` and MCP have the fields `nothing_answered`, `kev_outdated` and `kev_fetched_at`, and
+  reviews also `not_checked_again`.
+- `ward vex add` prints every CVE and advisory that the new decision counts for, and the CVEs it leaves open.
 - Examples for uploading an SBOM to Dependency-Track and for signing or attesting it with cosign or GitHub
   attestations.
 - Opt-in check history and baseline storage with local, mounted directory and S3 backends.
@@ -32,8 +57,7 @@ All notable changes to this project will be documented here.
   central package management (`Directory.Packages.props`). Only exact versions are looked up; ranges,
   floating versions and unresolved properties are listed with the reason. Warnings say that the packages
   they depend on are unknown, and when an imported file was not read.
-- `packages.config` of NuGet is read. Packages only needed for development have the property
-  `nuget:developmentDependency`. A file that can also be one of Chocolatey is listed without PURLs.
+- `packages.config` of NuGet is read. A file that can also be one of Chocolatey is listed without PURLs.
 - `pom.xml` files take properties and managed versions from their parent POMs inside the scanned directory.
 - `mix.lock` and `Podfile.lock` give the dependencies between packages, and `Podfile.lock` the direct ones.
 - Dependencies in `vcpkg.json` without an exact version, and those of features, are listed as not looked up.
@@ -127,6 +151,21 @@ All notable changes to this project will be documented here.
   SPDX, and a warning counts the declared licenses it cannot read.
 
 ### Changed
+- A scan without any CISA KEV catalog writes the requested files instead of stopping before them. It still exits
+  with code 2, also with `--allow-partial`.
+- Numbers that a scan could not know are no longer 0, but `null` in JSON and MCP, empty in the Action outputs and
+  named as unknown in text: exploited and newly exploited findings when there was no CISA KEV catalog, or an
+  outdated one, and none is known; findings when none is known and packages could not be verified or files not
+  read; what is newly exploited or removed without a baseline; and all numbers of findings after `--sbom-only`.
+  In the JSON of a monorepo this concerns `summary.total_matches` and `summary.total_kev_hits`.
+- After an incomplete scan without open findings Ward writes no SARIF file, and without any findings no
+  CycloneDX VEX, because both would read as clean and an uploaded empty SARIF file closes all alerts of code
+  scanning. A file of an earlier scan is removed, and `ward report` exits with code 2.
+- `in_kev` is `null` in SARIF and MCP for a finding that is not marked when there was no current CISA KEV
+  catalog. The Action output `looked-up` is also `false` when no component could be verified.
+- When OSV cannot be reached after all retries, the scan stops asking it instead of waiting again for every batch
+  and project. What was not asked for stays unverified.
+- CycloneDX output sets `scope: excluded` for packages that the lockfiles list only for tests.
 - `Wrote ...` messages of `--output` are printed on `stderr` instead of `stdout`.
 - Markdown reports show names, versions, IDs, paths and warnings as code spans.
 - The local cache keeps the last five scans instead of all of them and no longer stores components and matches in separate tables.
@@ -276,6 +315,16 @@ All notable changes to this project will be documented here.
   ones have are reported as not read (exit code 2) instead of being ignored or taking minutes.
 
 ### Fixed
+- A VEX statement on one CVE closed the finding of another CVE when the advisories list both as aliases, such as
+  CVE-2022-31042 and CVE-2022-31043 of guzzle. Each CVE is now decided on its own, and `ward vex add` leaves
+  out an alias that also names another vulnerability of the package. For a finding with several CVEs, a
+  `not_affected` statement has to name the CVEs or the advisory of the finding, no longer only an alias
+  of it. Statements that keep a finding open still count through any alias.
+- `ward review` listed findings as no longer observed when their packages could not be verified or read.
+- `ward vex add` did not show an earlier decision that it replaces when that one has another ID.
+- Several `ward vex add` at the same time lost decisions. They now wait for each other.
+- A package with the scope `test` in a Maven `<dependencyManagement>` counted as only for tests, also when a
+  module uses it at another scope.
 - `ward scan . | head` and other commands panicked with exit code 101 when the reader closed the pipe. Ward
   now finishes and keeps its exit code, so a failed gate still exits with 1.
 - Text files in images that are only named like a requirements file, such as a help page of Mercurial, were

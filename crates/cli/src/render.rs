@@ -3,10 +3,10 @@
 use std::env;
 use std::io::{self, IsTerminal, Write};
 
-use ward_core::models::{ScanResult, UnreadInput, VulnMatch};
+use ward_core::models::{Coverage, NOT_LOOKED_UP, ScanResult, UnreadInput, VulnMatch};
 use ward_core::report::{
-    DISCLAIMER, LIFECYCLE_NOTE, LifecycleRow, fixed_in, lifecycle_rows, open_vex_status,
-    triaged_rows, vex_summary,
+    DISCLAIMER, LIFECYCLE_NOTE, LifecycleRow, UNKNOWN, development_note, fixed_in, lifecycle_rows,
+    no_matches, open_vex_status, scope_note, triaged_rows, unknown_exploited, vex_summary,
 };
 use ward_core::sanitize::terminal;
 use ward_core::workspace::WorkspaceScanResult;
@@ -193,6 +193,9 @@ fn write_finding_card(
     if let Some(euvd) = m.euvd_id.as_deref() {
         meta_tags.push(cyan(&format!("[{}]", terminal(euvd)), color));
     }
+    if let Some(note) = scope_note(m) {
+        meta_tags.push(dim(&format!("[{note}]"), color));
+    }
     if let Some(status) = open_vex_status(m) {
         meta_tags.push(dim(&format!("[VEX: {}]", terminal(&status)), color));
     }
@@ -335,62 +338,19 @@ fn triaged_note(triaged: &[(&str, &VulnMatch)]) -> String {
     }
 }
 
-/// Shown instead of "clean" when there was nothing to look up.
-const NOTHING_CHECKED: &str = "Nothing was checked: no supported dependency files were found, or none of their packages could be looked up.";
-
-/// What a scan did not cover.
-struct Gaps {
-    unverified: usize,
-    unread: usize,
-    /// Which RPM packages were not checked.
-    rpm: Option<String>,
-    kev_outdated: bool,
+/// Verdict of a scan without matches.
+fn write_no_matches(out: &mut impl Write, clean: &str, coverage: &Coverage, color: bool) {
+    let (text, is_clean) = no_matches(clean, coverage);
+    let mark = match is_clean {
+        true => green("✓", color),
+        false => yellow("▲", color),
+    };
+    let _ = writeln!(out, "  {mark} {text}");
 }
 
-/// Verdict of a scan without matches. Only a scan that checked something, read everything
-/// and had a current KEV catalog is called clean.
-fn write_no_matches(
-    out: &mut impl Write,
-    clean: &str,
-    looked_up: usize,
-    missing: Gaps,
-    color: bool,
-) {
-    let Gaps {
-        unverified,
-        unread,
-        rpm,
-        kev_outdated,
-    } = missing;
-    let mut gaps = Vec::new();
-    if unverified > 0 {
-        gaps.push(format!("{unverified} component(s) could not be verified"));
-    }
-    if unread > 0 {
-        gaps.push(format!("{unread} input(s) could not be read"));
-    }
-    let has_rpm_gap = rpm.is_some();
-    gaps.extend(rpm);
-    if kev_outdated {
-        gaps.push("the CISA KEV catalog is outdated".to_string());
-    }
-    let _ = if !gaps.is_empty() {
-        writeln!(
-            out,
-            "  {} No vulnerability matches{}; {}.",
-            yellow("▲", color),
-            if unverified > 0 || unread > 0 || has_rpm_gap {
-                " among verified components"
-            } else {
-                ""
-            },
-            gaps.join(" and ")
-        )
-    } else if looked_up == 0 {
-        writeln!(out, "  {} {NOTHING_CHECKED}", yellow("▲", color))
-    } else {
-        writeln!(out, "  {} {clean}", green("✓", color))
-    };
+/// Instead of a verdict, for a scan that only took the inventory.
+fn write_not_looked_up(out: &mut Vec<u8>, color: bool) {
+    let _ = writeln!(out, "  {} {NOT_LOOKED_UP}\n", yellow("▲", color));
 }
 
 fn write_unread(out: &mut impl Write, unread: &[UnreadInput], color: bool) {
@@ -407,10 +367,18 @@ fn write_unread(out: &mut impl Write, unread: &[UnreadInput], color: bool) {
 
 /// Format the one-line completion summary for a single-target scan.
 pub fn format_completion_banner(result: &ScanResult) -> String {
+    if result.sbom.not_looked_up {
+        let components = result.sbom.components.len();
+        return format!("[!] Inventory complete: {components} components. {NOT_LOOKED_UP}");
+    }
     if result.looked_up() == 0 && result.matches.is_empty() {
         return "[!] Scan complete: no components were checked.".to_string();
     }
     let total = result.matches.len();
+    let triaged = triaged_note(&result.triaged.iter().map(|m| ("", m)).collect::<Vec<_>>());
+    if let Some(note) = incomplete_note("Scan", total, &result.coverage()) {
+        return note + &triaged;
+    }
     let match_word = if total == 1 { "match" } else { "matches" };
     let critical = result
         .matches
@@ -423,7 +391,6 @@ pub fn format_completion_banner(result: &ScanResult) -> String {
         })
         .count();
     let exploited_count = result.kev_hits().len();
-    let triaged = triaged_note(&result.triaged.iter().map(|m| ("", m)).collect::<Vec<_>>());
     let malicious = malicious_note(&result.malicious_packages());
     if exploited_count > 0 {
         format!(
@@ -528,6 +495,17 @@ pub fn malicious_text(packages: &[&VulnMatch]) -> Option<String> {
     )))
 }
 
+/// How many of the open findings are in packages that are only for development, if any.
+fn write_development<'a>(
+    out: &mut impl Write,
+    findings: impl Iterator<Item = &'a VulnMatch>,
+    color: bool,
+) {
+    if let Some(note) = development_note(findings) {
+        let _ = writeln!(out, "  {} {note}", dim("Of these:  ", color));
+    }
+}
+
 fn write_malicious(out: &mut impl Write, packages: &[&VulnMatch], color: bool) {
     if let Some(text) = malicious_text(packages) {
         let _ = writeln!(out, "  {}", red_bold(&format!("▲ {text}"), color));
@@ -537,6 +515,48 @@ fn write_malicious(out: &mut impl Write, packages: &[&VulnMatch], color: bool) {
 /// End of a completion banner when packages are known to be malicious.
 fn malicious_note(packages: &[&VulnMatch]) -> String {
     malicious_text(packages).map_or_else(String::new, |text| format!(" {text}."))
+}
+
+/// A number of findings, or `unknown` when nobody knows it. Zero is only good news when it is known.
+fn count_or_unknown(
+    count: Option<usize>,
+    unknown: &str,
+    style: fn(&str, bool) -> String,
+    color: bool,
+) -> String {
+    match count {
+        None => yellow(unknown, color),
+        Some(0) => green("0", color),
+        Some(count) => style(&count.to_string(), color),
+    }
+}
+
+/// The numbers of matches and of exploited ones, or why nobody knows them.
+fn match_counts(
+    matches: usize,
+    exploited: usize,
+    coverage: &Coverage,
+    color: bool,
+) -> (String, String) {
+    let (no_matches, no_exploited) = match coverage.not_looked_up {
+        true => ("not looked up", "not looked up"),
+        false => (UNKNOWN, unknown_exploited(coverage)),
+    };
+    let (matches, exploited) = (coverage.findings(matches), coverage.exploited(exploited));
+    (
+        count_or_unknown(matches, no_matches, yellow, color),
+        count_or_unknown(exploited, no_exploited, red_bold, color),
+    )
+}
+
+/// The completion line of a scan that found nothing, but did not check everything it should have.
+fn incomplete_note(what: &str, total: usize, coverage: &Coverage) -> Option<String> {
+    (total == 0 && !coverage.is_complete()).then(|| {
+        format!(
+            "[!] {what} incomplete: no matches found, but {}.",
+            coverage.gaps().join(" and ")
+        )
+    })
 }
 
 fn write_table(out: &mut Vec<u8>, result: &ScanResult, color: bool) {
@@ -564,16 +584,8 @@ fn write_table(out: &mut Vec<u8>, result: &ScanResult, color: bool) {
     let unverified_count = result.unverified_components.len();
     let sev_counts = count_severities(result.matches.iter());
 
-    let match_str = if match_count > 0 {
-        yellow(&match_count.to_string(), color)
-    } else {
-        green("0", color)
-    };
-    let exp_str = if exploited_count > 0 {
-        red_bold(&exploited_count.to_string(), color)
-    } else {
-        green("0", color)
-    };
+    let coverage = result.coverage();
+    let (match_str, exp_str) = match_counts(match_count, exploited_count, &coverage, color);
     let unv_str = if unverified_count > 0 {
         yellow(&unverified_count.to_string(), color)
     } else {
@@ -599,6 +611,7 @@ fn write_table(out: &mut Vec<u8>, result: &ScanResult, color: bool) {
             dim("Severity:  ", color),
             format_severity_strip(&sev_counts, color)
         );
+        write_development(out, result.matches.iter(), color);
     }
 
     write_malicious(out, &result.malicious_packages(), color);
@@ -612,6 +625,9 @@ fn write_table(out: &mut Vec<u8>, result: &ScanResult, color: bool) {
     write_triaged(out, &triaged, color);
     write_lifecycle(out, &lifecycle_rows([(None, &result.sbom)]), color);
 
+    if result.sbom.not_looked_up {
+        return write_not_looked_up(out, color);
+    }
     if result.matches.is_empty() {
         write_no_matches(
             out,
@@ -620,13 +636,7 @@ fn write_table(out: &mut Vec<u8>, result: &ScanResult, color: bool) {
             } else {
                 "No open vulnerability matches."
             },
-            result.looked_up(),
-            Gaps {
-                unverified: unverified_count,
-                unread: result.sbom.unread_inputs.len(),
-                rpm: result.unchecked_rpm(),
-                kev_outdated: result.kev_outdated(),
-            },
+            &coverage,
             color,
         );
         let _ = writeln!(out, "\n  {}\n", dim(&format!("ⓘ {DISCLAIMER}"), color));
@@ -676,10 +686,16 @@ fn write_table(out: &mut Vec<u8>, result: &ScanResult, color: bool) {
 
 /// Format the one-line completion summary for a monorepo workspace scan.
 pub fn format_workspace_completion_banner(result: &WorkspaceScanResult) -> String {
-    let total = result.summary.total_matches;
+    if result.not_looked_up() {
+        return format!(
+            "[!] Workspace inventory complete ({} projects): {} components. {NOT_LOOKED_UP}",
+            result.summary.project_count, result.summary.total_components
+        );
+    }
+    let total = result.summary.total_matches.unwrap_or_default();
     let match_word = if total == 1 { "match" } else { "matches" };
     let critical = result.total_critical();
-    let exploited_count = result.summary.total_kev_hits;
+    let exploited_count = result.summary.total_kev_hits.unwrap_or_default();
     let projects = result.summary.project_count;
     let triaged: Vec<_> = result
         .projects
@@ -694,6 +710,10 @@ pub fn format_workspace_completion_banner(result: &WorkspaceScanResult) -> Strin
         return format!(
             "[!] Workspace scan complete ({projects} projects): no components were checked."
         );
+    }
+    let what = format!("Workspace scan ({projects} projects)");
+    if let Some(note) = incomplete_note(&what, total, &result.coverage()) {
+        return note + &triaged;
     }
     let malicious = malicious_note(&result.malicious_packages());
     if exploited_count > 0 {
@@ -716,9 +736,9 @@ pub fn print_workspace_completion_banner(result: &WorkspaceScanResult, to_stderr
         io::stdout().is_terminal()
     };
     let color = use_color(is_tty);
-    let styled = if result.summary.total_kev_hits > 0 || result.total_critical() > 0 {
+    let styled = if result.summary.total_kev_hits > Some(0) || result.total_critical() > 0 {
         red_bold(&line, color)
-    } else if result.summary.total_matches > 0
+    } else if result.summary.total_matches > Some(0)
         || result.looked_up() == 0
         || result.has_unverified()
         || result.unchecked_rpm().is_some()
@@ -755,6 +775,13 @@ fn write_workspace_table(out: &mut Vec<u8>, result: &WorkspaceScanResult, color:
         )
     );
 
+    let coverage = result.coverage();
+    let (match_str, exp_str) = match_counts(
+        result.summary.total_matches.unwrap_or_default(),
+        result.summary.total_kev_hits.unwrap_or_default(),
+        &coverage,
+        color,
+    );
     let ecosystems = if result.summary.ecosystems.is_empty() {
         "none".to_string()
     } else {
@@ -770,17 +797,9 @@ fn write_workspace_table(out: &mut Vec<u8>, result: &WorkspaceScanResult, color:
         dim("Components:", color),
         bold(&result.summary.total_components.to_string(), color),
         dim("Matches:", color),
-        if result.summary.total_matches > 0 {
-            yellow(&result.summary.total_matches.to_string(), color)
-        } else {
-            green("0", color)
-        },
+        match_str,
         dim("Exploited (KEV/EUVD):", color),
-        if result.summary.total_kev_hits > 0 {
-            red_bold(&result.summary.total_kev_hits.to_string(), color)
-        } else {
-            green("0", color)
-        },
+        exp_str,
         dim("Unverified:", color),
         if result.summary.total_unverified > 0 {
             yellow(&result.summary.total_unverified.to_string(), color)
@@ -788,7 +807,7 @@ fn write_workspace_table(out: &mut Vec<u8>, result: &WorkspaceScanResult, color:
             dim("0", color)
         }
     );
-    if result.summary.total_matches > 0 {
+    if result.summary.total_matches > Some(0) {
         let sev_counts =
             count_severities(result.projects.iter().flat_map(|p| p.result.matches.iter()));
         let _ = writeln!(
@@ -797,6 +816,8 @@ fn write_workspace_table(out: &mut Vec<u8>, result: &WorkspaceScanResult, color:
             dim("Severity:  ", color),
             format_severity_strip(&sev_counts, color)
         );
+        let findings = result.projects.iter().flat_map(|p| &p.result.matches);
+        write_development(out, findings, color);
     }
 
     write_malicious(out, &result.malicious_packages(), color);
@@ -842,7 +863,8 @@ fn write_workspace_table(out: &mut Vec<u8>, result: &WorkspaceScanResult, color:
             red_bold("●", color)
         } else if m_cnt > 0 {
             yellow("●", color)
-        } else if p.result.has_unverified()
+        } else if p.result.sbom.not_looked_up
+            || p.result.has_unverified()
             || p.result.unchecked_rpm().is_some()
             || p.result.kev_outdated()
         {
@@ -852,12 +874,18 @@ fn write_workspace_table(out: &mut Vec<u8>, result: &WorkspaceScanResult, color:
         };
         let _ = writeln!(
             out,
-            "  {icon} {}  {}  {}  ({} components, {} matches{})",
+            "  {icon} {}  {}  {}  ({} components, {}{})",
             bold(&format!("{:<name_w$}", terminal(&p.name)), color),
             dim(&format!("{:<path_w$}", terminal(&p.relative_path)), color),
             cyan(&eco, color),
             p.result.sbom.components.len(),
-            m_cnt,
+            match p.result.sbom.not_looked_up {
+                true => "not looked up".to_string(),
+                false => match p.result.coverage().findings(m_cnt) {
+                    Some(count) => format!("{count} matches"),
+                    None => "matches unknown".to_string(),
+                },
+            },
             if e_cnt > 0 {
                 format!(", {} exploited", red_bold(&e_cnt.to_string(), color))
             } else {
@@ -891,6 +919,9 @@ fn write_workspace_table(out: &mut Vec<u8>, result: &WorkspaceScanResult, color:
     let sboms = sboms.map(|p| (Some(p.relative_path.as_str()), &p.result.sbom));
     write_lifecycle(out, &lifecycle_rows(sboms), color);
 
+    if result.not_looked_up() {
+        return write_not_looked_up(out, color);
+    }
     if all_matches.is_empty() {
         write_no_matches(
             out,
@@ -899,13 +930,7 @@ fn write_workspace_table(out: &mut Vec<u8>, result: &WorkspaceScanResult, color:
             } else {
                 "No open vulnerability matches."
             },
-            result.looked_up(),
-            Gaps {
-                unverified: result.summary.total_unverified,
-                unread: unread.len(),
-                rpm: result.unchecked_rpm(),
-                kev_outdated: result.kev_outdated(),
-            },
+            &coverage,
             color,
         );
         let _ = writeln!(out, "\n  {}\n", dim(&format!("ⓘ {DISCLAIMER}"), color));

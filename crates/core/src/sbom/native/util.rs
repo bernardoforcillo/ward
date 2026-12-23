@@ -1,12 +1,12 @@
 //! Shared helpers for native lockfile parsers (component construction, dependency resolution, and hash decoding).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::models::{
-    Component, LIFECYCLE_NOTE_PROP, LIFECYCLE_STATUS_PROP, SbomEntity, UnreadInput,
+    Component, DependencyScope, LIFECYCLE_NOTE_PROP, LIFECYCLE_STATUS_PROP, SbomEntity, UnreadInput,
 };
-use crate::sbom::native::dotnet::DEVELOPMENT_PROP;
+use crate::sbom::cyclonedx::component_ref;
 use crate::sbom::native::jar::ARCHIVE_PATH_PROP;
 use crate::sbom::purl::normalize_purl;
 
@@ -190,9 +190,112 @@ pub(crate) fn merge_lifecycle(known: &mut Component, other: &Component) {
     }
 }
 
-/// Whether the files read so far list `comp` only for development.
-fn is_development(comp: &Component) -> bool {
-    comp.properties.contains_key(DEVELOPMENT_PROP)
+/// The components with each ref.
+fn by_ref(components: &[Component]) -> HashMap<String, Vec<usize>> {
+    let mut by_ref: HashMap<String, Vec<usize>> = HashMap::new();
+    for (at, comp) in components.iter().enumerate() {
+        by_ref.entry(component_ref(comp)).or_default().push(at);
+    }
+    by_ref
+}
+
+/// Record what the `components` of a lockfile are used for that only says it of the direct
+/// dependencies, `seeds`, and names all edges between packages.
+///
+/// A package gets the strongest use that leads to it. Whatever no seed leads to is unknown, and so
+/// is what it needs. `members` are the scanned projects themselves, whose dependencies are seeds.
+/// When something that is not only for development has a dependency that could not be found, listed
+/// in `incomplete`, any package could be that one, and none is called one for development.
+pub(crate) fn derive_scopes(
+    components: &mut [Component],
+    seeds: &[(String, Option<DependencyScope>)],
+    members: &BTreeSet<String>,
+    incomplete: &BTreeSet<String>,
+) {
+    let by_ref = by_ref(components);
+    let at = |id: &String| by_ref.get(id).into_iter().flatten().copied();
+    let is_member: Vec<bool> = components
+        .iter()
+        .map(|comp| members.contains(&component_ref(comp)))
+        .collect();
+    let spread = |seen: &mut Vec<bool>, mut queue: Vec<usize>| {
+        let mut reached = Vec::new();
+        while let Some(next) = queue.pop() {
+            if is_member[next] || std::mem::replace(&mut seen[next], true) {
+                continue;
+            }
+            reached.push(next);
+            queue.extend(components[next].dependencies.iter().flat_map(at));
+        }
+        reached
+    };
+    let all_seeds = seeds.iter().flat_map(|(id, _)| at(id)).collect();
+    let mut declared = vec![false; components.len()];
+    spread(&mut declared, all_seeds);
+
+    let mut seen = vec![false; components.len()];
+    let mut scopes = vec![None; components.len()];
+    let mut is_certain = true;
+    for scope in [
+        Some(DependencyScope::Runtime),
+        None,
+        Some(DependencyScope::Development),
+        Some(DependencyScope::Test),
+    ] {
+        let mut from: Vec<usize> = seeds
+            .iter()
+            .filter(|(_, stated)| *stated == scope)
+            .flat_map(|(id, _)| at(id))
+            .collect();
+        if scope.is_none() {
+            from.extend((0..components.len()).filter(|at| !declared[*at]));
+        }
+        let is_other = scope.is_some_and(|scope| scope != DependencyScope::Runtime);
+        for at in spread(&mut seen, from) {
+            is_certain &= is_other || !incomplete.contains(&component_ref(&components[at]));
+            scopes[at] = scope.filter(|_| !is_other || is_certain);
+        }
+    }
+    for (comp, scope) in components.iter_mut().zip(scopes) {
+        comp.set_dependency_scope(scope);
+    }
+}
+
+/// Whatever a package needs is used wherever the package is. Files that list the same packages can
+/// say different things about them, so make sure of it after joining them.
+pub(crate) fn spread_runtime_use(components: &mut [Component]) {
+    let mut scopes: Vec<Option<DependencyScope>> =
+        components.iter().map(Component::dependency_scope).collect();
+    let is_limited = |scope: Option<DependencyScope>| {
+        scope.is_some_and(|scope| scope != DependencyScope::Runtime)
+    };
+    if !scopes.iter().any(|scope| is_limited(*scope)) {
+        return;
+    }
+    let by_ref = by_ref(components);
+    // Unknown use goes last, as it does not change what is certain.
+    for spread in [Some(DependencyScope::Runtime), None] {
+        let mut queue: Vec<usize> = (0..components.len())
+            // A project lists what it needs for development among its dependencies.
+            .filter(|at| scopes[*at] == spread && !is_own_package(&components[*at]))
+            .collect();
+        while let Some(next) = queue.pop() {
+            let needs = components[next].dependencies.iter();
+            for at in needs.filter_map(|id| by_ref.get(id)).flatten().copied() {
+                let is_weaker = match spread {
+                    Some(_) => scopes[at] != spread,
+                    None => is_limited(scopes[at]),
+                };
+                if is_weaker {
+                    scopes[at] = spread;
+                    queue.push(at);
+                }
+            }
+        }
+    }
+    for (comp, scope) in components.iter_mut().zip(scopes) {
+        comp.set_dependency_scope(scope);
+    }
 }
 
 /// Parse an author/maintainer string such as `"Name <email> (url)"`, `"Name <email>"`, or `"Name"`.
@@ -475,7 +578,8 @@ pub(crate) fn resolve_components(
         if let Some(&idx) = index_by_key.get(&key) {
             let existing = &mut merged[idx];
             keep_one_archive(existing, &mut comp);
-            let is_development = is_development(existing) && is_development(&comp);
+            existing.merge_dependency_scope(comp.dependency_scope());
+            comp.set_dependency_scope(None);
             let known = known_dependencies.entry(idx).or_default();
             for dep in comp.dependencies {
                 known.push(&mut existing.dependencies, dep);
@@ -492,9 +596,6 @@ pub(crate) fn resolve_components(
             }
             for (k, v) in comp.properties {
                 existing.properties.entry(k).or_insert(v);
-            }
-            if !is_development {
-                existing.properties.remove(DEVELOPMENT_PROP);
             }
         } else {
             index_by_key.insert(key, merged.len());
@@ -591,6 +692,7 @@ pub(crate) fn resolve_components(
         }
         comp.dependencies = resolved;
     }
+    spread_runtime_use(&mut merged);
 
     (merged, unread)
 }
@@ -856,15 +958,14 @@ mod tests {
     fn a_package_that_one_file_needs_at_runtime_is_not_for_development() {
         let mut dev = make_library_component("a", "1", "pkg:nuget/a@1");
         let runtime = dev.clone();
-        let marker = (DEVELOPMENT_PROP.to_string(), "true".to_string());
-        dev.properties.extend([marker]);
+        dev.set_dependency_scope(Some(DependencyScope::Development));
         for (files, expected) in [
             (vec![dev.clone(), dev.clone()], true),
             (vec![dev.clone(), runtime.clone()], false),
             (vec![runtime, dev], false),
         ] {
             let merged = resolve_and_deduplicate_components(files);
-            assert_eq!(is_development(&merged[0]), expected);
+            assert_eq!(merged[0].dependency_scope().is_some(), expected);
         }
     }
 

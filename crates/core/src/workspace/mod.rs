@@ -11,12 +11,12 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::models::{
-    Completeness, Component, FailOn, SbomDocument, SbomMetadata, SbomTool, ScanResult, UnreadInput,
-    VulnMatch,
+    Completeness, Component, Coverage, FailOn, SbomDocument, SbomMetadata, SbomTool, ScanResult,
+    UnreadInput, VulnMatch,
 };
-use crate::sbom::native::dotnet::DEVELOPMENT_PROP;
-use crate::sbom::native::util::{Known, merge_lifecycle};
+use crate::sbom::native::util::{Known, merge_lifecycle, spread_runtime_use};
 use crate::sbom::native::{detect_root_project_metadata, mark_roots_incomplete};
+use crate::sbom::occurrences::{Recorder, component_key};
 
 pub use discover::{detect_ecosystems, discover_workspace, discover_workspace_scoped};
 pub use runner::{run_workspace_scan, scan_projects};
@@ -56,12 +56,26 @@ pub struct WorkspaceSummary {
     pub ecosystems: Vec<String>,
     /// Total components across all projects.
     pub total_components: usize,
-    /// Total vulnerability matches across all projects.
-    pub total_matches: usize,
-    /// Total CISA KEV matches across all projects.
-    pub total_kev_hits: usize,
+    /// Total vulnerability matches across all projects. `None` when there is none, but not everything
+    /// was looked up.
+    pub total_matches: Option<usize>,
+    /// Total exploited matches across all projects. `None` when there is none, but not everything was
+    /// looked up or there was no current CISA KEV catalog to compare with.
+    pub total_kev_hits: Option<usize>,
     /// Total components that could not be verified across all projects.
     pub total_unverified: usize,
+}
+
+impl WorkspaceSummary {
+    /// Count the open findings of `projects`, with `unread` inputs outside of them.
+    pub(crate) fn count_findings(&mut self, projects: &[ProjectScanResult], unread: usize) {
+        let results = || projects.iter().map(|p| &p.result);
+        let matches = results().map(|r| r.matches.len()).sum();
+        let exploited = results().map(|r| r.kev_hits().len()).sum();
+        let coverage = Coverage::of(results(), unread);
+        self.total_matches = coverage.findings(matches);
+        self.total_kev_hits = coverage.exploited(exploited);
+    }
 }
 
 /// Aggregated result of a monorepo workspace scan.
@@ -84,6 +98,13 @@ pub struct WorkspaceScanResult {
 }
 
 impl WorkspaceScanResult {
+    /// What the scan checked in all projects together, and what not.
+    pub fn coverage(&self) -> Coverage {
+        let mut coverage = Coverage::of(self.projects.iter().map(|p| &p.result), 0);
+        coverage.unread = self.all_unread_inputs().len();
+        coverage
+    }
+
     /// Return `true` if any project has unverified components, or an input could not be read.
     pub fn has_unverified(&self) -> bool {
         self.summary.total_unverified > 0 || !self.all_unread_inputs().is_empty()
@@ -139,9 +160,26 @@ impl WorkspaceScanResult {
     pub fn kev_outdated(&self) -> bool {
         self.projects.iter().any(|p| p.result.kev_outdated())
     }
+
+    /// Return `true` if there was no KEV catalog for any project.
+    pub fn kev_unavailable(&self) -> bool {
+        self.projects.iter().any(|p| p.result.kev_unavailable())
+    }
+
+    /// Return `true` if the scan only took the inventory of any project.
+    pub fn not_looked_up(&self) -> bool {
+        self.projects.iter().any(|p| p.result.sbom.not_looked_up)
+    }
+
     /// Return `true` if any project in the workspace meets the `--fail-on` threshold.
     pub fn fails(&self, threshold: FailOn) -> bool {
-        self.projects.iter().any(|p| p.result.fails(threshold))
+        self.fails_where(threshold, |_| true)
+    }
+
+    /// Like [`Self::fails`], with only the open findings that `counts` holds for.
+    pub fn fails_where(&self, threshold: FailOn, counts: impl Fn(&VulnMatch) -> bool) -> bool {
+        let mut projects = self.projects.iter();
+        projects.any(|p| p.result.fails_where(threshold, &counts))
     }
 
     /// The open matches of every project and those that a VEX statement rules out.
@@ -179,18 +217,11 @@ impl WorkspaceScanResult {
         let mut root_dependencies = Vec::new();
         let mut known_roots = Known::default();
         let mut dependency_completeness: BTreeMap<String, Completeness> = BTreeMap::new();
+        let mut occurrences = Recorder::default();
 
         for project in &self.projects {
             for comp in &project.result.sbom.components {
-                let key = comp.purl.clone().or_else(|| comp.bom_ref.clone());
-                let key = key.unwrap_or_else(|| {
-                    format!(
-                        "{}@{}",
-                        comp.name,
-                        comp.version.as_deref().unwrap_or_default()
-                    )
-                });
-                match seen.entry(key) {
+                match seen.entry(component_key(comp)) {
                     Entry::Vacant(slot) => {
                         slot.insert(components.len());
                         components.push(comp.clone());
@@ -198,15 +229,17 @@ impl WorkspaceScanResult {
                     Entry::Occupied(slot) => {
                         let at = *slot.get();
                         merge_lifecycle(&mut components[at], comp);
-                        if !comp.properties.contains_key(DEVELOPMENT_PROP) {
-                            components[at].properties.remove(DEVELOPMENT_PROP);
-                        }
+                        components[at].merge_dependency_scope(comp.dependency_scope());
                         let known = known.entry(at).or_default();
                         for dep in &comp.dependencies {
                             known.push(&mut components[at].dependencies, dep.clone());
                         }
                     }
                 }
+            }
+            for (key, own) in &project.result.sbom.occurrences {
+                let rename = |file: &str| from_workspace_root(&project.relative_path, file);
+                occurrences.merge(key, own, rename);
             }
             for dep in &project.result.sbom.root_dependencies {
                 known_roots.push(&mut root_dependencies, dep.clone());
@@ -216,6 +249,7 @@ impl WorkspaceScanResult {
                 *known = known.merge(*own);
             }
         }
+        spread_runtime_use(&mut components);
         let is_complete = |p: &ProjectScanResult| {
             let sbom = &p.result.sbom;
             // An image says nothing about roots, also when no package could be read from it.
@@ -243,6 +277,8 @@ impl WorkspaceScanResult {
             detect_root_project_metadata(&crate::paths::expand_tilde(&self.root));
 
         let mut document = SbomDocument {
+            occurrences: occurrences.finish(&components),
+            not_looked_up: self.not_looked_up(),
             metadata: SbomMetadata {
                 timestamp: Some(self.scanned_at),
                 name: manifest_name.or_else(|| Some(folder_name(&self.root))),
@@ -255,6 +291,7 @@ impl WorkspaceScanResult {
                     version: Some(env!("CARGO_PKG_VERSION").to_string()),
                 }],
                 lifecycle: Some("pre-build".to_string()),
+                image: None,
             },
             components,
             root_dependencies,
@@ -314,6 +351,7 @@ pub fn folder_name(root: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::DEPENDENCY_SCOPE_PROP;
 
     fn project(path: &str, sbom: SbomDocument) -> ProjectScanResult {
         ProjectScanResult {
@@ -342,8 +380,8 @@ mod tests {
                 project_count: 2,
                 ecosystems: Vec::new(),
                 total_components: 1,
-                total_matches: 0,
-                total_kev_hits: 0,
+                total_matches: Some(0),
+                total_kev_hits: Some(0),
                 total_unverified: 0,
             },
             projects,
@@ -365,7 +403,7 @@ mod tests {
                 file(serde_json::json!([
                     {"name": "share", "version": "1.0", "bom_ref": "cocoapods:share@1.0"},
                     {"name": "x", "version": "1", "purl": "pkg:nuget/x@1",
-                     "properties": {DEVELOPMENT_PROP: "true"}}
+                     "properties": {DEPENDENCY_SCOPE_PROP: "development"}}
                 ])),
             ),
             project(
@@ -380,6 +418,37 @@ mod tests {
         assert_eq!(names, ["share", "x", "share"]);
         // One project needs it at runtime.
         assert!(merged.components[1].properties.is_empty());
+    }
+
+    #[test]
+    fn merged_sbom_joins_use_and_files_of_a_package() {
+        let file = |scope: &str, more: bool| {
+            serde_json::from_value::<SbomDocument>(serde_json::json!({
+                "components": [{"name": "x", "version": "1", "purl": "pkg:npm/x@1",
+                    "properties": {DEPENDENCY_SCOPE_PROP: scope}}],
+                "occurrences": {"pkg:npm/x@1": {"files": ["package-lock.json"], "more": more}}
+            }))
+            .expect("document")
+        };
+        for (other, more) in [("development", false), ("runtime", true)] {
+            let merged = merge(vec![
+                project("a", file("development", false)),
+                project("b", file(other, more)),
+            ]);
+            let scope = merged.components[0].dependency_scope();
+            assert_eq!(scope.map(|s| s.as_str()), Some(other));
+            let spdx = crate::sbom::cyclonedx_to_spdx(&merged);
+            let package = spdx["packages"].as_array().expect("packages").iter();
+            let package = package.clone().find(|p| p["name"] == "x").expect("package");
+            let files = match more {
+                true => "Found in: a/package-lock.json, b/package-lock.json and more",
+                false => "Found in: a/package-lock.json, b/package-lock.json",
+            };
+            assert_eq!(package["sourceInfo"], files);
+            let spdx3 = crate::sbom::serialize_spdx3(&merged).to_string();
+            let line = format!(r"{files}\nUse of the package, as the lockfile states it: {other}");
+            assert!(spdx3.contains(&line), "{spdx3}");
+        }
     }
 
     #[test]

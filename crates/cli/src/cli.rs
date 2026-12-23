@@ -2,9 +2,11 @@
 
 use std::path::PathBuf;
 
+use clap::builder::PossibleValuesParser;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use ward_core::models::{EnrichProvider, FailOn, OutputFormat};
 use ward_core::sbom::Profile;
+use ward_core::vexfile::decisions::{JUSTIFICATIONS, STATUSES};
 
 use crate::guide;
 
@@ -194,9 +196,85 @@ pub enum Commands {
     /// Work with existing SBOM files: `lint` against compliance profiles, `verify` signatures, `diff` two files.
     #[command(subcommand)]
     Sbom(SbomCommand),
+    /// Record triage decisions in the `ward.openvex.json` that `ward scan` applies, and list them.
+    #[command(subcommand)]
+    Vex(VexCommand),
     /// Work with evidence bundles written by `ward scan --bundle`.
     #[command(subcommand)]
     Bundle(BundleCommand),
+}
+
+/// `ward vex <command>`: decisions in the OpenVEX file of a directory.
+#[derive(Debug, Subcommand)]
+pub enum VexCommand {
+    /// Add a decision on a vulnerability to `ward.openvex.json`. Earlier ones stay in the file; the
+    /// newest counts.
+    Add(VexAddArgs),
+    /// Show the decisions, and whether each is still about a finding of the last scan.
+    List(VexListArgs),
+}
+
+/// Which file and which report the `ward vex` commands use.
+#[derive(Debug, Args)]
+pub struct VexSourceArgs {
+    /// Directory with the `ward.openvex.json`: the one `ward scan` is run on. For a monorepo that is
+    /// its root, not the directory of a project.
+    #[arg(long, value_name = "PATH", default_value = ".")]
+    pub dir: PathBuf,
+
+    /// Ward JSON report to compare with (`ward scan --format json`) instead of the last scan.
+    #[arg(long, value_name = "FILE")]
+    pub report: Option<PathBuf>,
+}
+
+/// Arguments for `ward vex add`.
+#[derive(Debug, Args)]
+pub struct VexAddArgs {
+    /// CVE or advisory ID of a finding in the report.
+    pub id: String,
+
+    /// What was decided.
+    #[arg(long, value_parser = PossibleValuesParser::new(STATUSES))]
+    pub status: String,
+
+    /// Why the packages are not affected; required for `not_affected`.
+    #[arg(long, value_parser = PossibleValuesParser::new(JUSTIFICATIONS))]
+    pub justification: Option<String>,
+
+    /// Explanation of the justification, for `not_affected`.
+    #[arg(long, value_name = "TEXT")]
+    pub impact: Option<String>,
+
+    /// What to do about the vulnerability; required for `affected`.
+    #[arg(long, value_name = "TEXT")]
+    pub action: Option<String>,
+
+    /// How the decision was made.
+    #[arg(long, value_name = "TEXT")]
+    pub notes: Option<String>,
+
+    /// Package the decision is about (repeatable). Default: every package the report has the
+    /// vulnerability for, in all projects.
+    #[arg(long = "product", value_name = "PURL")]
+    pub products: Vec<String>,
+
+    /// Author of a new file: the person or organization that decides.
+    #[arg(long, value_name = "NAME")]
+    pub author: Option<String>,
+
+    /// Accept an ID or a product that the report does not have.
+    #[arg(long)]
+    pub force: bool,
+
+    #[command(flatten)]
+    pub source: VexSourceArgs,
+}
+
+/// Arguments for `ward vex list`.
+#[derive(Debug, Args)]
+pub struct VexListArgs {
+    #[command(flatten)]
+    pub source: VexSourceArgs,
 }
 
 /// `ward bundle <command>`: operations on an evidence bundle.
@@ -285,6 +363,18 @@ pub struct ScanArgs {
     /// still apply.
     #[arg(long = "no-vex", help_heading = "Input")]
     pub no_vex: bool,
+
+    /// Only take the inventory: write the SBOM without asking any vulnerability service, and without
+    /// network access unless the target is a remote image. The result says that nothing was looked
+    /// up. Formats, gates and options about findings are refused.
+    #[arg(
+        long = "sbom-only",
+        help_heading = "Input",
+        conflicts_with_all = [
+            "vex", "enrich", "bundle", "save_check", "fail_on", "fail_on_ignore_dev", "license_deny"
+        ]
+    )]
+    pub sbom_only: bool,
 
     #[command(flatten)]
     pub scope: ScopeArgs,
@@ -434,6 +524,12 @@ pub struct PolicyArgs {
     #[arg(long = "fail-on", value_enum, default_value_t = FailOnArg::Kev, help_heading = "Policy")]
     pub fail_on: FailOnArg,
 
+    /// Do not let findings in packages that the lockfiles list only for development or tests meet
+    /// --fail-on. Their number is always printed. Known malicious packages still count, and so do
+    /// packages whose use is not stated.
+    #[arg(long = "fail-on-ignore-dev", help_heading = "Policy")]
+    pub fail_on_ignore_dev: bool,
+
     /// Exit 1 when a component's license is denied (comma-separated SPDX ids, case-insensitive;
     /// a trailing `*` is a prefix, e.g. `GPL-*,AGPL-*`). `OR` alternatives need all to be denied.
     /// Pair with `--enrich licenses` to cover components without license data.
@@ -442,7 +538,7 @@ pub struct PolicyArgs {
 
     /// Allow exit 0/1 even when some components could not be verified (e.g. OSV errors), some
     /// files could not be read, or the CISA KEV catalog is over 7 days old and cannot be
-    /// refreshed.
+    /// refreshed. Without any catalog the exit code stays 2.
     #[arg(long = "allow-partial", help_heading = "Policy")]
     pub allow_partial: bool,
 

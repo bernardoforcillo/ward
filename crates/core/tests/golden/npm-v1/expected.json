@@ -5,6 +5,9 @@
     "hashes": {},
     "licenses": [],
     "name": "from-disk",
+    "properties": {
+      "ward:dependency:scope": "runtime"
+    },
     "purl": null,
     "skipped_reason": "local package, not an npm registry release",
     "type": "library",
@@ -16,6 +19,9 @@
     "hashes": {},
     "licenses": [],
     "name": "from-git",
+    "properties": {
+      "ward:dependency:scope": "runtime"
+    },
     "purl": null,
     "skipped_reason": "installed from Git or a URL, not the npm registry",
     "type": "library",
@@ -29,6 +35,7 @@
     "name": "express",
     "properties": {
       "bsi:component:filename": "express-4.18.2.tgz",
+      "ward:dependency:scope": "runtime",
       "ward:download_url": "https://registry.npmjs.org/express/-/express-4.18.2.tgz"
     },
     "purl": "pkg:npm/express@4.18.2",
@@ -42,6 +49,9 @@
     "hashes": {},
     "licenses": [],
     "name": "lodash",
+    "properties": {
+      "ward:dependency:scope": "runtime"
+    },
     "purl": "pkg:npm/lodash@4.17.20",
     "skipped_reason": null,
     "type": "library",
@@ -53,6 +63,9 @@
     "hashes": {},
     "licenses": [],
     "name": "ms",
+    "properties": {
+      "ward:dependency:scope": "runtime"
+    },
     "purl": "pkg:npm/ms@2.0.0",
     "skipped_reason": null,
     "type": "library",

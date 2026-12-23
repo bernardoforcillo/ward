@@ -39,6 +39,23 @@ pub struct KevIndex {
     pub warnings: Vec<String>,
 }
 
+impl KevIndex {
+    /// The index of a scan that has no catalog, with the reason as a warning.
+    pub(crate) fn unavailable(reason: &str) -> Self {
+        Self {
+            entries: Arc::default(),
+            status: Some(KevCatalogStatus {
+                fetched_at: None,
+                outdated: true,
+                unavailable: true,
+            }),
+            warnings: vec![format!(
+                "There is no CISA KEV catalog, so no finding could be checked for known exploitation ({reason})."
+            )],
+        }
+    }
+}
+
 /// Whether a catalog of this age (or of unknown age) is too old to rely on.
 pub fn is_catalog_outdated(fetched_at: Option<Timestamp>) -> bool {
     fetched_at.is_none_or(|ts| {
@@ -260,6 +277,7 @@ pub(crate) fn load_catalog_with(
         status: Some(KevCatalogStatus {
             fetched_at,
             outdated,
+            unavailable: false,
         }),
         warnings,
     })

@@ -8,17 +8,17 @@ use jiff::Timestamp;
 use crate::ScanOptions;
 use crate::cache::Cache;
 use crate::error::Result;
+use crate::http;
 use crate::models::{SbomDocument, UnreadInput};
 use crate::paths::expand_tilde;
 use crate::pipeline::{ScanPipeline, partition_components};
-use crate::providers::{CisaKevProvider, OsvAdvisoryProvider, SbomProvider};
+use crate::providers::{AdvisoryProvider, CisaKevProvider, OsvAdvisoryProvider, SbomProvider};
 use crate::sbom::NativeSbomScanner;
 use crate::sbom::native::{ScanContext, input_label};
 use crate::workspace::discover::discover_workspace_scoped;
 use crate::workspace::{
     ProjectScanResult, WorkspaceProject, WorkspaceScanResult, WorkspaceSummary,
 };
-use crate::{http, osv};
 
 /// Serves an SBOM that was already built during the parallel discovery phase.
 struct PrecomputedSbomProvider {
@@ -108,13 +108,13 @@ pub fn scan_projects(
         warm.extend(partition_components(document).0);
     }
     let warm: Vec<String> = warm.into_iter().collect();
-    let _ = osv::query_batch(&warm, cache);
+    if !opts.sbom_only {
+        let _ = advisory_provider.query_purls(&warm);
+    }
 
     let mut project_results = Vec::with_capacity(discovered.len());
     let mut all_ecosystems = BTreeSet::new();
     let mut total_components = 0usize;
-    let mut total_matches = 0usize;
-    let mut total_kev_hits = 0usize;
     let mut total_unverified = 0usize;
 
     for (project, document) in discovered.into_iter().zip(documents) {
@@ -126,22 +126,12 @@ pub fn scan_projects(
         }
 
         let target_str = project.path.to_string_lossy().to_string();
-        let mut result = pipeline.execute(&target_str)?;
-        crate::apply_hash_download(&mut result, opts, cache);
-        crate::apply_license_lookup(&mut result, opts, cache);
-        if opts.sbom_author.is_some() {
-            result.sbom.metadata.author = opts.sbom_author.clone();
-        }
-        if opts.sbom_supplier.is_some() {
-            result.sbom.metadata.supplier = opts.sbom_supplier.clone();
-        }
+        let result = crate::scan_target(&pipeline, &sbom_provider, &target_str, opts, cache)?;
 
         for eco in &project.ecosystems {
             all_ecosystems.insert(eco.clone());
         }
         total_components += result.sbom.components.len();
-        total_matches += result.matches.len();
-        total_kev_hits += result.kev_hits().len();
         total_unverified += result.unverified_components.len();
 
         project_results.push(ProjectScanResult {
@@ -152,14 +142,15 @@ pub fn scan_projects(
         });
     }
 
-    let summary = WorkspaceSummary {
+    let mut summary = WorkspaceSummary {
         project_count: project_results.len(),
         ecosystems: all_ecosystems.into_iter().collect(),
         total_components,
-        total_matches,
-        total_kev_hits,
+        total_matches: None,
+        total_kev_hits: None,
         total_unverified,
     };
+    summary.count_findings(&project_results, unread_inputs.len());
 
     Ok(WorkspaceScanResult {
         root: opts.target.clone(),

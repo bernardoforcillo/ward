@@ -28,7 +28,8 @@ pub const MANIFEST_NAME: &str = "manifest.json";
 pub const RESULT_NAME: &str = "result.json";
 /// Name of the CycloneDX SBOM in the bundle.
 pub const SBOM_NAME: &str = "sbom.cdx.json";
-/// Name of the CycloneDX VEX document in the bundle. Every bundle has one.
+/// Name of the CycloneDX VEX document in the bundle, left out after an incomplete scan
+/// without findings.
 pub const VEX_NAME: &str = "vex.cdx.json";
 /// Name of the CSAF document, left out when there is no finding to state.
 pub const CSAF_NAME: &str = "vex.csaf.json";
@@ -88,6 +89,7 @@ fn is_manifest_name(name: &str) -> bool {
 fn is_optional_ward_file(name: &str) -> bool {
     let base = name.strip_suffix(DETACHED_SUFFIX).unwrap_or(name);
     base == CSAF_NAME
+        || base == VEX_NAME
         || name == format!("{MANIFEST_NAME}{DETACHED_SUFFIX}")
         || name
             .strip_prefix(VEX_INPUT_PREFIX)
@@ -879,6 +881,7 @@ mod tests {
             &bundle(&[
                 ("a.json", "one"),
                 (CSAF_NAME, "{}"),
+                (VEX_NAME, "{}"),
                 ("vex-input-1.json", "{}"),
             ]),
         )

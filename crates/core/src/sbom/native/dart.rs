@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use crate::models::{Completeness, Component};
+use crate::models::{Completeness, Component, DependencyScope};
 use crate::sbom::cyclonedx::component_ref;
 use crate::sbom::native::util::{make_library_component, make_skipped_component, with_repository};
 use crate::sbom::native::{LockfileParser, ParsedLockfile, Roots};
@@ -17,6 +17,9 @@ pub struct PubspecLockParser;
 struct Package<'a> {
     name: &'a str,
     is_direct: Option<bool>,
+    /// A dependency of the product. `direct dev` proves nothing: another package may need that one
+    /// too, which the file does not say.
+    is_main: bool,
     source: &'a str,
     /// The description, when it is not a map: the name of an SDK.
     sdk: &'a str,
@@ -95,7 +98,10 @@ impl LockfileParser for PubspecLockParser {
                 continue;
             };
             match (indent, key) {
-                (4, "dependency") => package.is_direct = Some(value.starts_with("direct")),
+                (4, "dependency") => {
+                    package.is_direct = Some(value.starts_with("direct"));
+                    package.is_main = value == "direct main";
+                }
                 (4, "description") => package.sdk = value,
                 (4, "source") => package.source = value,
                 (4, "version") => package.version = value,
@@ -108,7 +114,8 @@ impl LockfileParser for PubspecLockParser {
         let mut all_stated = true;
         let mut out = Vec::new();
         for package in packages.iter().filter(|p| !p.version.is_empty()) {
-            let comp = package.component();
+            let mut comp = package.component();
+            comp.set_dependency_scope(package.is_main.then_some(DependencyScope::Runtime));
             if package.is_direct == Some(true) {
                 roots.add(Some(&component_ref(&comp)));
             }
