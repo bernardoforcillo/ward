@@ -1,4 +1,4 @@
-# Copy to .github/workflows/ward.yml after the new Action image is released.
+# Copy to .github/workflows/ward.yml. Needs Ward 0.4.0 or later.
 # Pin both Ward steps to the same reviewed release commit.
 name: Ward
 on:

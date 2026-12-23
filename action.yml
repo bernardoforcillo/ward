@@ -128,7 +128,7 @@ outputs:
 
 runs:
   using: "docker"
-  image: "docker://ghcr.io/bernardoforcillo/ward:v0.3.3-action"
+  image: "docker://ghcr.io/bernardoforcillo/ward:v0.4.0-action"
   entrypoint: "/usr/local/bin/ward-action-entrypoint.sh"
   env:
     INPUT_BASELINE: ${{ inputs.baseline }}

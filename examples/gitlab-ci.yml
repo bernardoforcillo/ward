@@ -1,6 +1,6 @@
 ward:
   image:
-    name: ghcr.io/bernardoforcillo/ward:v0.3.3
+    name: ghcr.io/bernardoforcillo/ward:v0.4.0
     entrypoint: [""]
   script:
     - ward scan . --fail-on kev --output cyclonedx=release.cdx.json --output sarif=ward.sarif

@@ -1,13 +1,13 @@
 # Ward integrations
 
-- [GitHub PR review and artifacts](ward-pr.yml) uses the **next** Ward Action image.
-  Pin both Ward steps to the same reviewed release commit once published. The check
+- [GitHub PR review and artifacts](ward-pr.yml) needs Ward 0.4.0 or later.
+  Pin both Ward steps to the same reviewed release commit. The check
   uses GitHub's proposed merge commit and a separate checkout of the exact base SHA.
   It never executes project scripts. Keep the output directory outside both trees.
-- [GitLab CI](gitlab-ci.yml) runs the existing v0.3.3 image and publishes a CycloneDX
+- [GitLab CI](gitlab-ci.yml) runs the v0.4.0 image and publishes a CycloneDX
   report. Use a runner where the container user can write artifacts.
 - [Watch shipped releases](ward-watch.yml) checks the stored SBOMs of your releases every
-  day. It needs a Ward release after v0.3.3. See below.
+  day. It needs Ward 0.4.0 or later. See below.
 - [Agent skill](skills/ward/SKILL.md) describes the local review workflow for tools
   that support the SKILL.md convention.
 

@@ -18,7 +18,7 @@ It ran faster than Trivy on all 27 samples with warm caches.
 
 | Pipeline | Warm scan | First scan | Peak RSS |
 |---|---:|---:|---:|
-| **Ward (unreleased build)** | **29 ms** | 665 ms | **28 MiB** |
+| **Ward (build before 0.4.0)** | **29 ms** | 665 ms | **28 MiB** |
 | Trivy 0.77.0 | 103 ms | **103 ms** | 114 MiB |
 | Syft 1.58.0 + Grype 0.124.0 | 4,664 ms | 4,664 ms | 190 MiB |
 
@@ -224,10 +224,8 @@ ward sbom verify sbom.cdx.json --public-key pub.pem
 
 ## Review changes
 
-**Unreleased.** Build this checkout with `cargo build --release --locked -p ward`.
-Use `target/release/ward` below. The published v0.3.3 Action image does not include
-the new entrypoint or review command. See the [PR workflow template](examples/ward-pr.yml)
-for use after publication of a matching image.
+`ward review` compares two scans, for example of a pull request and its base. For GitHub Actions, see the
+[PR workflow template](examples/ward-pr.yml).
 
 ```sh
 ward scan ./base --fail-on none --output json=base.json
@@ -411,7 +409,7 @@ jobs:
       security-events: write
     steps:
       - uses: actions/checkout@v4
-      - uses: bernardoforcillo/ward@v0.3.3
+      - uses: bernardoforcillo/ward@v0.4.0
         id: ward
         with:
           target: .
@@ -427,10 +425,10 @@ jobs:
 
 Code scanning closes every alert that is missing in the next upload, and it does not read the `invocations`
 in which a SARIF file says that a scan failed. So after an incomplete scan without findings, or one
-without any component to look up, Ward writes no SARIF file, and removes the one of an earlier scan (unreleased; v0.3.3 writes an empty file). When an
+without any component to look up, Ward writes no SARIF file, and removes the one of an earlier scan. When an
 incomplete scan did find something, the file is written with `executionSuccessful: false` and a
 notification about what was not checked. Uploading it still closes the alerts it misses. To keep them, upload
-complete scans only, with the unreleased output `scan-exit-code`:
+complete scans only, with the output `scan-exit-code`:
 
 ```yaml
         if: >-
@@ -448,7 +446,7 @@ To sign `cyclonedx` or `vex` output, store an Ed25519 PKCS#8 PEM private key as 
 secret and pass it with the `sbom-sign-key` input:
 
 ```yaml
-      - uses: bernardoforcillo/ward@v0.3.3
+      - uses: bernardoforcillo/ward@v0.4.0
         with:
           format: cyclonedx
           output: sbom.cdx.json
@@ -459,17 +457,17 @@ Action inputs
 
 | Input | Default | Flag |
 |---|---|---|
-| `baseline` | | Previous Ward JSON report (unreleased) |
-| `summary` | `true` | Append a job summary (unreleased) |
-| `review-output` | | Markdown review file in an existing directory (unreleased) |
-| `sbom-output` | | Extra CycloneDX output from the same scan (unreleased) |
+| `baseline` | | Previous Ward JSON report |
+| `summary` | `true` | Append a job summary |
+| `review-output` | | Markdown review file in an existing directory |
+| `sbom-output` | | Extra CycloneDX output from the same scan |
 | `target` | `.` | `TARGET` |
 | `workspace` | `auto` | `false` adds `--no-workspace` |
 | `exclude` | | `--exclude` (comma-separated globs) |
 | `project` | | `--project` (comma-separated names or paths) |
-| `github-actions` | `false` | `--github-actions` (unreleased) |
-| `no-vex` | `false` | `--no-vex` (unreleased) |
-| `sbom-only` | `false` | `--sbom-only`; `fail-on: kev` is then ignored (unreleased) |
+| `github-actions` | `false` | `--github-actions` |
+| `no-vex` | `false` | `--no-vex` |
+| `sbom-only` | `false` | `--sbom-only`; `fail-on: kev` is then ignored |
 | `format` | `table` | `--format`; with `output` set, it becomes `--output FORMAT=PATH` |
 | `output` | | `--output` |
 | `bundle` | | `--bundle` |
@@ -479,12 +477,12 @@ Action inputs
 | `hash-download` | `false` | adds `hashes` to `--enrich` |
 | `license-deny` | | `--license-deny` |
 | `fail-on` | `kev` | `--fail-on` |
-| `fail-on-ignore-dev` | `false` | `--fail-on-ignore-dev` (unreleased) |
+| `fail-on-ignore-dev` | `false` | `--fail-on-ignore-dev` |
 | `allow-partial` | `false` | `--allow-partial` |
 | `sbom-sign-key` | | `WARD_SBOM_SIGN_KEY` (pass a secret) |
 | `quiet` / `verbose` | `false` | `--quiet` / `--verbose` |
 
-The unreleased Action exposes the outputs `components`, `findings`, `exploited`,
+The Action exposes the outputs `components`, `findings`, `exploited`,
 `skipped`, `unverified`, `looked-up` and `scan-exit-code`. A baseline adds `newly-exploited`,
 `new-findings` and `removed-findings`. Read these with `${{ steps.ward.outputs.findings }}` after
 assigning `id: ward`. With `sbom-only`, or when no component could be looked up or verified, `looked-up` is `false`. The
@@ -492,7 +490,7 @@ numbers of findings are empty instead of 0 when the scan was incomplete or had n
 `newly-exploited` also without a current CISA KEV catalog, so do not read an empty value as 0. Other missing
 metrics indicate a failed review or missing scan.
 
-**VEX decisions in pull requests (unreleased).** The Action applies a `ward.openvex.json` at the root
+**VEX decisions in pull requests.** The Action applies a `ward.openvex.json` at the root
 of the scanned directory without any input. A pull request can add or change this file and so rule
 out its own findings and pass `fail-on`. You can notice this in three places: the job log says
 `ward: applied … from the scan root`, the job summary lists what the file rules out under
@@ -1508,7 +1506,7 @@ ecosystems without double-counting components across parent and child folders.
 
 ## Prebuilt releases
 
-Pushing a full version tag such as `v0.3.3` first runs the CI checks. When they pass, it builds archives for Linux (x86_64, ARM64), macOS
+Pushing a full version tag such as `v0.4.0` first runs the CI checks. When they pass, it builds archives for Linux (x86_64, ARM64), macOS
 (Apple silicon, Intel) and Windows (x86_64), builds `.deb` packages, updates the Homebrew formula
 and, when a `WINGET_TOKEN` secret is set, submits the release to winget. Download the matching archive from the
 [GitHub Releases page](https://github.com/bernardoforcillo/ward/releases),
@@ -1519,7 +1517,7 @@ Each release also carries Ward's own CycloneDX SBOM and, when there are findings
 
 ```sh
 sha256sum --check --ignore-missing SHA256SUMS
-gh attestation verify ward-v0.3.3-x86_64-unknown-linux-gnu.tar.gz --repo bernardoforcillo/ward
+gh attestation verify ward-v0.4.0-x86_64-unknown-linux-gnu.tar.gz --repo bernardoforcillo/ward
 ```
 
 ## Development

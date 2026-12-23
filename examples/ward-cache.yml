@@ -1,4 +1,4 @@
-# Use with the next Ward image, which preserves the original OSV refresh time.
+# Needs Ward 0.4.0 or later, which preserves the original OSV refresh time.
 # Use only for public package identifiers. PR authors may read branch caches.
 name: Ward with cached advisory data
 on:

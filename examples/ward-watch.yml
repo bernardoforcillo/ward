@@ -1,6 +1,6 @@
 # Check the SBOMs of shipped releases every day for vulnerabilities that became exploited.
 # See "Watch shipped releases" in examples/README.md for the files it needs.
-# Needs a Ward release after v0.3.3: set WARD_IMAGE to a version you reviewed.
+# Needs Ward 0.4.0 or later: set WARD_IMAGE to a version you reviewed.
 name: Ward release watch
 on:
   schedule:
@@ -11,7 +11,7 @@ permissions:
   contents: read
 
 env:
-  WARD_IMAGE: ghcr.io/bernardoforcillo/ward:vX.Y.Z
+  WARD_IMAGE: ghcr.io/bernardoforcillo/ward:v0.4.0
 
 jobs:
   watch:

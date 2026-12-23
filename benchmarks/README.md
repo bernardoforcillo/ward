@@ -55,7 +55,7 @@ done
 The expanded run used 25 public projects and two Docker archives (Alpine and
 BusyBox). The project inputs were Cargo.lock, go.mod plus go.sum, package-lock.json,
 uv.lock and pom.xml. Every pipeline emitted CycloneDX and checked vulnerabilities.
-Ward was built locally from the unreleased cache and SQLite changes.
+Ward was built locally from a commit before 0.4.0 that already had its cache and SQLite changes.
 
 Each sample ran four times per pipeline, starting new processes in a fixed order.
 The warm value is the median of the last three runs. Peak RSS is the largest
