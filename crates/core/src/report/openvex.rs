@@ -1,7 +1,7 @@
 //! OpenVEX v0.2.0 exporter: the lightweight VEX format consumed by Trivy, Grype, vexctl and
 //! Docker Scout. Statements are derived from the same analysis state as the CycloneDX VEX.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -92,7 +92,7 @@ type Key = (
 
 fn build<'a>(author: &str, findings: impl Iterator<Item = &'a VulnMatch>) -> Value {
     // Products with the same statement are aggregated and de-duplicated, and so are aliases.
-    let mut grouped: BTreeMap<Key, (Vec<String>, Vec<String>)> = BTreeMap::new();
+    let mut grouped: BTreeMap<Key, (BTreeSet<String>, Vec<String>)> = BTreeMap::new();
     for m in statements(findings) {
         let name = vulnerability_name(&m);
         let (status, fields) = status_fields(&m);
@@ -100,9 +100,7 @@ fn build<'a>(author: &str, findings: impl Iterator<Item = &'a VulnMatch>) -> Val
         let entry = grouped
             .entry((name.clone(), status, time, fields))
             .or_default();
-        if !entry.0.contains(&m.purl) {
-            entry.0.push(m.purl.clone());
-        }
+        entry.0.insert(m.purl.clone());
         for alias in &m.aliases {
             if *alias != name && !entry.1.contains(alias) {
                 entry.1.push(alias.clone());
@@ -113,8 +111,7 @@ fn build<'a>(author: &str, findings: impl Iterator<Item = &'a VulnMatch>) -> Val
     let timestamp = jiff::Timestamp::now().to_string();
     let statements: Vec<Value> = grouped
         .into_iter()
-        .map(|((name, status, time, fields), (mut products, aliases))| {
-            products.sort();
+        .map(|((name, status, time, fields), (products, aliases))| {
             let mut vulnerability = json!({ "name": name });
             if !aliases.is_empty() {
                 vulnerability["aliases"] = json!(aliases);

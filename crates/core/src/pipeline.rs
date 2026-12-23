@@ -308,7 +308,7 @@ mod tests {
         assert_eq!(partition_components(&document(&[errno])).0, [errno]);
 
         // The answer is still that of the package as the SBOM names it.
-        let found = vec![serde_json::json!({"id": "RLSA-1"})];
+        let found = vec![serde_json::json!({"id": "RLSA-1"}).into()];
         let mut batch = AdvisoryBatchResult {
             advisories: [(asked.to_string(), found.clone())].into(),
             unverified_purls: vec![asked.to_string()],
@@ -336,7 +336,7 @@ mod tests {
                     "id": "RHSA-2023:5455", "upstream": ["CVE-2023-4911"],
                 });
                 Ok(AdvisoryBatchResult {
-                    advisories: [(bare.clone(), vec![advisory])].into(),
+                    advisories: [(bare.clone(), vec![advisory.into()])].into(),
                     unverified_purls: vec![bare],
                     warnings: Vec::new(),
                 })
@@ -372,6 +372,25 @@ mod tests {
         assert_eq!(
             result.unchecked_rpm().as_deref(),
             Some("advisories for 1 RPM package(s) may be missing")
+        );
+    }
+
+    #[test]
+    fn the_reason_for_an_unknown_net_version_is_in_the_warning() {
+        let long = "1".repeat(2000);
+        let (_, skipped) = skipped(&[(
+            "a.csproj",
+            &format!(
+                "<Project><ItemGroup><PackageReference Include='A' Version='$(V)'/>\
+                 <PackageReference Include='B' Version='{long}'/></ItemGroup></Project>"
+            ),
+        )]);
+        assert_eq!(
+            skipped_warnings(&skipped),
+            [
+                "2 component(s) could not be looked up for vulnerabilities. \
+                 version depends on a property Ward cannot resolve: A; version is too long: B."
+            ]
         );
     }
 }

@@ -6,7 +6,7 @@ use std::path::Path;
 use crate::models::{Completeness, Component};
 use crate::sbom::cyclonedx::component_ref;
 use crate::sbom::native::util::{
-    VCS_URL_PROP, make_library_component, make_skipped_component, public_vcs_url, push_unique,
+    Known, VCS_URL_PROP, make_library_component, make_skipped_component, public_vcs_url,
     record_archive, record_platform_files,
 };
 use crate::sbom::native::{LockfileParser, ParsedLockfile, Roots};
@@ -65,7 +65,7 @@ impl LockfileParser for GemfileLockParser {
         let mut has_direct = false;
         let mut parsed: Vec<(Component, Vec<String>)> = Vec::new();
         // Archives of each gem: one per platform, and one for all of them if there is any.
-        let mut archives: HashMap<String, Vec<String>> = HashMap::new();
+        let mut archives: HashMap<String, (Vec<String>, Known)> = HashMap::new();
         let mut name_to_ref: HashMap<String, String> = HashMap::new();
         let mut in_specs = false;
         let mut block = "";
@@ -114,10 +114,9 @@ impl LockfileParser for GemfileLockParser {
                         let comp = gem_component(block, remote, name, version);
                         if let Some(purl) = &comp.purl {
                             let base = remote.trim_end_matches('/');
-                            push_unique(
-                                archives.entry(purl.clone()).or_default(),
-                                format!("{base}/downloads/{name}-{full_version}.gem"),
-                            );
+                            let (files, known) = archives.entry(purl.clone()).or_default();
+                            known
+                                .push(files, format!("{base}/downloads/{name}-{full_version}.gem"));
                         }
                         if let Some(ref id) = comp.bom_ref {
                             name_to_ref.insert(name.to_ascii_lowercase(), id.clone());
@@ -145,13 +144,15 @@ impl LockfileParser for GemfileLockParser {
         let mut out = Vec::with_capacity(parsed.len());
         for (mut comp, deps) in parsed {
             let self_ref = component_ref(&comp);
-            if let Some(archives) = comp.purl.as_ref().and_then(|p| archives.get(p)) {
-                record_gem_archives(&mut comp, archives);
+            // The entries of one gem become one component, so its first entry has them for all.
+            if let Some((files, _)) = comp.purl.as_ref().and_then(|p| archives.remove(p)) {
+                record_gem_archives(&mut comp, &files);
             }
+            let mut known = Known::default();
             for dep in deps {
                 match name_to_ref.get(&dep) {
                     Some(target) if *target != self_ref => {
-                        push_unique(&mut comp.dependencies, target.clone());
+                        known.push(&mut comp.dependencies, target.clone());
                     }
                     Some(_) => {}
                     // Bundler itself, for example, is never listed.

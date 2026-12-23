@@ -286,8 +286,7 @@ fn triaged_note(triaged: &[(&str, &VulnMatch)]) -> String {
 }
 
 /// Shown instead of "clean" when there was nothing to look up.
-const NOTHING_CHECKED: &str =
-    "Nothing was checked: no supported dependency files were found, or they list no packages.";
+const NOTHING_CHECKED: &str = "Nothing was checked: no supported dependency files were found, or none of their packages could be looked up.";
 
 /// What a scan did not cover.
 struct Gaps {
@@ -303,7 +302,7 @@ struct Gaps {
 fn write_no_matches(
     out: &mut impl Write,
     clean: &str,
-    components: usize,
+    looked_up: usize,
     missing: Gaps,
     color: bool,
 ) {
@@ -337,7 +336,7 @@ fn write_no_matches(
             },
             gaps.join(" and ")
         )
-    } else if components == 0 {
+    } else if looked_up == 0 {
         writeln!(out, "  {} {NOTHING_CHECKED}", yellow("▲", color))
     } else {
         writeln!(out, "  {} {clean}", green("✓", color))
@@ -358,7 +357,7 @@ fn write_unread(out: &mut impl Write, unread: &[UnreadInput], color: bool) {
 
 /// Format the one-line completion summary for a single-target scan.
 pub fn format_completion_banner(result: &ScanResult) -> String {
-    if result.sbom.components.is_empty() && result.matches.is_empty() {
+    if result.looked_up() == 0 && result.matches.is_empty() {
         return "[!] Scan complete: no components were checked.".to_string();
     }
     let total = result.matches.len();
@@ -408,7 +407,7 @@ pub fn print_completion_banner(result: &ScanResult, to_stderr: bool) {
     let styled = if !result.kev_hits().is_empty() || critical > 0 {
         red_bold(&line, color)
     } else if !result.matches.is_empty()
-        || result.sbom.components.is_empty()
+        || result.looked_up() == 0
         || result.has_unverified()
         || result.unchecked_rpm().is_some()
         || result.kev_outdated()
@@ -507,7 +506,7 @@ pub fn print_table(result: &ScanResult) {
             } else {
                 "No open vulnerability matches."
             },
-            comp_count,
+            result.looked_up(),
             Gaps {
                 unverified: unverified_count,
                 unread: result.sbom.unread_inputs.len(),
@@ -577,7 +576,7 @@ pub fn format_workspace_completion_banner(result: &WorkspaceScanResult) -> Strin
         })
         .collect();
     let triaged = triaged_note(&triaged);
-    if result.summary.total_components == 0 && total == 0 {
+    if result.looked_up() == 0 && total == 0 {
         return format!(
             "[!] Workspace scan complete ({projects} projects): no components were checked."
         );
@@ -605,7 +604,7 @@ pub fn print_workspace_completion_banner(result: &WorkspaceScanResult, to_stderr
     let styled = if result.summary.total_kev_hits > 0 || result.total_critical() > 0 {
         red_bold(&line, color)
     } else if result.summary.total_matches > 0
-        || result.summary.total_components == 0
+        || result.looked_up() == 0
         || result.has_unverified()
         || result.unchecked_rpm().is_some()
         || result.kev_outdated()
@@ -785,7 +784,7 @@ pub fn print_workspace_table(result: &WorkspaceScanResult) {
             } else {
                 "No open vulnerability matches."
             },
-            result.summary.total_components,
+            result.looked_up(),
             Gaps {
                 unverified: result.summary.total_unverified,
                 unread: unread.len(),

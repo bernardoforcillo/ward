@@ -45,6 +45,16 @@ fn fixture() -> ScanResult {
                     "type": "library", "name": "odd", "version": "0.1",
                     "purl": "pkg:npm/odd@0.1",
                     "licenses": ["Custom Internal License"]
+                },
+                {
+                    "type": "library", "name": "libdual", "version": "1.0-1",
+                    "purl": "pkg:deb/debian/libdual@1.0-1",
+                    "licenses": ["BSD-3-Clause", "MIT OR GPL-3.0-or-later"]
+                },
+                {
+                    "type": "library", "name": "libodd", "version": "1.0-1",
+                    "purl": "pkg:deb/debian/libodd@1.0-1",
+                    "licenses": ["MIT", "MIT OR GPL-3.0-or-later", "Custom Internal License"]
                 }
             ]
         },

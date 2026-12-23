@@ -183,6 +183,9 @@ pub enum Commands {
         #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u32).range(1..=50))]
         limit: u32,
     },
+    /// Write a Markdown draft about an exploited finding, for a person to complete. It has what Ward
+    /// knows and marks the rest as open. Ward sends nothing and does not decide whether to report.
+    Draft(DraftArgs),
     /// Serve a selected Ward report over MCP stdio.
     Mcp(McpArgs),
     /// Check native SBOM scanner, local cache, and OSV reachability.
@@ -191,7 +194,7 @@ pub enum Commands {
     Update,
     /// Re-render the most recent cached scan.
     Report(ReportArgs),
-    /// Work with existing SBOM files: `lint` against compliance profiles, `verify` signatures.
+    /// Work with existing SBOM files: `lint` against compliance profiles, `verify` signatures, `diff` two files.
     #[command(subcommand)]
     Sbom(SbomCommand),
     /// Work with evidence bundles written by `ward scan --bundle`.
@@ -225,6 +228,9 @@ pub enum SbomCommand {
     Lint(LintArgs),
     /// Verify the Ed25519 signature of a file: embedded (CycloneDX) or in `<file>.sig`.
     Verify(VerifyArgs),
+    /// Compare the packages of two CycloneDX or SPDX files: version, license, supplier and hashes.
+    /// Exits 0 also when they differ, and 2 when a file or an entry of it cannot be read.
+    Diff(DiffArgs),
 }
 
 /// One `--output` destination: a path, optionally prefixed with the format (`FORMAT=PATH`).
@@ -484,6 +490,38 @@ pub struct VerifyArgs {
     /// Trusted Ed25519 public key (SPKI PEM). Without it only integrity is checked.
     #[arg(long = "public-key")]
     pub public_key: Option<PathBuf>,
+}
+
+/// Output of `ward sbom diff`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum DiffFormatArg {
+    Table,
+    Json,
+    Markdown,
+}
+
+/// Arguments for `ward sbom diff`.
+#[derive(Debug, Args)]
+pub struct DiffArgs {
+    /// Older CycloneDX, SPDX 2.3 or SPDX 3.0.1 JSON SBOM.
+    pub old: PathBuf,
+
+    /// Newer SBOM, in any of these formats.
+    pub new: PathBuf,
+
+    /// Output format.
+    #[arg(long, value_enum, default_value_t = DiffFormatArg::Table)]
+    pub format: DiffFormatArg,
+}
+
+/// Arguments for `ward draft`.
+#[derive(Debug, Args)]
+pub struct DraftArgs {
+    /// CVE to write the draft about, e.g. `CVE-2021-44228`.
+    pub cve: String,
+
+    /// Ward JSON scan that has the finding. Defaults to the latest stored check.
+    pub report: Option<PathBuf>,
 }
 
 /// Arguments for offline review.

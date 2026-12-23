@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use crate::models::{Completeness, Component};
 use crate::sbom::cyclonedx::component_ref;
 use crate::sbom::native::util::{
-    VCS_URL_PROP, make_library_component, make_skipped_component, mark_private_registry,
-    normalize_vcs_url, parse_author_entity, public_vcs_url, push_unique, toml_array_depth,
+    Known, VCS_URL_PROP, make_library_component, make_skipped_component, mark_private_registry,
+    normalize_vcs_url, parse_author_entity, public_vcs_url, toml_array_depth,
 };
 use crate::sbom::native::{LockfileParser, ParsedLockfile, Roots};
 
@@ -155,28 +155,29 @@ impl LockfileParser for CargoLockParser {
         );
 
         let mut components: Vec<Component> = raw_pkgs.iter().map(cargo_component).collect();
-        let mut by_name: HashMap<&str, Vec<usize>> = HashMap::new();
+        // The first package for each name, alone and with a version or a version and source.
+        let mut first: HashMap<(&str, Option<&str>, Option<&str>), usize> = HashMap::new();
         for (idx, pkg) in raw_pkgs.iter().enumerate() {
-            by_name.entry(pkg.name.as_str()).or_default().push(idx);
+            let (version, source) = (Some(pkg.version.as_str()), pkg.source.as_deref());
+            for key in [(None, None), (version, None), (version, source)] {
+                first.entry((&pkg.name, key.0, key.1)).or_insert(idx);
+            }
         }
         let refs: Vec<String> = components.iter().map(component_ref).collect();
 
         let mut incomplete = BTreeSet::new();
         for ((pkg, comp), id) in raw_pkgs.iter().zip(&mut components).zip(&refs) {
+            let mut known = Known::default();
             for dep in &pkg.raw_deps {
                 // `name`, `name version` or `name version (source)`: as much as is unambiguous.
                 let mut parts = dep.split_whitespace();
-                let candidates = parts.next().and_then(|n| by_name.get(n));
+                let name = parts.next().unwrap_or("");
                 let version = parts.next();
                 let source = parts
                     .next()
                     .map(|s| s.trim_start_matches('(').trim_end_matches(')'));
-                let target = candidates.into_iter().flatten().find(|&&idx| {
-                    version.is_none_or(|v| raw_pkgs[idx].version == v)
-                        && source.is_none_or(|s| raw_pkgs[idx].source.as_deref() == Some(s))
-                });
-                match target {
-                    Some(&idx) => push_unique(&mut comp.dependencies, refs[idx].clone()),
+                match first.get(&(name, version, source)) {
+                    Some(&idx) => known.push(&mut comp.dependencies, refs[idx].clone()),
                     None => {
                         incomplete.insert(id.clone());
                     }
@@ -564,5 +565,29 @@ source = "sparse+https://index.crates.io/"
             comps[0].dependencies,
             ["cargo:rand@0.8.5", "pkg:cargo/serde@1.0.200"]
         );
+    }
+
+    #[test]
+    fn dependencies_on_one_of_many_versions_are_found_in_linear_time() {
+        let n = 30_000;
+        let mut lock = String::new();
+        for i in 0..n {
+            lock.push_str(&format!(
+                "[[package]]\nname = \"a\"\nversion = \"{i}.0.0\"\nsource = \"registry+x\"\n\
+                 dependencies = [\"a {}.0.0\"]\n",
+                n - 1 - i
+            ));
+        }
+        lock.push_str(
+            "[[package]]\nname = \"b\"\nversion = \"1.0.0\"\nsource = \"registry+x\"\n\
+             dependencies = [\"a 7.0.0 (registry+x)\", \"a 7.0.0 (other)\", \"a\"]\n",
+        );
+        let started = std::time::Instant::now();
+        let parsed = CargoLockParser.parse_graph(&lock, None);
+        let id = |i: usize| component_ref(&parsed.components[i]);
+        assert_eq!(parsed.components[0].dependencies, [id(n - 1)]);
+        assert_eq!(parsed.components[n].dependencies, [id(7), id(0)]);
+        assert_eq!(parsed.incomplete, [id(n)].into());
+        assert!(started.elapsed().as_secs() < 10, "{:?}", started.elapsed());
     }
 }

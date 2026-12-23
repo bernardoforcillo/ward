@@ -1,8 +1,9 @@
 //! Shared helpers for native lockfile parsers (component construction, dependency resolution, and hash decoding).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::models::{Component, SbomEntity};
+use crate::sbom::native::jar::ARCHIVE_PATH_PROP;
 use crate::sbom::purl::normalize_purl;
 
 /// Internal property key carrying a discovered VCS repository URL into CycloneDX `externalReferences`.
@@ -215,11 +216,106 @@ pub(crate) fn dep_placeholder(ecosystem: &str, name: &str) -> String {
     )
 }
 
-/// Push `value` into `list` only if it is not already present.
-pub(crate) fn push_unique(list: &mut Vec<String>, value: String) {
-    if !list.contains(&value) {
-        list.push(value);
+/// What one list already holds, to add to it without duplicates. The lists of a file are as long as
+/// its author likes, so a long one is not searched for every new value.
+#[derive(Default)]
+pub(crate) struct Known(HashSet<String>);
+
+impl Known {
+    /// Lists up to this length are searched, which needs no copies.
+    const SHORT: usize = 32;
+
+    /// Push `value` into `list` only if it is not already present. `list` is the same in every
+    /// call, and nothing else adds to it.
+    pub(crate) fn push(&mut self, list: &mut Vec<String>, value: String) {
+        if list.len() < Self::SHORT {
+            if !list.contains(&value) {
+                list.push(value);
+            }
+            return;
+        }
+        if self.0.is_empty() {
+            self.0.extend(list.iter().cloned());
+        }
+        if !self.0.contains(&value) {
+            self.0.insert(value.clone());
+            list.push(value);
+        }
     }
+}
+
+/// Most memory for the edges that a file implies without writing them down, such as one from each
+/// library to each platform. Real files have a few hundred.
+const MAX_IMPLIED_BYTES: usize = 64 * 1024 * 1024;
+
+/// Counts the implied edges of one file.
+pub(crate) struct ImpliedEdges {
+    left: usize,
+    /// Whether edges were left out.
+    pub(crate) is_full: bool,
+}
+
+impl Default for ImpliedEdges {
+    fn default() -> Self {
+        Self {
+            left: MAX_IMPLIED_BYTES,
+            is_full: false,
+        }
+    }
+}
+
+impl ImpliedEdges {
+    /// Let `comp` depend on `targets`, which holds no duplicates.
+    pub(crate) fn add<'a>(
+        &mut self,
+        comp: &mut Component,
+        targets: impl Iterator<Item = &'a String>,
+    ) {
+        for target in targets {
+            let size = target.len() + 2 * size_of::<String>();
+            let Some(left) = self.left.checked_sub(size).filter(|_| !self.is_full) else {
+                self.is_full = true;
+                return;
+            };
+            self.left = left;
+            comp.dependencies.push(target.clone());
+        }
+    }
+
+    /// Let every one of `libraries` depend on all `platforms`.
+    pub(crate) fn link(&mut self, libraries: &mut [Component], platforms: &[Component]) {
+        let mut seen = HashSet::new();
+        let mut refs: Vec<String> = platforms
+            .iter()
+            .filter_map(|p| p.bom_ref.clone().or_else(|| p.purl.clone()))
+            .collect();
+        refs.retain(|id| seen.insert(id.clone()));
+        for library in libraries {
+            self.add(library, refs.iter());
+        }
+    }
+
+    /// Why the file was not read completely, if it was not.
+    pub(crate) fn problem(&self) -> Option<String> {
+        self.is_full
+            .then(|| "implies too many dependencies between its entries".to_string())
+    }
+}
+
+/// Path, hash and file name of a Java archive describe one file. Before `second` is merged into
+/// `first`, leave them to only one of the two: `first`, unless it was found inside another archive,
+/// for which there is no hash, and `second` is an archive of its own.
+fn keep_one_archive(first: &mut Component, second: &mut Component) {
+    if !first.properties.contains_key(ARCHIVE_PATH_PROP)
+        || !second.properties.contains_key(ARCHIVE_PATH_PROP)
+    {
+        return;
+    }
+    let is_second = first.hashes.is_empty() && !second.hashes.is_empty();
+    let other = if is_second { first } else { second };
+    other.hashes.clear();
+    other.properties.remove(ARCHIVE_PATH_PROP);
+    other.properties.remove(FILENAME_PROP);
 }
 
 /// Deduplicate components while merging metadata (`dependencies`, `hashes`, `licenses`),
@@ -228,9 +324,12 @@ pub(crate) fn push_unique(list: &mut Vec<String>, value: String) {
 pub(crate) fn resolve_and_deduplicate_components(raw_components: Vec<Component>) -> Vec<Component> {
     let mut index_by_key: HashMap<String, usize> = HashMap::new();
     let mut merged: Vec<Component> = Vec::new();
+    // What the lists of a component hold, by its position in `merged`.
+    let mut known_dependencies: HashMap<usize, Known> = HashMap::new();
+    let mut known_licenses: HashMap<usize, Known> = HashMap::new();
     let mut unversioned_stubs: Vec<Component> = Vec::new();
 
-    for comp in raw_components {
+    for mut comp in raw_components {
         if comp.version.is_none()
             && comp.purl.is_none()
             && comp.skipped_reason.is_none()
@@ -249,14 +348,17 @@ pub(crate) fn resolve_and_deduplicate_components(raw_components: Vec<Component>)
         });
         if let Some(&idx) = index_by_key.get(&key) {
             let existing = &mut merged[idx];
+            keep_one_archive(existing, &mut comp);
+            let known = known_dependencies.entry(idx).or_default();
             for dep in comp.dependencies {
-                push_unique(&mut existing.dependencies, dep);
+                known.push(&mut existing.dependencies, dep);
             }
             for (alg, val) in comp.hashes {
                 existing.hashes.entry(alg).or_insert(val);
             }
+            let known = known_licenses.entry(idx).or_default();
             for lic in comp.licenses {
-                push_unique(&mut existing.licenses, lic);
+                known.push(&mut existing.licenses, lic);
             }
             if existing.supplier.is_none() && comp.supplier.is_some() {
                 existing.supplier = comp.supplier;
@@ -271,13 +373,24 @@ pub(crate) fn resolve_and_deduplicate_components(raw_components: Vec<Component>)
     }
 
     // Fold unversioned metadata stubs (like `zephyr/module.yml`) into matching versioned components.
+    let mut named: HashMap<String, Vec<usize>> = HashMap::new();
+    if !unversioned_stubs.is_empty() {
+        for (idx, comp) in merged.iter().enumerate() {
+            named
+                .entry(normalize_dep_name(&comp.name))
+                .or_default()
+                .push(idx);
+        }
+    }
     for stub in unversioned_stubs {
-        let stub_norm = normalize_dep_name(&stub.name);
-        for comp in &mut merged {
-            if normalize_dep_name(&comp.name) == stub_norm {
-                for dep in &stub.dependencies {
-                    push_unique(&mut comp.dependencies, dep.clone());
-                }
+        for &idx in named
+            .get(&normalize_dep_name(&stub.name))
+            .into_iter()
+            .flatten()
+        {
+            let known = known_dependencies.entry(idx).or_default();
+            for dep in &stub.dependencies {
+                known.push(&mut merged[idx].dependencies, dep.clone());
             }
         }
     }
@@ -320,6 +433,7 @@ pub(crate) fn resolve_and_deduplicate_components(raw_components: Vec<Component>)
     for comp in &mut merged {
         let self_ref = comp.bom_ref.clone().or_else(|| comp.purl.clone());
         let mut resolved = Vec::with_capacity(comp.dependencies.len());
+        let mut known = Known::default();
         for dep in std::mem::take(&mut comp.dependencies) {
             if let Some(rest) = dep.strip_prefix(DEP_PLACEHOLDER_PREFIX) {
                 if let Some((eco, name)) = rest.split_once(':') {
@@ -329,11 +443,11 @@ pub(crate) fn resolve_and_deduplicate_components(raw_components: Vec<Component>)
                     if let Some(target_ref) = target
                         && self_ref.as_deref() != Some(target_ref.as_str())
                     {
-                        push_unique(&mut resolved, target_ref.clone());
+                        known.push(&mut resolved, target_ref.clone());
                     }
                 }
             } else if self_ref.as_deref() != Some(dep.as_str()) {
-                push_unique(&mut resolved, dep);
+                known.push(&mut resolved, dep);
             }
         }
         comp.dependencies = resolved;
@@ -607,5 +721,26 @@ mod tests {
             make_skipped_component("pypi", "redis", None, "not pinned"),
         ]);
         assert_eq!(merged.len(), 2);
+    }
+
+    #[test]
+    fn components_with_long_lists_are_merged_in_linear_time() {
+        let n = 20_000;
+        let part = |from: usize| {
+            let mut comp = make_library_component("a", "1", "pkg:npm/a@1");
+            comp.dependencies = (from..from + n).map(|i| format!("pkg:npm/d@{i}")).collect();
+            comp.licenses = comp.dependencies.clone();
+            comp
+        };
+        let mut stub = part(0);
+        (stub.version, stub.purl, stub.bom_ref) = (None, None, None);
+        stub.dependencies.push("pkg:npm/last@1".to_string());
+        let started = std::time::Instant::now();
+        let merged = resolve_and_deduplicate_components(vec![part(0), stub, part(n / 2)]);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].dependencies.len(), n + n / 2 + 1);
+        assert_eq!(merged[0].dependencies[n], format!("pkg:npm/d@{n}"));
+        assert_eq!(merged[0].licenses.len(), n + n / 2);
+        assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
     }
 }

@@ -4,7 +4,7 @@
 //! information separately from the SBOM, and the one used by CERT-Bund and many vendor PSIRTs.
 //! Product identification uses PURLs, so the document can be joined with the SBOM.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use jiff::Timestamp;
 use serde_json::{Value, json};
@@ -41,29 +41,22 @@ fn primary_id(m: &VulnMatch) -> String {
 
 #[derive(Default)]
 struct Group {
-    products: BTreeMap<VexStateKey, Vec<String>>,
+    products: BTreeMap<VexStateKey, BTreeSet<String>>,
     ids: Vec<(String, String)>,
     summary: Option<String>,
     kev: bool,
     /// Notes of VEX statements, which name their product.
     notes: Vec<String>,
     /// Products by justification label and date.
-    flags: BTreeMap<(&'static str, Option<Timestamp>), Vec<String>>,
+    flags: BTreeMap<(&'static str, Option<Timestamp>), BTreeSet<String>>,
     /// Products by impact text and date.
-    threats: BTreeMap<(String, Option<Timestamp>), Vec<String>>,
+    threats: BTreeMap<(String, Option<Timestamp>), BTreeSet<String>>,
     /// Products by category, text and date.
-    remediations: BTreeMap<(&'static str, String, Option<Timestamp>), Vec<String>>,
-}
-
-fn add_product(list: &mut Vec<String>, product: &str) {
-    if !list.iter().any(|known| known == product) {
-        list.push(product.to_string());
-    }
+    remediations: BTreeMap<(&'static str, String, Option<Timestamp>), BTreeSet<String>>,
 }
 
 /// An entry about `products`, with the date of the decision if it is known.
-fn dated(mut entry: Value, date: Option<Timestamp>, mut products: Vec<String>) -> Value {
-    products.sort();
+fn dated(mut entry: Value, date: Option<Timestamp>, products: BTreeSet<String>) -> Value {
     entry["product_ids"] = json!(products);
     if let Some(date) = date {
         entry["date"] = json!(date.to_string());
@@ -100,17 +93,20 @@ fn build<'a>(sbom: &SbomDocument, findings: impl Iterator<Item = &'a VulnMatch>)
     purls.sort_unstable();
     purls.dedup();
     let product_id = |purl: &str| -> String {
-        let idx = purls.iter().position(|p| *p == purl).unwrap_or(0);
+        let idx = purls.binary_search(&purl).unwrap_or(0);
         format!("CSAFPID-{:04}", idx + 1)
     };
+    let mut components = HashMap::new();
+    for component in &sbom.components {
+        if let Some(purl) = &component.purl {
+            components.entry(purl.as_str()).or_insert(component);
+        }
+    }
     let full_product_names: Vec<Value> = purls
         .iter()
         .map(|purl| {
-            let comp = sbom
-                .components
-                .iter()
-                .find(|c| c.purl.as_deref() == Some(*purl));
-            let name = comp
+            let name = components
+                .get(purl)
                 .map(|c| match &c.version {
                     Some(v) => format!("{} {v}", c.name),
                     None => c.name.clone(),
@@ -140,7 +136,10 @@ fn build<'a>(sbom: &SbomDocument, findings: impl Iterator<Item = &'a VulnMatch>)
         g.kev |= m.in_kev;
         let state = vex_state(m);
         let pid = product_id(&m.purl);
-        add_product(g.products.entry(VexStateKey::of(state)).or_default(), &pid);
+        g.products
+            .entry(VexStateKey::of(state))
+            .or_default()
+            .insert(pid.clone());
 
         let triage = m.triage.clone().unwrap_or_default();
         let date = triage.decided_at;
@@ -149,13 +148,19 @@ fn build<'a>(sbom: &SbomDocument, findings: impl Iterator<Item = &'a VulnMatch>)
         if state == VexState::NotAffected {
             // The VEX profile requires a flag or an impact statement.
             if let Some(label) = flag {
-                add_product(g.flags.entry((label, date)).or_default(), &pid);
+                g.flags
+                    .entry((label, date))
+                    .or_default()
+                    .insert(pid.clone());
             } else if impact.is_none() {
                 impact = Some(NO_REASON.to_string());
             }
         }
         if let Some(text) = impact {
-            add_product(g.threats.entry((text, date)).or_default(), &pid);
+            g.threats
+                .entry((text, date))
+                .or_default()
+                .insert(pid.clone());
         }
         if state == VexState::Affected {
             let category = if triage.action_statement.is_none() && !m.fixed_versions.is_empty() {
@@ -164,7 +169,7 @@ fn build<'a>(sbom: &SbomDocument, findings: impl Iterator<Item = &'a VulnMatch>)
                 "mitigation"
             };
             let key = (category, action_text(m), date);
-            add_product(g.remediations.entry(key).or_default(), &pid);
+            g.remediations.entry(key).or_default().insert(pid.clone());
         }
         if let Some(text) = status_notes(&triage, state) {
             let note = format!("{}: {text}", m.purl);
@@ -215,8 +220,6 @@ fn build<'a>(sbom: &SbomDocument, findings: impl Iterator<Item = &'a VulnMatch>)
 
             let mut status = serde_json::Map::new();
             for (key, ids) in &g.products {
-                let mut ids = ids.clone();
-                ids.sort();
                 let name = match key.0 {
                     0 => "known_affected",
                     1 => "known_not_affected",

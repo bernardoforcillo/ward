@@ -1,6 +1,9 @@
 //! Neutralize untrusted text (package names, paths, licenses, advisory summaries) before it
 //! reaches a terminal, a CI log or a Markdown document.
 
+use crate::sbom::native::util::without_userinfo;
+use crate::sbom::purl::percent_decode;
+
 /// Characters that can move the cursor, start a new line or reorder the text around them:
 /// C0/C1 controls (including newlines and ESC), Unicode line separators and bidi controls.
 fn is_control(c: char) -> bool {
@@ -23,6 +26,15 @@ pub fn terminal(value: &str) -> String {
     } else {
         safe
     }
+}
+
+/// `text` without the user name and password of every URL in it, also when the URL is
+/// percent-encoded, as in the qualifiers of a package URL. Such a text is returned decoded.
+pub fn without_credentials(text: &str) -> String {
+    let text = without_userinfo(text);
+    let decoded = percent_decode(&text);
+    let clean = without_userinfo(&decoded);
+    if clean == decoded { text } else { clean }
 }
 
 /// Render untrusted `value` as a Markdown code span that is also safe inside a table cell.
@@ -58,6 +70,21 @@ mod tests {
         );
         assert_eq!(terminal("x ##[error]y ##vso[z"), "x #_[error]y #_vso[z");
         assert_eq!(terminal("@scope/pkg 1.0 — ü"), "@scope/pkg 1.0 — ü");
+    }
+
+    #[test]
+    fn credentials_are_removed_from_plain_and_encoded_urls() {
+        for (raw, clean) in [
+            ("https://u:SECRET@h/a", "https://h/a"),
+            ("https://u:SECRET%2Fx@h/a%20b", "https://h/a%20b"),
+            (
+                "pkg:npm/a@1?vcs_url=git%2Bhttps:%2F%2Fu:SECRET%40h%2Fa",
+                "pkg:npm/a@1?vcs_url=git+https://h/a",
+            ),
+            ("pkg:npm/%40s/a@1%2B2", "pkg:npm/%40s/a@1%2B2"),
+        ] {
+            assert_eq!(without_credentials(raw), clean);
+        }
     }
 
     #[test]

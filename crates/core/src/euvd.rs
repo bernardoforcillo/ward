@@ -24,7 +24,8 @@ pub struct EuvdRecord {
 
 /// Extract the matching [`EuvdRecord`] for `cve_id` from an EUVD search JSON response.
 pub fn parse_euvd_response(payload: &Value, cve_id: &str) -> Option<EuvdRecord> {
-    let target = cve_id.trim().to_ascii_uppercase();
+    let target = cve_id.trim();
+    let is_target = |alias: &str| alias.trim().eq_ignore_ascii_case(target);
     let items = payload
         .get("items")
         .and_then(Value::as_array)
@@ -34,25 +35,19 @@ pub fn parse_euvd_response(payload: &Value, cve_id: &str) -> Option<EuvdRecord> 
         let Some(id) = item.get("id").and_then(Value::as_str) else {
             continue;
         };
-        let cve_matches = item
-            .get("cveId")
-            .and_then(Value::as_str)
-            .map(|c| c.trim().eq_ignore_ascii_case(&target))
-            .unwrap_or(false)
+        // One text with all aliases, or a list of them. A part of an alias is another CVE.
+        let has_alias = match item.get("aliases") {
+            Some(Value::String(aliases)) => aliases
+                .split(|c: char| c.is_whitespace() || matches!(c, ',' | ';'))
+                .any(is_target),
+            Some(Value::Array(aliases)) => aliases.iter().filter_map(Value::as_str).any(is_target),
+            _ => false,
+        };
+        let cve_matches = has_alias
             || item
-                .get("aliases")
+                .get("cveId")
                 .and_then(Value::as_str)
-                .map(|a| a.to_ascii_uppercase().contains(&target))
-                .unwrap_or(false)
-            || item
-                .get("aliases")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(Value::as_str)
-                        .any(|a| a.trim().eq_ignore_ascii_case(&target))
-                })
-                .unwrap_or(false);
+                .is_some_and(is_target);
 
         if !cve_matches {
             continue;
@@ -91,7 +86,7 @@ pub fn fetch_cve_with(agent: &ureq::Agent, cve_id: &str) -> Result<Option<EuvdRe
     if trimmed.is_empty() {
         return Ok(None);
     }
-    let url = format!("{EUVD_SEARCH_URL}?text={trimmed}&page=0&size=5");
+    let url = format!("{EUVD_SEARCH_URL}?text={trimmed}&page=0&size=100");
     let mut response = http::with_retry(|| agent.get(&url).call())
         .map_err(|e| WardError::Http(format!("EUVD lookup failed for {trimmed}: {e}")))?;
     let payload: Value = response
@@ -105,4 +100,29 @@ pub fn fetch_cve_with(agent: &ureq::Agent, cve_id: &str) -> Result<Option<EuvdRe
 /// Returns `None` on network errors or when no matching EUVD record exists.
 pub fn lookup_cve(cve_id: &str) -> Option<EuvdRecord> {
     fetch_cve(cve_id).ok().flatten()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_cve_whose_number_starts_the_same_is_another_one() {
+        let other =
+            json!({"id": "EUVD-2024-9", "aliases": "CVE-2024-12345\nGHSA-x\n", "exploited": true});
+        for aliases in [
+            json!("CVE-2024-1234\n"),
+            json!("GHSA-a-b\ncve-2024-1234"),
+            json!("GHSA-a-b, CVE-2024-1234"),
+            json!(["CVE-2024-1234"]),
+        ] {
+            let items = json!({"items": [other, {"id": "EUVD-2024-1", "aliases": aliases}]});
+            let found = parse_euvd_response(&items, "CVE-2024-1234").expect("record");
+            assert_eq!(found.euvd_id, "EUVD-2024-1");
+            assert!(!found.exploited);
+        }
+        let only_other = json!({"items": [other]});
+        assert_eq!(parse_euvd_response(&only_other, "CVE-2024-1234"), None);
+    }
 }

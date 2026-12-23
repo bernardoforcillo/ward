@@ -9,7 +9,7 @@ use crate::sbom::cyclonedx::component_ref;
 use crate::sbom::native::{LockfileParser, ParsedLockfile, Roots};
 use crate::sbom::purl::normalize_purl;
 
-fn make_maven_component(group: &str, artifact: &str, version: &str) -> Component {
+pub(super) fn make_maven_component(group: &str, artifact: &str, version: &str) -> Component {
     let purl = normalize_purl(Some(&format!("pkg:maven/{group}/{artifact}@{version}")));
     let skipped_reason = if purl.is_some() {
         None

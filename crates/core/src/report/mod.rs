@@ -1,6 +1,7 @@
 //! Payload formatters (JSON, CycloneDX, SPDX, SARIF, Markdown) and report export.
 
 pub mod csaf;
+pub mod draft;
 pub mod markdown;
 pub mod openvex;
 pub mod sarif;
@@ -16,6 +17,7 @@ use crate::sbom::{cyclonedx_to_spdx, serialize_cyclonedx, serialize_spdx3};
 use crate::workspace::WorkspaceScanResult;
 
 pub use csaf::{render_csaf, render_workspace_csaf};
+pub use draft::{Sighting, Sightings, parse_cve, render_draft, sees_cve};
 pub use markdown::{render_markdown, render_workspace_markdown};
 pub use openvex::{render_openvex, render_workspace_openvex};
 pub use sarif::{render_sarif, render_workspace_sarif};

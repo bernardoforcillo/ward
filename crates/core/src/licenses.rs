@@ -177,14 +177,7 @@ pub struct Violation {
 }
 
 fn atom_denied(atom: &str, deny: &[String]) -> bool {
-    let atom = atom
-        .trim()
-        .trim_matches(|c| c == '(' || c == ')')
-        .split_whitespace()
-        .next()
-        .unwrap_or("")
-        .trim_end_matches('+')
-        .to_ascii_lowercase();
+    let atom = atom.trim_end_matches('+').to_ascii_lowercase();
     if atom.is_empty() {
         return false;
     }
@@ -198,26 +191,51 @@ fn atom_denied(atom: &str, deny: &[String]) -> bool {
 /// `AND` terms are all required, so one denied term denies the alternative. A `WITH` exception
 /// does not lift a denial. Unknown or empty expressions are never denied.
 pub fn expression_denied(expression: &str, deny: &[String]) -> bool {
-    let expression = expression.replace('/', " OR ");
-    let upper = expression.to_ascii_uppercase();
-    let mut alternatives = Vec::new();
-    let mut last = 0;
-    for (i, _) in upper.match_indices(" OR ") {
-        alternatives.push(&expression[last..i]);
-        last = i + 4;
-    }
-    alternatives.push(&expression[last..]);
-    alternatives.iter().all(|alt| {
-        let alt_upper = alt.to_ascii_uppercase();
-        let mut terms = Vec::new();
-        let mut l = 0;
-        for (i, _) in alt_upper.match_indices(" AND ") {
-            terms.push(&alt[l..i]);
-            l = i + 5;
+    let spaced = expression
+        .replace('/', " OR ")
+        .replace('(', " ( ")
+        .replace(')', " ) ");
+    // Whether all alternatives so far are denied, and whether a term of the current one is.
+    let (mut all, mut current) = (true, false);
+    // The same for the expressions around the open parentheses.
+    let mut outer: Vec<(bool, bool)> = Vec::new();
+    let mut wants_operand = true;
+    // Parentheses behind a name are part of free text: `Apache License (2.0)`.
+    let mut in_text = 0usize;
+    for token in spaced.split_whitespace() {
+        match token {
+            "(" if wants_operand => {
+                outer.push((all, current));
+                (all, current) = (true, false);
+            }
+            "(" => in_text += 1,
+            ")" if in_text > 0 => in_text -= 1,
+            _ if in_text > 0 => {}
+            ")" => {
+                if let Some((outer_all, outer_current)) = outer.pop() {
+                    (all, current) = (outer_all, outer_current || all && current);
+                }
+                wants_operand = false;
+            }
+            _ if token.eq_ignore_ascii_case("OR") => {
+                all &= current;
+                current = false;
+                wants_operand = true;
+            }
+            _ if token.eq_ignore_ascii_case("AND") => wants_operand = true,
+            _ if wants_operand => {
+                current |= atom_denied(token, deny);
+                wants_operand = false;
+            }
+            // `WITH` and its exception, or the rest of a free text.
+            _ => {}
         }
-        terms.push(&alt[l..]);
-        terms.iter().any(|t| atom_denied(t, deny))
-    })
+    }
+    // Parentheses that nothing closes end here.
+    while let Some((outer_all, outer_current)) = outer.pop() {
+        (all, current) = (outer_all, outer_current || all && current);
+    }
+    all && current
 }
 
 /// Components whose declared licenses hit the deny list. Patterns are SPDX ids compared
@@ -284,6 +302,28 @@ mod tests {
         assert!(!expression_denied("MIT/Apache-2.0", &d));
         assert!(!expression_denied("", &d));
         assert!(!expression_denied("LicenseRef-custom", &d));
+    }
+
+    #[test]
+    fn parentheses_group_alternatives() {
+        let d = deny(&["GPL-3.0-only", "AGPL-*"]);
+        for (expression, denied) in [
+            ("GPL-3.0-only AND (MIT OR Apache-2.0)", true),
+            ("(MIT OR Apache-2.0) AND GPL-3.0-only", true),
+            ("(MIT OR GPL-3.0-only) AND Zlib", false),
+            ("Zlib and (GPL-3.0-only or (AGPL-3.0-only and MIT))", true),
+            ("(MIT AND (Zlib OR GPL-3.0-only)) OR AGPL-3.0-only", false),
+            ("((GPL-3.0-only))", true),
+            ("MIT OR (GPL-3.0-only AND Zlib)", false),
+            ("()", false),
+            ("(GPL-3.0-only", true),
+            (")", false),
+            ("MIT) OR (GPL-3.0-only", false),
+            ("Some License (GPL-3.0-only OR later) text", false),
+        ] {
+            assert_eq!(expression_denied(expression, &d), denied, "{expression}");
+        }
+        assert!(!expression_denied(&"(".repeat(1_000_000), &d));
     }
 
     #[test]

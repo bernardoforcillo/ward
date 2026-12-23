@@ -11,6 +11,8 @@ pub mod container;
 pub(crate) mod coverage;
 pub mod crystal;
 pub mod dart;
+pub(crate) mod debian_copyright;
+pub mod deno;
 pub mod dotnet;
 pub mod elixir;
 pub mod erlang;
@@ -19,28 +21,34 @@ pub mod go_mod;
 pub mod haskell;
 pub(crate) mod inputs;
 pub mod installed;
+pub(crate) mod jar;
 pub mod java;
 pub mod javascript;
 pub mod julia;
+pub(crate) mod msbuild;
 pub mod opkg;
 pub mod os_packages;
 pub mod perl;
 pub mod platformio;
 pub mod python;
+pub mod python_locks;
 pub mod r;
 pub mod rpm;
 pub mod ruby;
 pub mod swift;
 pub mod terraform;
+mod toml;
 pub(crate) mod util;
 pub mod vcpkg;
 pub mod zephyr;
 pub mod zig;
+pub(crate) mod zip;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use jiff::Timestamp;
 
@@ -54,16 +62,21 @@ use crate::sbom::native::cocoapods::CocoaPodsLockParser;
 use crate::sbom::native::composer::ComposerLockParser;
 use crate::sbom::native::conan::ConanLockParser;
 use crate::sbom::native::container::{
-    is_oci_layout_dir, is_tar_archive_path, scan_docker_tar, scan_oci_layout, scan_remote_oci_image,
+    is_oci_layout_dir, is_tar_archive_path, scan_docker_tar, scan_oci_layout_within,
+    scan_remote_oci_image,
 };
 use crate::sbom::native::crystal::CrystalShardLockParser;
 use crate::sbom::native::dart::PubspecLockParser;
-use crate::sbom::native::dotnet::NugetLockParser;
+use crate::sbom::native::deno::DenoLockParser;
+use crate::sbom::native::dotnet::{DotnetDepsParser, NugetLockParser};
 use crate::sbom::native::elixir::MixLockParser;
 use crate::sbom::native::erlang::RebarLockParser;
 use crate::sbom::native::espidf::EspIdfLockParser;
 use crate::sbom::native::go_mod::GoModParser;
 use crate::sbom::native::haskell::CabalFreezeParser;
+use crate::sbom::native::jar::{
+    ArchiveBudget, is_build_wrapper, is_java_archive, is_left_out, read_archive_file,
+};
 use crate::sbom::native::java::{GradleLockParser, MavenPomParser};
 use crate::sbom::native::javascript::{
     BunLockParser, NpmLockParser, PnpmLockParser, YarnLockParser,
@@ -74,6 +87,7 @@ use crate::sbom::native::os_packages::{ApkInstalledParser, DpkgStatusParser};
 use crate::sbom::native::perl::CpanSnapshotParser;
 use crate::sbom::native::platformio::{PlatformIoLibraryJsonParser, PlatformIoParser};
 use crate::sbom::native::python::{PythonTomlLockParser, RequirementsTxtParser};
+use crate::sbom::native::python_locks::{PdmLockParser, PipfileLockParser, PylockParser};
 use crate::sbom::native::r::RenvLockParser;
 use crate::sbom::native::rpm::RpmDatabaseParser;
 use crate::sbom::native::ruby::GemfileLockParser;
@@ -82,6 +96,7 @@ use crate::sbom::native::terraform::TerraformLockParser;
 use crate::sbom::native::vcpkg::VcpkgManifestParser;
 use crate::sbom::native::zephyr::{ZephyrModuleParser, ZephyrWestParser};
 use crate::sbom::native::zig::ZigZonParser;
+use crate::sbom::native::zip::ScanTime;
 
 const IGNORED_DIRS: [&str; 10] = [
     ".git",
@@ -102,12 +117,12 @@ const MAX_BINARY_STREAM_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 /// Summary list of ecosystems and artifacts supported natively without external binaries.
 pub const SUPPORTED_LOCKFILES: &str = "\
-Cargo.lock, package-lock.json, npm-shrinkwrap.json, yarn.lock, pnpm-lock.yaml, bun.lock, requirements.txt, poetry.lock, uv.lock, \
-go.mod, composer.lock, pom.xml, gradle.lockfile, Gemfile.lock, packages.lock.json, pubspec.lock, \
+Cargo.lock, package-lock.json, npm-shrinkwrap.json, yarn.lock, pnpm-lock.yaml, bun.lock, deno.lock, requirements.txt, poetry.lock, uv.lock, \
+pdm.lock, Pipfile.lock, pylock.toml, go.mod, composer.lock, pom.xml, gradle.lockfile, Gemfile.lock, packages.lock.json, .csproj/.fsproj/.vbproj (direct packages), pubspec.lock, \
 Package.resolved, mix.lock, conan.lock, vcpkg.json, sketch.yaml, library.properties, \
 platformio.ini, dependencies.lock (ESP-IDF), west.yml (Zephyr), Podfile.lock, renv.lock, \
 Manifest.toml (Julia), build.zig.zon, rebar.lock, shard.lock, cabal.project.freeze, \
-cpanfile.snapshot, .terraform.lock.hcl, dpkg/apk/opkg/rpm OS DBs, Go/Rust binaries, Docker/OCI images";
+cpanfile.snapshot, .terraform.lock.hcl, *.deps.json (.NET), JAR/WAR/EAR archives, dpkg/apk/opkg/rpm OS DBs, Go/Rust binaries, Docker/OCI images";
 
 /// Atomic parser trait for adding new language ecosystems or package databases.
 pub trait LockfileParser: Send + Sync {
@@ -278,22 +293,58 @@ pub(crate) fn input_label(root: &Path, path: &Path) -> String {
     }
 }
 
+/// `file` relative to the scanned directory `root`, with `..` when it is a shared file above it.
+/// Both are canonical.
+fn shared_label(root: &Path, file: &Path) -> String {
+    let above = root.ancestors().zip(0..);
+    for (dir, ups) in above {
+        if let Ok(relative) = file.strip_prefix(dir) {
+            let relative = relative.to_string_lossy().replace('\\', "/");
+            return format!("{}{relative}", "../".repeat(ups));
+        }
+    }
+    input_label(root, file)
+}
+
+/// What the projects of one scan share, so that a limit holds for all of them together and a file
+/// they have in common is read once.
+#[derive(Default)]
+pub(crate) struct ScanContext {
+    /// Canonical paths of the requirements files read through `-r`, and of the Java archives.
+    included: Mutex<HashSet<PathBuf>>,
+    msbuild: Arc<msbuild::ProjectFiles>,
+    archive_time: ScanTime,
+}
+
+impl ScanContext {
+    fn included(&self) -> MutexGuard<'_, HashSet<PathBuf>> {
+        self.included.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
 /// What reading the files of one target produced.
 #[derive(Default)]
 struct Collected {
+    /// The scanned directory, which in a workspace is not that of the project. The files of the
+    /// target may refer into it.
+    base: PathBuf,
     components: Vec<Component>,
     sources: BTreeMap<String, String>,
     unread: Vec<UnreadInput>,
     /// Dependency files and executables seen, whether or not they listed any component.
     recognized: usize,
-    /// Canonical paths of requirements files read through `-r`.
+    /// Canonical paths of requirements files read through `-r`, and of Java archives.
     included: HashSet<PathBuf>,
+    archives: ArchiveBudget,
     completeness: BTreeMap<String, Completeness>,
     roots: Vec<String>,
     /// What each file that lists components, or proves that there are none, says about the roots.
     root_statements: Vec<Completeness>,
     /// Project name and version from a lockfile in the scanned directory itself.
     project: Option<(String, Option<String>)>,
+    msbuild: msbuild::ProjectReader,
+    /// Refs of the packages project files named so far.
+    msbuild_refs: HashSet<String>,
 }
 
 impl Collected {
@@ -642,14 +693,19 @@ impl NativeSbomScanner {
                 Box::new(YarnLockParser),
                 Box::new(PnpmLockParser),
                 Box::new(BunLockParser),
+                Box::new(DenoLockParser),
                 Box::new(RequirementsTxtParser),
                 Box::new(PythonTomlLockParser),
+                Box::new(PdmLockParser),
+                Box::new(PipfileLockParser),
+                Box::new(PylockParser),
                 Box::new(GoModParser),
                 Box::new(ComposerLockParser),
                 Box::new(MavenPomParser),
                 Box::new(GradleLockParser),
                 Box::new(GemfileLockParser),
                 Box::new(NugetLockParser),
+                Box::new(DotnetDepsParser),
                 Box::new(PubspecLockParser),
                 Box::new(SwiftResolvedParser),
                 Box::new(MixLockParser),
@@ -700,9 +756,11 @@ impl NativeSbomScanner {
         self.scan_path_excluding(root, &HashSet::new())
     }
 
-    /// Whether a parser claims the file at `path` (by name, without reading it).
+    /// Whether Ward reads the file at `path` (by name, without opening it).
     pub fn recognizes(&self, path: &Path) -> bool {
-        !matching_parsers(&self.parsers, path).is_empty()
+        is_java_archive(&path.to_string_lossy())
+            || msbuild::is_project_file(path)
+            || !matching_parsers(&self.parsers, path).is_empty()
     }
 
     /// Scan a path while skipping any subdirectories listed in `excluded_dirs`.
@@ -715,11 +773,11 @@ impl NativeSbomScanner {
         root: &Path,
         excluded_dirs: &HashSet<PathBuf>,
     ) -> Result<SbomDocument> {
-        let mut included = HashSet::new();
-        let (mut document, recognized) = self.scan_project(root, excluded_dirs, &mut included)?;
+        let context = ScanContext::default();
+        let (mut document, recognized) = self.scan_project(root, root, excluded_dirs, &context)?;
         if root.is_dir() {
             // An image in this directory may already have warnings of its own.
-            let gaps = self.find_gaps(root, &[root], excluded_dirs, &included);
+            let gaps = self.find_gaps(root, &[root], excluded_dirs, &context);
             document.warnings.extend(gaps.warnings);
             if recognized == 0 && document.unread_inputs.is_empty() {
                 document
@@ -729,30 +787,39 @@ impl NativeSbomScanner {
             if !document.warnings.is_empty() {
                 mark_roots_incomplete(&mut document);
             }
+        } else if msbuild::is_project_file(root) {
+            let unread_import = context.msbuild.direct_only(root, root).unwrap_or(false);
+            let files = [(input_label(root, root), unread_import)];
+            document
+                .warnings
+                .extend(coverage::direct_only_warnings(&files));
         }
         Ok(document)
     }
 
     /// Manifests without lockfile, unsupported lockfiles and unreadable directories in `dirs`.
-    /// `included` are the files that project scans read through another file.
+    /// `context` is that of the project scans.
     pub(crate) fn find_gaps(
         &self,
         base: &Path,
         dirs: &[&Path],
         excluded_dirs: &HashSet<PathBuf>,
-        included: &HashSet<PathBuf>,
+        context: &ScanContext,
     ) -> coverage::Gaps {
-        coverage::find_gaps(base, dirs, excluded_dirs, included, &self.parsers)
+        coverage::find_gaps(base, dirs, excluded_dirs, context, &self.parsers)
     }
 
-    /// Scan one project without looking for gaps, which in a workspace need the whole tree.
-    /// Also returns how many dependency files and executables were recognized, and adds the
-    /// requirements files read through `-r` to `included`.
+    /// Scan one project of the scanned directory `base` without looking for gaps, which in a
+    /// workspace need the whole tree.
+    /// Also returns how many dependency files and executables were recognized. `context` is the
+    /// same for all projects of the scan. Files outside `root` that the project includes are read
+    /// when they are in `base`.
     pub(crate) fn scan_project(
         &self,
+        base: &Path,
         root: &Path,
         excluded_dirs: &HashSet<PathBuf>,
-        included: &mut HashSet<PathBuf>,
+        context: &ScanContext,
     ) -> Result<(SbomDocument, usize)> {
         if !root.exists() {
             return Err(WardError::Config(format!(
@@ -762,13 +829,18 @@ impl NativeSbomScanner {
         }
 
         let image = is_oci_layout_dir(root)
-            .then(|| scan_oci_layout(root, &self.parsers))
+            .then(|| scan_oci_layout_within(root, &self.parsers, context.archive_time.clone()))
             .transpose()?;
         if is_tar_archive_path(root) {
             return Ok((scan_docker_tar(root, &self.parsers)?, 1));
         }
 
-        let mut found = Collected::default();
+        let mut found = Collected {
+            base: base.to_path_buf(),
+            archives: ArchiveBudget::new(context.archive_time.clone()),
+            msbuild: msbuild::ProjectReader::new(&context.msbuild),
+            ..Collected::default()
+        };
         if root.is_file() {
             self.scan_file(root, root, &mut found);
             if found.recognized == 0 {
@@ -801,12 +873,18 @@ impl NativeSbomScanner {
             project: locked_project,
             ..
         } = found;
-        included.extend(read);
+        context.included().extend(read);
         unread_inputs.sort_by(|a, b| a.path.cmp(&b.path));
 
         let mut warnings = Vec::new();
         let mut unread_rpm_databases = Vec::new();
         let mut components = util::resolve_and_deduplicate_components(raw_components);
+        if root.is_dir() {
+            let problem = debian_copyright::add_licenses(&mut components, |package| {
+                debian_copyright::read_from_root(root, package)
+            });
+            unread_inputs.extend(problem);
+        }
         cargo_lock::enrich_cargo_components_from_manifests(root, &mut components);
         javascript::enrich_npm_components_from_node_modules(root, &mut components);
         python::enrich_python_components_from_venv(root, &mut components);
@@ -846,7 +924,12 @@ impl NativeSbomScanner {
                         .map(ToString::to_string)
                 })
             });
-        let (manifest_name, manifest_version) = detect_root_project_metadata(root);
+        // What lies next to an archive does not describe it.
+        let is_archive = root.is_file() && is_java_archive(&root.to_string_lossy());
+        let (manifest_name, manifest_version) = match is_archive {
+            true => (None, None),
+            false => detect_root_project_metadata(root),
+        };
         // A lockfile that belongs to a project takes that project's name, not its own file name.
         let project_name = (root.is_file() && manifest_version.is_some())
             .then(|| crate::workspace::folder_name(&project_dir(root).to_string_lossy()));
@@ -867,8 +950,15 @@ impl NativeSbomScanner {
                     name: "ward-native".to_string(),
                     version: Some(env!("CARGO_PKG_VERSION").to_string()),
                 }],
-                // Lockfiles/manifests describe dependencies before the build.
-                lifecycle: Some("pre-build".to_string()),
+                // Lockfiles/manifests describe dependencies before the build, an archive is its result.
+                lifecycle: Some(
+                    if is_archive {
+                        "post-build"
+                    } else {
+                        "pre-build"
+                    }
+                    .to_string(),
+                ),
             },
             components,
             root_dependencies,
@@ -928,7 +1018,7 @@ impl NativeSbomScanner {
                 let start = found.components.len();
                 self.scan_file(root, &path, found);
                 python::follow_requirement_includes(
-                    root,
+                    &found.base,
                     &path,
                     start,
                     &mut found.components,
@@ -945,7 +1035,59 @@ impl NativeSbomScanner {
         }
     }
 
+    /// Add the packages a project file asks for, unless a lockfile next to it says more.
+    fn scan_dotnet_project(&self, root: &Path, path: &Path, found: &mut Collected) {
+        if msbuild::has_lockfile(path) {
+            return;
+        }
+        let label = input_label(root, path);
+        let project = found.msbuild.read(&found.base, path);
+        let mut parsed = project.parsed;
+        let shared = found.msbuild.take_problems();
+        found.recognized += usize::from(
+            !parsed.components.is_empty() || project.problem.is_some() || !shared.is_empty(),
+        );
+        if let Some(reason) = project.problem {
+            found.unread.push(UnreadInput::new(&label, &reason));
+        }
+        let base = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        for (file, reason) in shared {
+            let label = shared_label(project_dir(&base), &file);
+            found.unread.push(UnreadInput::new(&label, &reason));
+        }
+        // Shared files can add the same packages to thousands of projects: keep each once.
+        record_sources(&mut found.sources, &parsed.components, &label);
+        let known = &mut found.msbuild_refs;
+        parsed.root_dependencies.retain(|id| !known.contains(id));
+        parsed
+            .components
+            .retain(|comp| known.insert(component_ref(comp)));
+        found.add_parsed(parsed, false);
+    }
+
     fn scan_file(&self, root: &Path, path: &Path, found: &mut Collected) {
+        if is_java_archive(&path.to_string_lossy()) {
+            let label = input_label(root, path);
+            // [`coverage::find_gaps`] names the ones left out, which depend on the same path.
+            let place = input_label(&found.base, path);
+            if path != root && is_left_out(&place) {
+                return;
+            }
+            found.recognized += usize::from(path == root || !is_build_wrapper(&place));
+            found.included.extend(fs::canonicalize(path));
+            let archive = read_archive_file(path, &label, &found.archives);
+            found.unread.extend(archive.unread);
+            // An archive holds libraries, but does not say which of them it uses directly.
+            let parsed = ParsedLockfile {
+                components: archive.components,
+                project: archive.identity,
+                ..ParsedLockfile::default()
+            };
+            return found.add_parsed(parsed, path == root);
+        }
+        if msbuild::is_project_file(path) {
+            return self.scan_dotnet_project(root, path, found);
+        }
         let matching = matching_parsers(&self.parsers, path);
         if !matching.is_empty() {
             found.recognized += 1;

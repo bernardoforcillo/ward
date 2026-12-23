@@ -19,6 +19,13 @@ All notable changes to this project will be documented here.
 - Warnings for manifests without a supported lockfile and for lockfile formats Ward does not read,
   also in monorepo directories that belong to no project.
 - `bun.lock` support (Bun's text lockfile), including aliases and nested versions.
+- `Pipfile.lock`, `pdm.lock`, `pylock.toml` (PEP 751, also `pylock.<name>.toml`) and `deno.lock` are read,
+  with hashes, dependency edges and direct dependencies as far as each format states them. JSR packages and
+  modules loaded from a URL in `deno.lock` are listed but not looked up.
+- `.csproj`, `.fsproj` and `.vbproj` files without `packages.lock.json` list their direct packages, also with
+  central package management (`Directory.Packages.props`). Only exact versions are looked up; ranges,
+  floating versions and unresolved properties are listed with the reason. Warnings say that the packages
+  they depend on are unknown, and when an imported file was not read.
 - `-r` includes in requirements files are followed when they stay inside the scanned directory.
 - Container layers compressed with zstd are scanned.
 - Warnings when an archive, OCI layout or multi-platform image holds several images and only one is
@@ -35,9 +42,9 @@ All notable changes to this project will be documented here.
   manifest names the product, the Git commit and the documents left out. The commit is read
   from the repository files, also without the `git` program, and Ward says when it cannot be read.
 - The table, Markdown, SARIF and CycloneDX VEX output show the fixed version when Ward knows it.
-- Direct dependencies are read from npm (v2/v3), pnpm, Yarn, Bun, Cargo, Go, Bundler, Composer, Poetry,
-  uv, NuGet, pub and Maven files. Yarn Classic, Composer and Poetry also need the manifest next to the
-  lockfile.
+- Direct dependencies are read from npm (v2/v3), pnpm, Yarn, Bun, Deno, Cargo, Go, Bundler, Composer, Poetry,
+  uv, PDM, Pipenv, `pylock.toml`, NuGet, pub and Maven files. Yarn Classic, Composer, Poetry, PDM, Pipenv and
+  `pylock.toml` also need the manifest next to the lockfile.
 - SBOMs state how complete the dependencies are: CycloneDX `compositions`, SPDX 3 `completeness`, and
   `NONE` or `NOASSERTION` in SPDX 2.3. A converted SBOM states only what its source states.
 - SPDX 3 output has a `software_File` with the file name, SHA-512 and BSI properties for each component
@@ -70,6 +77,28 @@ All notable changes to this project will be documented here.
 - `ward scan` applies a `ward.openvex.json` in the scanned directory itself and says so on `stderr`,
   also with `--quiet`. A pull request can change this file and so rule out its own findings: `--no-vex`,
   or `no-vex: true` in the Action, switches it off.
+- JAR, WAR and EAR files are read as scan target, in directories and in images, including archives
+  inside them up to three levels deep. `pom.properties` gives the PURL. Archives without it are listed
+  without a PURL, with the reason.
+- .NET `*.deps.json` files are read, with dependencies, content hashes and the runtime of
+  self-contained applications.
+- Debian and Ubuntu packages in images and root filesystems carry the licenses of their
+  machine-readable copyright file, as stated for the files of the package. A choice of licenses stays a
+  choice.
+- `ward sbom diff OLD NEW` compares the packages of two CycloneDX or SPDX files, also in different formats,
+  and lists added, removed and changed packages (version, license, supplier name, and hash of the same
+  version) as table, JSON or Markdown. Packages without a package URL are matched by CycloneDX group and
+  name, and the order of licenses is no change. It exits 0 whether or not they differ, and 2 when a file or
+  an entry in it cannot be read.
+- `ward draft CVE [REPORT]` writes a Markdown draft about an exploited finding for a person to complete. It
+  has what the report and the saved checks state, including the warnings of the scan, and marks everything
+  else as open. It states no deadlines, and Ward sends it nowhere.
+- Example workflow `examples/ward-watch.yml`, which checks the stored SBOMs of shipped releases every day for
+  findings that became exploited since a person last assessed them. It also fails when components were not
+  looked up, until a person has accepted that.
+- `ward-core`: `sbom::{SbomFile, SbomDiff, diff_sboms}`, `report::{render_draft, parse_cve, sees_cve,
+  Sighting, Sightings}`, `sanitize::without_credentials`, and `looked_up` on `ScanResult` and
+  `WorkspaceScanResult`.
 
 ### Changed
 - `Wrote ...` messages of `--output` are printed on `stderr` instead of `stdout`.
@@ -95,7 +124,8 @@ All notable changes to this project will be documented here.
 - JSON output carries `kev_catalog` (download date and whether it is outdated), and `upstream` and `malicious` on findings.
 - The first run after the update drops cached OSV answers and queries them again.
 - A file target Ward does not recognize is an error (exit 2) instead of an empty clean scan.
-- A scan that checked no components says so and is no longer called clean.
+- A scan in which no component could be looked up says "Nothing was checked" and is no longer called clean.
+  The exit code does not change.
 - Scan warnings are printed on stderr when the table is not shown.
 - JSON output carries `sbom.unread_inputs`, and workspace JSON `warnings` and `unread_inputs`, when
   there is something to report.
@@ -152,8 +182,30 @@ All notable changes to this project will be documented here.
 - `ward-core`: `ScanResult` has `triaged`, `all_findings` and `unchecked_rpm`; `VulnMatch` has `triage`,
   `advisory_cves` and `distributor_rating`; `CveStatus` has `triage` and `vex_status`; `Review` has
   `triaged`; `SbomDocument` has `scanned_by_ward`. `partition_components` takes an `SbomDocument`.
+- `ward-core`: `OsvBatchResult::advisories` holds `Arc<Value>` records, and `osv::hydrate_vulns` is removed.
+- Projects with `Pipfile.lock`, `pdm.lock`, `pylock.toml`, `deno.lock` or .NET project files can report
+  findings and fail `--fail-on`, also the default `kev`, where they passed before, because the files were not
+  read. A damaged one, or one with an unsupported lockfile version, makes the scan exit with code 2 unless
+  `--allow-partial` is passed.
+- The same applies to images and directories with Java archives or `*.deps.json` files.
+- `--license-deny` can fail for images and root filesystems with Debian or Ubuntu packages that passed
+  before, because their licenses are known now.
+- Java archives in build caches and test folders of a scanned directory are not read and are named in
+  a warning.
+- PyPI package names are normalized as PEP 503 defines, so `ruamel.yaml` is `pkg:pypi/ruamel-yaml`. A
+  comparison with an older baseline shows packages with a dot in their name as changed once. VEX decisions
+  with the old spelling still apply.
+- Scans with many findings need less memory and time, because packages that share an advisory share its
+  record, in memory and in the local cache.
+- Monorepos and compiled binaries are scanned faster: projects are discovered once instead of twice, and
+  binaries are searched for Go and `cargo-auditable` data in blocks.
+- When an advisory detail cannot be fetched, the summary and severity of an expired one describe the finding.
+  Its CVEs and affected versions are not used, as they may be outdated. The package still counts as not
+  verified.
 
 ### Fixed
+- A supplier name with parentheses in SPDX 2.3, such as `Jane Doe (ACME) (a@b.c)`, was cut at the first
+  one, and the rest was read as the email address.
 - `ward report` after a monorepo scan rendered only the last project, so a VEX made this way missed findings and pointed at another SBOM. It now renders the whole scan. Run `ward scan` again after upgrading: a workspace scan cached by an earlier version still shows one project.
 - `--format json` together with `--output` printed status lines before the JSON.
 - A mistyped path was sent to a container registry and failed with HTTP 401. Paths and file names are now reported as missing, and Ward says when it reads a target as a remote image.
@@ -212,6 +264,13 @@ All notable changes to this project will be documented here.
   platforms are named.
 - `--enrich nvd`, `euvd` and `epss` use the highest score among the CVEs of an advisory instead of the score of the first one. Findings with a CVE that has no known score carry `score_incomplete` in JSON, and `--fail-on critical|high` warns about them.
 - Table and Markdown reports no longer call a scan clean when the CISA KEV catalog is outdated.
+- `--enrich euvd` could take the record of another CVE whose number starts with the same digits, such as
+  CVE-2024-12345 for CVE-2024-1234, with its score and its exploited status. A record stored by an older
+  version is used until it is 24 hours old, and longer offline.
+- Large or hostile lockfiles, among them `packages.lock.json`, `Cargo.lock`, `Gemfile.lock` and
+  `composer.lock`, could take many minutes because the time grew with the square of the number of
+  entries. `west.yml`, `sketch.yaml`, `platformio.ini` and Zephyr `module.yml` files that imply too many
+  dependencies are reported as not read (exit code 2).
 - `--save-check` prints a warning when the check is not stored because the scan is incomplete, also with `--quiet`.
 - Exported VEX documents never contained a triage decision: `not_affected` findings were missing, and
   `affected` and `fixed` ones were written as `under_investigation`.
@@ -232,6 +291,13 @@ All notable changes to this project will be documented here.
 - `ward sbom lint` accepted a blank product name or version.
 - `--spec-version 1.7`, and a missing serial number, broke the signature that a scanned CycloneDX SBOM
   carries. The output now drops the signature when the version changes and adds no serial number.
+- In a workspace scan, `-r` includes in requirements files are followed anywhere inside the scanned
+  directory, as with `--no-workspace`. Includes outside the project's own folder were listed as skipped
+  before, so such a scan can now report more findings.
+- `--license-deny` respects parentheses: `GPL-3.0-only AND (MIT OR Apache-2.0)` is denied when
+  `GPL-3.0-only` is on the list. It passed before.
+- CycloneDX: a component with several licenses, one of them an expression, is written as one combined
+  expression. The former output was invalid against the CycloneDX 1.6 schema.
 
 ### Security
 - Control characters in package names, paths, licenses and advisory text are replaced in terminal output, so a scanned repository can no longer send escape codes or forge CI log commands. Markdown reports no longer pass on HTML or links from such values.

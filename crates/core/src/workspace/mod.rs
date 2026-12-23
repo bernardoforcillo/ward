@@ -4,7 +4,7 @@ pub mod discover;
 pub mod runner;
 
 use std::collections::hash_map::Entry;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 
 use jiff::Timestamp;
@@ -14,11 +14,11 @@ use crate::models::{
     Completeness, Component, FailOn, SbomDocument, SbomMetadata, SbomTool, ScanResult, UnreadInput,
     VulnMatch,
 };
-use crate::sbom::native::util::push_unique;
+use crate::sbom::native::util::Known;
 use crate::sbom::native::{detect_root_project_metadata, mark_roots_incomplete};
 
 pub use discover::{detect_ecosystems, discover_workspace, discover_workspace_scoped};
-pub use runner::run_workspace_scan;
+pub use runner::{run_workspace_scan, scan_projects};
 
 /// A single project or package discovered inside a monorepo workspace.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -88,22 +88,30 @@ impl WorkspaceScanResult {
         self.summary.total_unverified > 0 || !self.all_unread_inputs().is_empty()
     }
 
-    /// Every input that could not be read, inside or outside a project, relative to the root.
+    /// How many components of all projects were looked up, see [`ScanResult::looked_up`].
+    pub fn looked_up(&self) -> usize {
+        self.projects.iter().map(|p| p.result.looked_up()).sum()
+    }
+
+    /// Every input that could not be read, inside or outside a project, relative to the root. A
+    /// file that several projects share is listed once.
     pub fn all_unread_inputs(&self) -> Vec<UnreadInput> {
         let mut all = self.unread_inputs.clone();
         for project in &self.projects {
-            all.extend(project.result.sbom.unread_inputs.iter().map(|input| {
-                let path = match (project.relative_path.as_str(), input.path.as_str()) {
-                    (".", path) => path.to_string(),
-                    (project, ".") => project.to_string(),
-                    (project, path) => format!("{project}/{path}"),
-                };
-                UnreadInput {
-                    path,
-                    reason: input.reason.clone(),
-                }
-            }));
+            all.extend(
+                project
+                    .result
+                    .sbom
+                    .unread_inputs
+                    .iter()
+                    .map(|input| UnreadInput {
+                        path: from_workspace_root(&project.relative_path, &input.path),
+                        reason: input.reason.clone(),
+                    }),
+            );
         }
+        let mut seen = HashSet::new();
+        all.retain(|input| seen.insert((input.path.clone(), input.reason.clone())));
         all
     }
 
@@ -158,7 +166,9 @@ impl WorkspaceScanResult {
     pub fn merged_sbom(&self) -> SbomDocument {
         let mut seen: HashMap<String, usize> = HashMap::new();
         let mut components: Vec<Component> = Vec::new();
+        let mut known: HashMap<usize, Known> = HashMap::new();
         let mut root_dependencies = Vec::new();
+        let mut known_roots = Known::default();
         let mut dependency_completeness: BTreeMap<String, Completeness> = BTreeMap::new();
 
         for project in &self.projects {
@@ -176,14 +186,16 @@ impl WorkspaceScanResult {
                         components.push(comp.clone());
                     }
                     Entry::Occupied(slot) => {
+                        let at = *slot.get();
+                        let known = known.entry(at).or_default();
                         for dep in &comp.dependencies {
-                            push_unique(&mut components[*slot.get()].dependencies, dep.clone());
+                            known.push(&mut components[at].dependencies, dep.clone());
                         }
                     }
                 }
             }
             for dep in &project.result.sbom.root_dependencies {
-                push_unique(&mut root_dependencies, dep.clone());
+                known_roots.push(&mut root_dependencies, dep.clone());
             }
             for (id, own) in &project.result.sbom.dependency_completeness {
                 let known = dependency_completeness.entry(id.clone()).or_default();
@@ -253,6 +265,22 @@ impl WorkspaceScanResult {
             mark_roots_incomplete(&mut document);
         }
         document
+    }
+}
+
+/// `path`, relative to the project at `project`, relative to the workspace root instead. Files that
+/// projects share start with `../`.
+fn from_workspace_root(project: &str, path: &str) -> String {
+    let mut dir = if project == "." { "" } else { project };
+    let mut rest = path;
+    while let Some(above) = rest.strip_prefix("../").filter(|_| !dir.is_empty()) {
+        dir = dir.rsplit_once('/').map_or("", |(parent, _)| parent);
+        rest = above;
+    }
+    match (dir, rest) {
+        ("", rest) => rest.to_string(),
+        (dir, ".") => dir.to_string(),
+        (dir, rest) => format!("{dir}/{rest}"),
     }
 }
 

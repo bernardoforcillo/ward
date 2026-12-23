@@ -10,7 +10,14 @@ use std::path::Path;
 use serde_json::Value;
 
 use crate::models::Component;
+use crate::sbom::native::arduino::ArduinoSketchParser;
+use crate::sbom::native::deno::deno_problem;
+use crate::sbom::native::dotnet::is_deps_json;
 use crate::sbom::native::javascript::{pnpm_problem, strip_jsonc};
+use crate::sbom::native::msbuild::is_project_file;
+use crate::sbom::native::platformio::PlatformIoParser;
+use crate::sbom::native::python_locks::{is_pylock_name, lockfile_problem};
+use crate::sbom::native::zephyr::{ZephyrModuleParser, ZephyrWestParser};
 
 /// Decoded text of a dependency file, with the reason it may be incomplete.
 pub(crate) struct Input {
@@ -39,14 +46,7 @@ const JSON_FILES: [&str; 13] = [
 ];
 
 /// TOML files read line by line, where a truncated file still yields some components.
-const TOML_FILES: [&str; 6] = [
-    "Cargo.lock",
-    "poetry.lock",
-    "uv.lock",
-    "pdm.lock",
-    "pylock.toml",
-    "Manifest.toml",
-];
+const TOML_FILES: [&str; 4] = ["Cargo.lock", "poetry.lock", "uv.lock", "Manifest.toml"];
 
 /// Read and check the dependency file at `path`. `Err` carries the reason it cannot be opened.
 pub(crate) fn read_input(path: &Path) -> Result<Input, String> {
@@ -112,10 +112,11 @@ fn find_problem(name: &str, text: &str, valid: bool) -> Option<String> {
     {
         return Some("unresolved merge conflict".to_string());
     }
-    let is_json = JSON_FILES.contains(&name);
+    let is_json = JSON_FILES.contains(&name) || is_deps_json(name);
     let is_toml = TOML_FILES.contains(&name);
+    let is_nested_toml = name == "pdm.lock" || is_pylock_name(name);
     // The other formats are read line by line: a stray Latin-1 byte in a comment is harmless.
-    if (is_json || is_toml) && !valid {
+    if (is_json || is_toml || is_nested_toml) && !valid {
         return Some("not valid UTF-8".to_string());
     }
     if is_json {
@@ -126,7 +127,12 @@ fn find_problem(name: &str, text: &str, valid: bool) -> Option<String> {
             serde_json::from_str(text)
         };
         return match parsed {
+            Ok(value) if name == "deno.lock" && value.is_object() => deno_problem(&value),
             // PlatformIO's `library.json` is a generic name; other tools put lists in it.
+            Ok(value) if is_deps_json(name) => deps_json_problem(&value),
+            Ok(value) if value.is_object() && name == "Pipfile.lock" => {
+                lockfile_problem(name, text)
+            }
             Ok(value) if value.is_object() || name == "library.json" => None,
             Ok(_) => Some("invalid JSON: expected an object".to_string()),
             Err(e) => Some(format!("invalid JSON: {e}")),
@@ -135,17 +141,37 @@ fn find_problem(name: &str, text: &str, valid: bool) -> Option<String> {
     if is_toml {
         return toml_problem(text).map(|p| format!("invalid TOML: {p}"));
     }
+    if is_nested_toml {
+        return lockfile_problem(name, text);
+    }
     // Installed Python packages in an image.
     if matches!(name, "METADATA" | "PKG-INFO") {
         return metadata_problem(text);
     }
-    if name == "pnpm-lock.yaml" {
-        return pnpm_problem(text);
+    match name {
+        "pnpm-lock.yaml" => return pnpm_problem(text),
+        "module.yml" => return ZephyrModuleParser::read(text).1,
+        "west.yml" => return ZephyrWestParser::read(text).1,
+        "platformio.ini" => return PlatformIoParser::read(text).1,
+        "sketch.yaml" => return ArduinoSketchParser::read(text).1,
+        _ => {}
     }
     if name == "pom.xml" {
-        return xml_problem(text).map(|p| format!("invalid XML: {p}"));
+        return xml_problem(text, "project").map(|p| format!("invalid XML: {p}"));
+    }
+    let is_msbuild = [".props", ".targets"].iter().any(|end| name.ends_with(end));
+    if is_msbuild || is_project_file(Path::new(name)) {
+        return xml_problem(text, "Project").map(|p| format!("invalid XML: {p}"));
     }
     None
+}
+
+/// A `<app>.deps.json` of .NET lists its libraries, even when there are none. Other tools use the
+/// name for files of their own, without a runtime target.
+fn deps_json_problem(value: &Value) -> Option<String> {
+    let is_dotnet = value.get("runtimeTarget").is_some() || value.get("targets").is_some();
+    (is_dotnet && !value.get("libraries").is_some_and(Value::is_object))
+        .then(|| "no list of libraries".to_string())
 }
 
 /// Python package metadata always has a name and a version. The value may be `UNKNOWN`, which
@@ -237,10 +263,25 @@ fn toml_string_len(rest: &str, quote: char) -> Option<usize> {
     None
 }
 
-/// Structural XML check: the root is a `project` and every tag is closed in order.
-fn xml_problem(text: &str) -> Option<String> {
+/// Position of the `>` that ends the tag at the start of `rest`, not counting those in quotes.
+pub(super) fn xml_tag_end(rest: &str) -> Option<usize> {
+    let mut quote = None;
+    rest.char_indices().find_map(|(i, c)| {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => {}
+            None if c == '"' || c == '\'' => quote = Some(c),
+            None if c == '>' => return Some(i),
+            None => {}
+        }
+        None
+    })
+}
+
+/// Structural XML check: the root is called `root` and every tag is closed in order.
+fn xml_problem(text: &str, root: &str) -> Option<String> {
     let mut open: Vec<&str> = Vec::new();
-    let mut has_project = false;
+    let mut has_root = false;
     let mut rest = text;
     while let Some(start) = rest.find('<') {
         rest = &rest[start..];
@@ -254,18 +295,7 @@ fn xml_problem(text: &str) -> Option<String> {
             rest = &rest[prefix.len() + len + end.len()..];
             continue;
         }
-        let mut quote = None;
-        let end = rest.char_indices().find_map(|(i, c)| {
-            match quote {
-                Some(q) if c == q => quote = None,
-                Some(_) => {}
-                None if c == '"' || c == '\'' => quote = Some(c),
-                None if c == '>' => return Some(i),
-                None => {}
-            }
-            None
-        });
-        let Some(end) = end else {
+        let Some(end) = xml_tag_end(rest) else {
             return Some("the file ends inside a tag".to_string());
         };
         let tag = &rest[1..end];
@@ -287,7 +317,7 @@ fn xml_problem(text: &str) -> Option<String> {
             .split(|c: char| c.is_whitespace() || c == '/')
             .next()
             .unwrap_or("");
-        has_project |= open.is_empty() && name.rsplit(':').next() == Some("project");
+        has_root |= open.is_empty() && name.rsplit(':').next() == Some(root);
         if !tag.ends_with('/') {
             open.push(name);
         }
@@ -295,7 +325,7 @@ fn xml_problem(text: &str) -> Option<String> {
     if !open.is_empty() {
         return Some("the file ends before every tag is closed".to_string());
     }
-    (!has_project).then(|| "no `project` element".to_string())
+    (!has_root).then(|| format!("no `{root}` element"))
 }
 
 #[cfg(test)]
@@ -346,12 +376,32 @@ mod tests {
                 "[[package]]\nname = \"a\"\ndependencies = [\n \"b\",\n",
             ),
             ("poetry.lock", "<html><body>404</body></html>\n"),
+            ("Pipfile.lock", "{}"),
+            ("Pipfile.lock", r#"{"default": {"a": "==1"}}"#),
+            ("pdm.lock", ""),
+            ("pdm.lock", "[metadata]\nlock_version = \"9.0\"\n"),
+            (
+                "pdm.lock",
+                "[metadata]\nlock_version = \"4.5.0\"\n[[package]]\nna",
+            ),
+            ("pylock.toml", "lock-version = \"2.0\"\n"),
+            (
+                "pylock.dev.toml",
+                "lock-version = \"1.0\"\n[[packages]]\nversion = \"1\"\n",
+            ),
+            ("deno.lock", r#"{"version": "6"}"#),
+            ("deno.lock", r#"{"version": "5", "npm": []}"#),
+            ("deno.lock", r#"{"version": "5", "npm": {"a": {}}}"#),
+            ("App.csproj", "<Project><ItemGroup>"),
+            ("Directory.Packages.props", "<html></html>"),
             ("pom.xml", "<project><dependencies><dependency>"),
             ("pom.xml", "<html></html>"),
             ("METADATA", ""),
             ("METADATA", "Metadata-Version: 2.1\nName: a\nVers"),
             ("PKG-INFO", "Name: a\n\nVersion: 1\n"),
             ("pom.xml", "<project><a></b></project>"),
+            ("App.deps.json", "{\"targets\": {"),
+            ("App.deps.json", "{\"targets\": {}}"),
         ] {
             assert!(problem(name, text.as_bytes()).is_some(), "{name}: {text}");
         }
@@ -378,8 +428,65 @@ deps = [
         assert_eq!(toml_problem(""), None);
         let pom = r#"<?xml version="1.0"?><!DOCTYPE project><!-- <a> -->
 <project xmlns="x" note="a > b"><a/><b c="d" /><![CDATA[<x>]]><d></d ></project>"#;
-        assert_eq!(xml_problem(pom), None);
+        assert_eq!(xml_problem(pom, "project"), None);
         assert!(problem("library.json", b"[1]").is_none());
+        assert!(problem("other.deps.json", b"[\"a.d\"]").is_none());
         assert!(problem("METADATA", b"Name: UNKNOWN\nVersion: 0.0.0\n").is_none());
+    }
+
+    #[test]
+    fn edges_that_a_file_only_implies_are_limited_and_the_file_counts_as_not_read() {
+        let many = |entry: &str| -> String {
+            (0..3000)
+                .map(|i| entry.replace('#', &i.to_string()))
+                .collect()
+        };
+        let files = [
+            (
+                "west.yml",
+                many("- name: a#\n  revision: 1\n  import: true\n- name: b#\n  revision: 1\n"),
+                "- name: a\n  revision: 1\n  import: true\n- name: b\n  revision: 1\n",
+            ),
+            (
+                "sketch.yaml",
+                format!(
+                    "profiles:\n  x:\n    platforms:\n{}    libraries:\n{}",
+                    many("      - platform: p# (1)\n"),
+                    many("      - l# (1)\n")
+                ),
+                "profiles:\n  x:\n    platforms:\n      - platform: p (1)\n    libraries:\n      - l (1)\n",
+            ),
+            (
+                "platformio.ini",
+                format!(
+                    "[env:x]\n{}lib_deps =\n{}",
+                    many("platform = p#@1\n"),
+                    many("  l#@1\n")
+                ),
+                "[env:x]\nplatform = p@1\nlib_deps =\n  l@1\n",
+            ),
+        ];
+        let parsers = crate::sbom::NativeSbomScanner::with_default_parsers();
+        for (name, hostile, plain) in files {
+            let edges = |text: &str| -> usize {
+                let parser = parsers
+                    .parsers()
+                    .iter()
+                    .find(|p| p.matches(Path::new(name)));
+                let found = parser.expect(name).parse(text);
+                found.iter().map(|c| c.dependencies.len()).sum()
+            };
+            assert_eq!(edges(plain), 1, "{name}");
+            assert_eq!(check_input(name, plain.as_bytes()).problem, None, "{name}");
+            assert!(edges(&hostile) < 2_000_000, "{name}");
+            let problem = check_input(name, hostile.as_bytes()).problem;
+            assert!(problem.is_some_and(|p| p.contains("too many")), "{name}");
+        }
+        let module = format!("name: a\ndepends:\n{}", many("  - m#\n"));
+        assert!(
+            check_input("module.yml", module.as_bytes())
+                .problem
+                .is_some()
+        );
     }
 }

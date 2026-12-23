@@ -6,7 +6,8 @@
 //! - Remote OCI Distribution Spec v2 registries (e.g. `alpine:3.20`, `ghcr.io/org/img:tag`, `oci://...`)
 //!
 //! Reconstructs relevant files across image layers with full `.wh.` whiteout semantics
-//! and runs all native lockfile, OS package (`dpkg`/`apk`/`rpm`), and binary (`Go`/`Rust`) analyzers.
+//! and runs all native lockfile, OS package (`dpkg`/`apk`/`rpm`), Java archive, and binary (`Go`/`Rust`)
+//! analyzers.
 //!
 //! Images are untrusted input and are read fail-closed: a layer that is missing, corrupt, in an
 //! unsupported format, different from its digest, or beyond the limits below is an error, never an
@@ -34,14 +35,20 @@ use crate::sbom::native::binaries::{
     go_buildinfo_blob_from_reader, inspect_binary_bytes, is_executable_magic,
 };
 use crate::sbom::native::coverage::{UNSUPPORTED_LOCKFILES, list_files};
+use crate::sbom::native::debian_copyright;
+use crate::sbom::native::dotnet::is_deps_json;
 use crate::sbom::native::inputs::{check_input, find_undecodable};
 use crate::sbom::native::installed::{InstalledKind, installed_kind, parse_installed};
+use crate::sbom::native::jar::{
+    ArchiveBudget, JavaArchive, MAX_ARCHIVE_BYTES, is_java_archive, read_archive,
+};
 use crate::sbom::native::os_packages::{
     detect_os_distro, os_release_value, parse_apk_installed_for_release,
     parse_dpkg_status_for_release,
 };
 use crate::sbom::native::rpm;
 use crate::sbom::native::util::encode_hex;
+use crate::sbom::native::zip::ScanTime;
 use crate::sbom::native::{LockfileParser, matching_parsers};
 
 /// Minimum time allowed to download one layer; [`layer_timeout`] adds more for large layers.
@@ -234,14 +241,21 @@ struct Budget {
     bytes: Cell<u64>,
     entries: Cell<u64>,
     retained: Cell<u64>,
+    archives: ArchiveBudget,
 }
 
 impl Budget {
     fn new() -> Self {
+        Self::within(ScanTime::default())
+    }
+
+    /// Budget of an image in a scan that has `time` left for archives.
+    fn within(time: ScanTime) -> Self {
         Self {
             bytes: Cell::new(MAX_IMAGE_BYTES),
             entries: Cell::new(MAX_IMAGE_ENTRIES),
             retained: Cell::new(MAX_RETAINED_BYTES),
+            archives: ArchiveBudget::new(time),
         }
     }
 
@@ -258,7 +272,7 @@ impl Budget {
     fn for_second_pass(&self) -> Self {
         Self {
             retained: self.retained.clone(),
-            ..Self::new()
+            ..Self::within(self.archives.time())
         }
     }
 
@@ -592,6 +606,8 @@ fn image_parsers<'a>(
 enum FileKind {
     Text,
     Binary,
+    /// JAR, WAR or EAR.
+    Archive,
     Unsupported,
 }
 
@@ -599,9 +615,13 @@ fn file_kind(path: &str, parsers: &[Box<dyn LockfileParser>]) -> Option<FileKind
     if is_interesting_os_file(path)
         || rpm::is_write_ahead_log(path)
         || installed_kind(path).is_some()
+        || debian_copyright::package_of(path).is_some()
         || !image_parsers(parsers, path).is_empty()
     {
         return Some(FileKind::Text);
+    }
+    if is_java_archive(path) {
+        return Some(FileKind::Archive);
     }
     let name = file_name(path);
     let unsupported = UNSUPPORTED_LOCKFILES
@@ -646,6 +666,8 @@ enum LayerFile {
     Text(Vec<u8>),
     /// Components found in an executable, which is not kept itself.
     Binary(Vec<Component>),
+    /// What a Java archive holds, which is not kept itself.
+    Archive(JavaArchive),
     /// Package data Ward does not read, because of its format or its place.
     Unsupported,
     /// Hard link to a file whose content was not kept when the link was read.
@@ -671,11 +693,13 @@ impl LayerDelta {
     ///
     /// Links whose target is not in front of them in this layer stay as they are.
     fn resolve_links(&mut self, reader: &mut dyn Read, budget: &Budget) -> Result<()> {
-        // Size limit of each target that a lockfile, and not only an executable, points to.
-        let mut wanted: HashMap<String, Option<u64>> = HashMap::new();
+        // How to read each target: as an archive if a name of one points to it, else with the size
+        // limit when a lockfile, and not only an executable, does.
+        let mut wanted: HashMap<String, (bool, Option<u64>)> = HashMap::new();
         for (path, file) in &self.files {
             if let Some(LayerFile::Link { target, kind }) = file {
-                let limit = wanted.entry(target.clone()).or_default();
+                let (is_archive, limit) = wanted.entry(target.clone()).or_default();
+                *is_archive |= *kind == FileKind::Archive;
                 *limit = (*limit).max(text_limit(path, *kind));
             }
         }
@@ -705,9 +729,11 @@ impl LayerDelta {
                     }
                     None => {}
                 }
-            } else if let Some(&text_limit) = wanted.get(path) {
+            } else if let Some(&(is_archive, text_limit)) = wanted.get(path) {
                 let entry_type = entry.header().entry_type();
-                let content = if is_regular_file(entry_type) {
+                let content = if is_regular_file(entry_type) && is_archive {
+                    Some(Some(read_layer_archive(path, entry, budget)?))
+                } else if is_regular_file(entry_type) {
                     Some(read_layer_file(path, entry, text_limit, budget)?)
                 } else if entry_type.is_dir() {
                     return Ok(());
@@ -769,6 +795,10 @@ fn linked_content(
             budget.retain("", components_size(components))?;
             Some(Some(LayerFile::Binary(components.clone())))
         }
+        (Some(LayerFile::Archive(archive)), FileKind::Archive) => {
+            budget.retain("", archive_size(archive))?;
+            Some(Some(LayerFile::Archive(archive.clone())))
+        }
         (None, FileKind::Binary) => Some(None),
         _ => None,
     })
@@ -807,6 +837,36 @@ fn components_size(components: &[Component]) -> u64 {
     (size_of_val(components) + heap) as u64
 }
 
+fn archive_size(archive: &JavaArchive) -> u64 {
+    let unread = archive.unread.iter();
+    let unread: usize = unread
+        .map(|u| size_of::<UnreadInput>() + u.path.len() + u.reason.len())
+        .sum();
+    let damaged = archive.damaged.iter();
+    let damaged: usize = damaged.map(|path| size_of::<String>() + path.len()).sum();
+    components_size(&archive.components) + (unread + damaged) as u64
+}
+
+/// Read a Java archive in a layer. One that is damaged or too large is noted, like a damaged
+/// lockfile, and does not stop the scan.
+fn read_layer_archive(
+    path: &str,
+    entry: &mut tar::Entry<'_, TarStream<'_>>,
+    budget: &Budget,
+) -> io::Result<LayerFile> {
+    let archive = if entry.size() > MAX_ARCHIVE_BYTES {
+        let reason = format!("the archive is larger than {MAX_ARCHIVE_BYTES} bytes");
+        JavaArchive::unreadable(path, &reason)
+    } else {
+        // The file list of a ZIP archive is at its end.
+        let mut bytes = Vec::new();
+        entry.read_to_end(&mut bytes)?;
+        read_archive(&mut io::Cursor::new(bytes), path, &budget.archives)
+    };
+    budget.retain("", archive_size(&archive))?;
+    Ok(LayerFile::Archive(archive))
+}
+
 /// Read the relevant files of one layer from its (possibly compressed) tar.
 ///
 /// Returns the layer with its uncompressed SHA-256 when `hash` is set.
@@ -839,6 +899,9 @@ fn read_layer(
                 None => None,
             };
             known.unwrap_or(Some(LayerFile::Link { target, kind }))
+        } else if kind == FileKind::Archive {
+            let archive = read_layer_archive(path, entry, budget);
+            Some(archive.map_err(|e| WardError::Config(format!("cannot read {path}: {e}")))?)
         } else {
             read_layer_file(path, entry, text_limit(path, kind), budget).map_err(|e| match e {
                 WardError::Io(e) => WardError::Config(format!("cannot read {path}: {e}")),
@@ -944,6 +1007,10 @@ fn merge_layers<'a>(
                             budget.retain("", components_size(components))?;
                             Some(lower)
                         }
+                        (Some(lower @ LayerFile::Archive(archive)), FileKind::Archive) => {
+                            budget.retain("", archive_size(archive))?;
+                            Some(lower)
+                        }
                         _ => file.as_ref(),
                     }
                 }
@@ -1025,6 +1092,20 @@ fn analyze_layer_files(
                 raw_components.extend(components.iter().cloned());
                 continue;
             }
+            LayerFile::Archive(archive) => {
+                raw_components.extend(archive.components.iter().cloned());
+                // Libraries come with broken archives for their tests. One that is only too much
+                // for Ward may hold what the application runs, as those of PySpark do.
+                let is_third_party = is_in_third_party_package(path);
+                for unread in &archive.unread {
+                    if is_third_party && archive.damaged.contains(&unread.path) {
+                        damaged_packages.push(unread.path.clone());
+                    } else {
+                        unread_inputs.push(unread.clone());
+                    }
+                }
+                continue;
+            }
             LayerFile::Unsupported if *path == RPM_NAMES_ONLY => {
                 if !files.contains_key(RPM_MANIFEST) {
                     rpm_databases.push((*path).to_string());
@@ -1042,6 +1123,10 @@ fn analyze_layer_files(
             }
             LayerFile::Text(bytes) => bytes,
         };
+        // Read below, for the packages that are installed.
+        if debian_copyright::package_of(path).is_some() {
+            continue;
+        }
         if rpm::is_write_ahead_log(path) {
             if let Some(reason) = rpm::write_ahead_log_problem(bytes) {
                 unread_inputs.push(UnreadInput::new(path, &reason));
@@ -1098,7 +1183,10 @@ fn analyze_layer_files(
                 continue;
             }
             for parser in matching {
-                locked.insert((parent_dir(path), parser.ecosystem()));
+                // A `.deps.json` does not prove that it lists everything a lockfile does.
+                if !is_deps_json(file_name(path)) {
+                    locked.insert((parent_dir(path), parser.ecosystem()));
+                }
                 raw_components.extend(parser.parse(&input.text));
             }
         }
@@ -1156,7 +1244,15 @@ fn analyze_layer_files(
         }
     }
 
-    let components = crate::sbom::native::util::resolve_and_deduplicate_components(raw_components);
+    let mut components =
+        crate::sbom::native::util::resolve_and_deduplicate_components(raw_components);
+    let problem = debian_copyright::add_licenses(&mut components, |package| {
+        match files.get(format!("usr/share/doc/{package}/copyright").as_str()) {
+            Some(LayerFile::Text(bytes)) => Some(bytes.clone()),
+            _ => None,
+        }
+    });
+    unread_inputs.extend(problem);
 
     SbomDocument {
         metadata: SbomMetadata {
@@ -1621,6 +1717,7 @@ fn scan_manifest_layers(
     image_name: &str,
     image_version: Option<&str>,
     parsers: &[Box<dyn LockfileParser>],
+    time: ScanTime,
 ) -> Result<SbomDocument> {
     let descriptors = manifest
         .get("layers")
@@ -1632,7 +1729,7 @@ fn scan_manifest_layers(
         )));
     }
 
-    let budget = Budget::new();
+    let budget = Budget::within(time);
     let mut layers: Vec<LayerDelta> = Vec::new();
     let mut order: Vec<usize> = Vec::new();
     let mut open_links: Vec<(usize, &Value)> = Vec::new();
@@ -1782,6 +1879,15 @@ pub fn scan_oci_layout(
     layout_dir: &Path,
     parsers: &[Box<dyn LockfileParser>],
 ) -> Result<SbomDocument> {
+    scan_oci_layout_within(layout_dir, parsers, ScanTime::default())
+}
+
+/// [`scan_oci_layout`] in a scan that has `time` left for archives.
+pub(crate) fn scan_oci_layout_within(
+    layout_dir: &Path,
+    parsers: &[Box<dyn LockfileParser>],
+    time: ScanTime,
+) -> Result<SbomDocument> {
     let index_file = open_regular_file(layout_dir.join("index.json"))?;
     let index_bytes = read_document(index_file, "OCI index.json")?;
     let index: Value = serde_json::from_slice(&index_bytes)?;
@@ -1847,6 +1953,7 @@ pub fn scan_oci_layout(
         &final_name,
         image_version.as_deref(),
         parsers,
+        time,
     )?;
     document
         .warnings
@@ -2142,6 +2249,7 @@ pub fn scan_remote_oci_image(
         &image_name,
         Some(&image_version),
         parsers,
+        ScanTime::default(),
     )?;
     document.warnings.extend(platforms);
     Ok(document)
@@ -2237,7 +2345,14 @@ mod tests {
         fn scan(&mut self, reference: &str) -> Result<SbomDocument> {
             let scanner = NativeSbomScanner::with_default_parsers();
             let (_, manifest, platforms) = resolve_manifest(self, reference, None)?;
-            let mut doc = scan_manifest_layers(self, &manifest, "app", None, scanner.parsers())?;
+            let mut doc = scan_manifest_layers(
+                self,
+                &manifest,
+                "app",
+                None,
+                scanner.parsers(),
+                ScanTime::default(),
+            )?;
             doc.warnings.extend(platforms);
             Ok(doc)
         }
@@ -2831,20 +2946,23 @@ mod tests {
 
     #[test]
     fn unsupported_package_data_in_images_is_named() {
-        for path in [
-            "var/lib/rpmmanifest/container-manifest-1",
-            "app/Pipfile.lock",
-        ] {
+        for path in ["var/lib/rpmmanifest/container-manifest-1", "app/pixi.lock"] {
             let image = tar_of(&[(path, b"data"), ("srv/Cargo.lock", LOCK)]);
             let doc = scan_docker(&image).expect("scan");
             assert_eq!(doc.warnings.len(), 1, "{path}: {:?}", doc.warnings);
             assert!(doc.warnings[0].contains(path), "{:?}", doc.warnings);
-            let rpm = path != "app/Pipfile.lock";
+            let rpm = path != "app/pixi.lock";
             assert_eq!(doc.unread_rpm_databases == [path], rpm, "{path}");
         }
+        let deps = br#"{"targets":{},"libraries":{"X/1.0.0":{"type":"package"}}}"#;
+        let built = tar_of(&[("app/A.deps.json", deps), ("app/paket.lock", b"NUGET")]);
+        let doc = scan_docker(&built).expect("scan");
+        assert_eq!(doc.components.len(), 1);
+        assert_eq!(doc.warnings.len(), 1, "{:?}", doc.warnings);
+        assert!(doc.warnings[0].contains("app/paket.lock"));
         let doc = scan_docker(&tar_of(&[
             ("var/lib/rpm/Packages", b""),
-            ("app/Pipfile.lock", b"{}"),
+            ("app/pixi.lock", b"{}"),
             ("app/requirements.txt", b"flask==3.0.0\n"),
         ]))
         .expect("scan");
@@ -3141,5 +3259,116 @@ mod tests {
             assert!(warned, "{with_lockfile}: {:?}", doc.warnings);
             assert_eq!(doc.unread_rpm_databases, [RPM_NAMES_ONLY]);
         }
+    }
+
+    const POM: &str = "META-INF/maven/org.example/lib/pom.properties";
+
+    fn library() -> Vec<u8> {
+        let pom = b"groupId=org.example\nartifactId=lib\nversion=1.0\n";
+        crate::sbom::native::zip::build::zip(&[(POM, pom)], true)
+    }
+
+    #[test]
+    fn java_archives_in_images_are_read_also_through_hard_links() {
+        let library = library();
+        let mut builder = tar::Builder::new(Vec::new());
+        // No name of an archive, so its content is only looked at for the link.
+        append(&mut builder, "opt/content", &library);
+        append_hard_link(&mut builder, "opt/lib/lib-1.0.jar", "opt/content");
+        append(&mut builder, "app/broken.war", b"PK");
+        append(&mut builder, "srv/node_modules/x/test.jar", b"PK");
+        let linked = builder.into_inner().expect("tar");
+        let doc = scan_docker(&docker_archive_of(&linked)).expect("scan");
+        assert_eq!(purls(&doc), ["pkg:maven/org.example/lib@1.0"]);
+        assert_eq!(unread(&doc), ["app/broken.war"]);
+        assert_eq!(
+            doc.warnings,
+            ["Damaged files inside third-party packages not read: srv/node_modules/x/test.jar."]
+        );
+
+        // A plain root filesystem, and a layer that deletes the archive.
+        let doc = scan_docker(&tar_of(&[("usr/share/java/lib.jar", &library)])).expect("scan");
+        assert_eq!(purls(&doc), ["pkg:maven/org.example/lib@1.0"]);
+        let lower = tar_of(&[("app/lib.jar", &library)]);
+        let upper = tar_of(&[("app/.wh.lib.jar", b"")]);
+        let archive = tar_of(&[
+            ("a.tar", &lower),
+            ("b.tar", &upper),
+            ("manifest.json", br#"[{"Layers":["a.tar","b.tar"]}]"#),
+        ]);
+        assert!(scan_docker(&archive).expect("scan").components.is_empty());
+    }
+
+    #[test]
+    fn debian_packages_get_the_licenses_of_their_machine_readable_copyright_file() {
+        let status = b"Package: a\nStatus: install ok installed\nVersion: 1\n\n\
+            Package: b\nStatus: install ok installed\nVersion: 1\n\n\
+            Package: c\nStatus: install ok installed\nVersion: 1\n";
+        let dep5 =
+            b"Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/\n\n\
+            Files: *\nLicense: Expat\n\nFiles: x\nLicense: custom\n";
+        let files: [(&str, &[u8]); 5] = [
+            ("etc/os-release", b"ID=debian\nVERSION_ID=12\n"),
+            ("var/lib/dpkg/status", status),
+            ("usr/share/doc/a/copyright", dep5),
+            ("usr/share/doc/b/copyright", b"License: MIT\n"),
+            ("usr/share/doc/not-installed/copyright", dep5),
+        ];
+        let image = scan_docker(&docker_archive_of(&tar_of(&files))).expect("scan");
+        let dir = tempfile::tempdir().expect("tempdir");
+        for (path, content) in files {
+            let path = dir.path().join(path);
+            fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+            fs::write(path, content).expect("write");
+        }
+        let root = NativeSbomScanner::with_default_parsers()
+            .scan_path(dir.path())
+            .expect("scan");
+        for doc in [image, root] {
+            let licenses: Vec<_> = doc
+                .components
+                .iter()
+                .map(|c| (c.name.as_str(), c.licenses.join(",")))
+                .collect();
+            let expected = [("a", "MIT"), ("b", ""), ("c", "")];
+            assert_eq!(licenses, expected.map(|(n, l)| (n, l.to_string())));
+            let unmapped = &doc.components[0].properties["ward:debian:unmapped_licenses"];
+            assert_eq!(unmapped, "custom");
+            assert_eq!(doc.unread_inputs, []);
+        }
+    }
+
+    #[test]
+    fn a_limit_in_a_third_party_package_is_unread_and_damage_a_warning() {
+        let mut archive = library();
+        for _ in 0..4 {
+            archive = crate::sbom::native::zip::build::zip(&[("in.jar", &archive)], false);
+        }
+        let doc = scan_docker(&tar_of(&[
+            (
+                "usr/lib/python3/site-packages/pyspark/jars/deep.jar",
+                &archive,
+            ),
+            (
+                "usr/lib/python3/site-packages/x/tests/cut.jar",
+                &archive[..99],
+            ),
+        ]))
+        .expect("scan");
+        assert_eq!(doc.unread_inputs.len(), 1, "{:?}", doc.unread_inputs);
+        assert!(doc.unread_inputs[0].path.contains("pyspark/jars/deep.jar!"));
+        assert!(doc.unread_inputs[0].reason.contains("3 levels deep"));
+        assert_eq!(
+            doc.warnings,
+            ["Damaged files inside third-party packages not read: \
+              usr/lib/python3/site-packages/x/tests/cut.jar."]
+        );
+    }
+
+    #[test]
+    fn archives_share_the_time_of_the_scan_also_in_the_second_pass() {
+        let budget = Budget::new();
+        let second = budget.for_second_pass();
+        assert!(second.archives.time().is_same(&budget.archives.time()));
     }
 }

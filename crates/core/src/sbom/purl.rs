@@ -44,7 +44,7 @@ fn has_broken_percent_encoding(text: &str) -> bool {
 }
 
 /// Decode `%XX` escapes; invalid escapes are kept as they are.
-fn percent_decode(text: &str) -> String {
+pub(crate) fn percent_decode(text: &str) -> String {
     let bytes = text.as_bytes();
     let hex = |i: usize| bytes.get(i).and_then(|b| (*b as char).to_digit(16));
     let mut out = Vec::with_capacity(bytes.len());

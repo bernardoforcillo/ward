@@ -15,7 +15,9 @@ use ward_core::sanitize::terminal;
 use ward_core::sbom::{Profile, bsi_compliance_warnings, compliance_warnings};
 use ward_core::scope::Scope;
 use ward_core::vexfile::{ROOT_FILE, VexInput};
-use ward_core::workspace::{WorkspaceScanResult, discover_workspace_scoped, run_workspace_scan};
+use ward_core::workspace::{
+    WorkspaceProject, WorkspaceScanResult, discover_workspace_scoped, scan_projects,
+};
 use ward_core::{ScanOptions, run_scan};
 
 use crate::cli::{FormatArg, LogArgs, OutputSpec, ScanArgs};
@@ -347,7 +349,8 @@ fn root_vex_file(args: &ScanArgs) -> Option<PathBuf> {
 /// How the scan covers its target.
 struct Plan {
     target: String,
-    workspace: bool,
+    /// The projects of a workspace scan; `None` for a scan of the target as a whole.
+    workspace: Option<Vec<WorkspaceProject>>,
     scope: Scope,
 }
 
@@ -374,7 +377,7 @@ fn plan(args: &ScanArgs, log: LogArgs) -> Result<Plan, String> {
         }
         return Ok(Plan {
             target,
-            workspace: false,
+            workspace: None,
             scope,
         });
     }
@@ -384,14 +387,14 @@ fn plan(args: &ScanArgs, log: LogArgs) -> Result<Plan, String> {
         }
         return Ok(Plan {
             target,
-            workspace: false,
+            workspace: None,
             scope,
         });
     }
     match discover_workspace_scoped(root, &scope) {
         Ok(projects) if projects.len() > 1 => Ok(Plan {
             target,
-            workspace: true,
+            workspace: Some(projects),
             scope,
         }),
         // One project selected explicitly: scan it on its own, as a plain single-project scan.
@@ -400,19 +403,19 @@ fn plan(args: &ScanArgs, log: LogArgs) -> Result<Plan, String> {
             scope.projects.clear();
             Ok(Plan {
                 target: project.path.to_string_lossy().into_owned(),
-                workspace: false,
+                workspace: None,
                 scope,
             })
         }
         Ok(_) => Ok(Plan {
             target,
-            workspace: false,
+            workspace: None,
             scope,
         }),
         Err(err) if !scope.projects.is_empty() => Err(err.to_string()),
         Err(_) => Ok(Plan {
             target,
-            workspace: false,
+            workspace: None,
             scope,
         }),
     }
@@ -476,8 +479,9 @@ pub fn run(args: ScanArgs, log: LogArgs) -> ExitCode {
     };
     if log.verbose && !log.quiet {
         eprintln!(
-            "ward: scanning target={} workspace={workspace} cache={}",
+            "ward: scanning target={} workspace={} cache={}",
             target,
+            workspace.is_some(),
             cache.path().display()
         );
     }
@@ -537,8 +541,8 @@ pub fn run(args: ScanArgs, log: LogArgs) -> ExitCode {
         license_lookup: args.enrichment.licenses(),
     };
 
-    let outcome = if workspace {
-        match run_workspace_scan(&opts, &cache) {
+    let outcome = if let Some(projects) = workspace {
+        match scan_projects(&opts, &cache, projects) {
             Ok(ws) => ScanOutcome::Workspace(ws),
             Err(err) => {
                 let code = u8::try_from(err.exit_code()).unwrap_or(2);

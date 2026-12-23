@@ -8,8 +8,8 @@ use sha2::{Digest, Sha256};
 use crate::models::{Component, SbomEntity};
 use crate::sbom::native::LockfileParser;
 use crate::sbom::native::util::{
-    dep_placeholder, encode_hex, make_library_component, make_skipped_component, push_unique,
-    without_userinfo,
+    ImpliedEdges, Known, dep_placeholder, encode_hex, make_library_component,
+    make_skipped_component, without_userinfo,
 };
 
 /// Name of the library at `url` (without its scheme): the repository, also of an archive that a
@@ -92,23 +92,23 @@ impl LockfileParser for PlatformIoParser {
     }
 
     fn parse(&self, content: &str) -> Vec<Component> {
+        Self::read(content).0
+    }
+}
+
+impl PlatformIoParser {
+    /// Components, and why some of their dependencies are left out, if they are.
+    pub(crate) fn read(content: &str) -> (Vec<Component>, Option<String>) {
         let mut out = Vec::new();
         let mut in_lib_deps = false;
         let mut env_platforms: Vec<Component> = Vec::new();
         let mut env_libs: Vec<Component> = Vec::new();
 
-        let flush_section = |out: &mut Vec<Component>,
-                             platforms: &mut Vec<Component>,
-                             libs: &mut Vec<Component>| {
-            let platform_refs: Vec<String> = platforms
-                .iter()
-                .filter_map(|p| p.bom_ref.clone().or_else(|| p.purl.clone()))
-                .collect();
-            for lib in libs.iter_mut() {
-                for pref in &platform_refs {
-                    push_unique(&mut lib.dependencies, pref.clone());
-                }
-            }
+        let mut edges = ImpliedEdges::default();
+        let mut flush_section = |out: &mut Vec<Component>,
+                                 platforms: &mut Vec<Component>,
+                                 libs: &mut Vec<Component>| {
+            edges.link(libs, platforms);
             out.append(platforms);
             out.append(libs);
         };
@@ -147,7 +147,7 @@ impl LockfileParser for PlatformIoParser {
             }
         }
         flush_section(&mut out, &mut env_platforms, &mut env_libs);
-        out
+        (out, edges.problem())
     }
 }
 
@@ -218,6 +218,7 @@ impl LockfileParser for PlatformIoLibraryJsonParser {
             }
         }
 
+        let mut known = Known::default();
         if let Some(deps) = root.get("dependencies") {
             match deps {
                 Value::Array(arr) => {
@@ -225,7 +226,7 @@ impl LockfileParser for PlatformIoLibraryJsonParser {
                         if let Some(s) = item.as_str() {
                             let dep_name = s.split('@').next().unwrap_or("").trim();
                             if !dep_name.is_empty() {
-                                push_unique(
+                                known.push(
                                     &mut comp.dependencies,
                                     dep_placeholder("platformio", dep_name),
                                 );
@@ -240,7 +241,7 @@ impl LockfileParser for PlatformIoLibraryJsonParser {
                                 _ => dep_name.trim().to_string(),
                             };
                             if !full_name.is_empty() {
-                                push_unique(
+                                known.push(
                                     &mut comp.dependencies,
                                     dep_placeholder("platformio", &full_name),
                                 );
@@ -252,7 +253,7 @@ impl LockfileParser for PlatformIoLibraryJsonParser {
                     for dep_name in map.keys() {
                         let dep_name = dep_name.trim();
                         if !dep_name.is_empty() {
-                            push_unique(
+                            known.push(
                                 &mut comp.dependencies,
                                 dep_placeholder("platformio", dep_name),
                             );

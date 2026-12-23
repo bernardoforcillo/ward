@@ -1,0 +1,36 @@
+[
+  {
+    "bom_ref": "pkg:pypi/anyio@4.13.0",
+    "dependencies": [],
+    "hashes": {
+      "SHA-256": "08b310f9e24a9594186fd75b4f73f4a4152069e3853f1ed8bfbf58369f4ad708"
+    },
+    "licenses": [],
+    "name": "anyio",
+    "properties": {
+      "bsi:component:filename": "anyio-4.13.0-py3-none-any.whl"
+    },
+    "purl": "pkg:pypi/anyio@4.13.0",
+    "skipped_reason": null,
+    "type": "library",
+    "version": "4.13.0"
+  },
+  {
+    "bom_ref": "pkg:pypi/anysqlite@0.0.5",
+    "dependencies": [
+      "pkg:pypi/anyio@4.13.0"
+    ],
+    "hashes": {
+      "SHA-256": "9dfcf87baf6b93426ad1d9118088c41dbf24ef01b445eea4a5d486bac2755cce"
+    },
+    "licenses": [],
+    "name": "anysqlite",
+    "properties": {
+      "bsi:component:filename": "anysqlite-0.0.5.tar.gz"
+    },
+    "purl": "pkg:pypi/anysqlite@0.0.5",
+    "skipped_reason": null,
+    "type": "library",
+    "version": "0.0.5"
+  }
+]

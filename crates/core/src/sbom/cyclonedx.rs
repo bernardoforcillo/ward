@@ -16,6 +16,7 @@ use crate::sbom::native::util::{
     DOWNLOAD_URL_PROP, FILENAME_PROP, PLATFORM_FILES_PROP, VCS_URL_PROP,
 };
 use crate::sbom::purl::{normalize_purl, synthesize_purl};
+use crate::sbom::spdx::combined_license;
 
 /// Property listing the fields whose value is not known, instead of a made-up value.
 pub(crate) const UNKNOWN_PROP: &str = "ward:unknown";
@@ -180,6 +181,30 @@ fn license_to_cdx(license: &str) -> Value {
     } else {
         json!({ "license": { "name": normalized } })
     }
+}
+
+/// CycloneDX license list. Up to version 1.6 it has either any number of licenses or a single
+/// expression, so several licenses with an expression among them, which all apply, become one.
+fn licenses_to_cdx(licenses: &[String]) -> Vec<Value> {
+    let entries: Vec<Value> = licenses
+        .iter()
+        .filter(|license| !is_unknown_license(license))
+        .map(|license| license_to_cdx(license))
+        .collect();
+    if entries.len() < 2 || entries.iter().all(|e| e.get("expression").is_none()) {
+        return entries;
+    }
+    if let Ok(Some(expression)) = combined_license(licenses) {
+        return vec![license_to_cdx(&expression)];
+    }
+    // Free text cannot be part of an expression: write each one as a name.
+    entries
+        .into_iter()
+        .map(|entry| match entry.get("expression") {
+            Some(expression) => json!({ "license": { "name": expression } }),
+            None => entry,
+        })
+        .collect()
 }
 
 fn licenses_from_cdx(raw: Option<&Value>) -> Vec<String> {
@@ -1070,12 +1095,7 @@ pub fn serialize_cyclonedx(document: &SbomDocument) -> Value {
                 item.insert("manufacturer".to_string(), entity.clone());
                 item.insert("supplier".to_string(), entity);
             }
-            let lics: Vec<Value> = component
-                .licenses
-                .iter()
-                .filter(|lic| !is_unknown_license(lic))
-                .map(|lic| license_to_cdx(lic))
-                .collect();
+            let lics = licenses_to_cdx(&component.licenses);
             if !lics.is_empty() {
                 item.insert("licenses".to_string(), Value::Array(lics));
             }
@@ -1321,5 +1341,40 @@ mod license_serialization_tests {
             license_to_cdx("Custom Corp EULA"),
             json!({ "license": { "name": "Custom Corp EULA" } })
         );
+    }
+
+    #[test]
+    fn an_expression_is_never_listed_next_to_another_license() {
+        for (licenses, expected) in [
+            (
+                &["MIT", "Custom EULA"][..],
+                json!([{ "license": { "id": "MIT" } }, { "license": { "name": "Custom EULA" } }]),
+            ),
+            (
+                &["Zlib", "MIT OR GPL-2.0-only", "MIT/Apache-2.0"],
+                json!([{ "expression":
+                    "Zlib AND (MIT OR GPL-2.0-only) AND (MIT OR Apache-2.0)" }]),
+            ),
+            // The same choice twice, and a value that says nothing.
+            (
+                &["MIT OR Zlib", "NOASSERTION", "MIT/Zlib"],
+                json!([{ "expression": "MIT OR Zlib" }]),
+            ),
+            (
+                &["MIT", "MIT WITH LLVM-exception"],
+                json!([{ "expression": "MIT AND MIT WITH LLVM-exception" }]),
+            ),
+            (
+                &["MIT", "MIT OR Zlib", "Custom EULA"],
+                json!([
+                    { "license": { "id": "MIT" } },
+                    { "license": { "name": "MIT OR Zlib" } },
+                    { "license": { "name": "Custom EULA" } },
+                ]),
+            ),
+        ] {
+            let licenses: Vec<String> = licenses.iter().map(ToString::to_string).collect();
+            assert_eq!(json!(licenses_to_cdx(&licenses)), expected);
+        }
     }
 }

@@ -15,9 +15,11 @@ use crate::providers::{
     CisaKevProvider, EpssEnricher, EuvdEnricher, NvdEnricher, OsvAdvisoryProvider, SbomProvider,
 };
 use crate::sbom::NativeSbomScanner;
-use crate::sbom::native::input_label;
+use crate::sbom::native::{ScanContext, input_label};
 use crate::workspace::discover::discover_workspace_scoped;
-use crate::workspace::{ProjectScanResult, WorkspaceScanResult, WorkspaceSummary};
+use crate::workspace::{
+    ProjectScanResult, WorkspaceProject, WorkspaceScanResult, WorkspaceSummary,
+};
 use crate::{http, osv};
 
 /// Serves an SBOM that was already built during the parallel discovery phase.
@@ -33,8 +35,17 @@ impl SbomProvider for PrecomputedSbomProvider {
 
 /// Discover and scan all projects in a (multi-language) monorepo workspace.
 pub fn run_workspace_scan(opts: &ScanOptions, cache: &Cache) -> Result<WorkspaceScanResult> {
+    let projects = discover_workspace_scoped(&expand_tilde(&opts.target), &opts.scope)?;
+    scan_projects(opts, cache, projects)
+}
+
+/// Scan the projects that [`discover_workspace_scoped`] found for the target and scope of `opts`.
+pub fn scan_projects(
+    opts: &ScanOptions,
+    cache: &Cache,
+    discovered: Vec<WorkspaceProject>,
+) -> Result<WorkspaceScanResult> {
     let root = expand_tilde(&opts.target);
-    let discovered = discover_workspace_scoped(&root, &opts.scope)?;
     let scope_excluded = opts.scope.excluded_dirs(&root);
 
     let all_project_dirs: Vec<PathBuf> = discovered.iter().map(|p| p.path.clone()).collect();
@@ -63,17 +74,13 @@ pub fn run_workspace_scan(opts: &ScanOptions, cache: &Cache) -> Result<Workspace
         .map(|p| &p.path)
         .zip(&excluded_per_project)
         .collect();
+    let context = ScanContext::default();
     let scanned = http::parallel_map(&jobs, |(path, excluded)| {
-        let mut included = HashSet::new();
         let scanner = NativeSbomScanner::with_default_parsers();
-        let (document, _) = scanner.scan_project(path, excluded, &mut included)?;
-        Ok((document, included))
+        let (document, _) = scanner.scan_project(&root, path, excluded, &context)?;
+        Ok(document)
     });
-    let scanned: Vec<(SbomDocument, HashSet<PathBuf>)> =
-        scanned.into_iter().collect::<Result<_>>()?;
-    let (documents, included): (Vec<SbomDocument>, Vec<HashSet<PathBuf>>) =
-        scanned.into_iter().unzip();
-    let included = included.into_iter().flatten().collect();
+    let documents: Vec<SbomDocument> = scanned.into_iter().collect::<Result<_>>()?;
 
     // Look for what the projects leave out over the whole tree, so a member finds the lockfile of
     // its root and a directory without lockfile is seen although it is no project. With a project
@@ -87,7 +94,7 @@ pub fn run_workspace_scan(opts: &ScanOptions, cache: &Cache) -> Result<Workspace
         &root,
         &in_scope,
         &scope_excluded,
-        &included,
+        &context,
     );
     let unread_inputs: Vec<UnreadInput> = gaps
         .unreadable_dirs

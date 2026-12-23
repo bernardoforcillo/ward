@@ -2,7 +2,9 @@
 
 pub mod bundle;
 pub mod checks;
+pub mod diff;
 pub mod doctor;
+pub mod draft;
 pub mod lint;
 pub mod mcp;
 pub mod report;

@@ -1,5 +1,6 @@
 //! Merge OSV vulnerability responses with the CISA KEV index, including CVSS vector scoring.
 
+use std::borrow::Borrow;
 use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
 
@@ -157,9 +158,9 @@ fn distributor_rating(id: &str, summary: &str) -> Option<(&'static str, Distribu
 /// Merge component PURLs, OSV advisories, and the CISA KEV index into deduplicated [`VulnMatch`] rows.
 ///
 /// Advisories of RPM packages whose own record shows that the package is not affected are left out.
-pub fn merge_matches(
+pub fn merge_matches<V: Borrow<Value>>(
     components: &[Component],
-    osv_by_purl: &HashMap<String, Vec<Value>>,
+    osv_by_purl: &HashMap<String, Vec<V>>,
     kev_index: &HashMap<String, KevEntry>,
 ) -> Vec<VulnMatch> {
     let mut matches = Vec::new();
@@ -174,6 +175,7 @@ pub fn merge_matches(
             continue;
         };
         for vuln in vulns {
+            let vuln = vuln.borrow();
             if rpms.rules_out(purl, vuln) {
                 continue;
             }

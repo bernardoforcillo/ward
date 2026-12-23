@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::io::Read;
 
-use flate2::read::ZlibDecoder;
+use flate2::bufread::ZlibDecoder;
 use serde_json::Value;
 
 use crate::models::Component;
@@ -52,12 +52,40 @@ const GO_MODINFO_END: [u8; 16] = [
     0xf9, 0x32, 0x43, 0x31, 0x86, 0x18, 0x20, 0x72, 0x00, 0x82, 0x42, 0x10, 0x41, 0x16, 0xd8, 0xf2,
 ];
 
+/// Positions in `bytes` whose byte, together with the one `distance` after it, satisfies `fits`.
+///
+/// Whole blocks without such a pair are passed over in a loop without branches, which the compiler
+/// turns into vector instructions. Nearly all of an executable is ruled out that way.
+fn pairs(
+    bytes: &[u8],
+    distance: usize,
+    fits: impl Fn(u8, u8) -> bool + Copy,
+) -> impl Iterator<Item = usize> {
+    const BLOCK: usize = 256;
+    let first = &bytes[..bytes.len().saturating_sub(distance)];
+    let second = bytes.get(distance..).unwrap_or_default();
+    let blocks = first.chunks(BLOCK).zip(second.chunks(BLOCK)).enumerate();
+    blocks
+        .filter(move |(_, (a, b))| {
+            let pairs = a.iter().zip(*b);
+            pairs.fold(false, |any, (a, b)| any | fits(*a, *b))
+        })
+        .flat_map(move |(index, (a, b))| {
+            let pairs = a.iter().zip(b).enumerate();
+            pairs
+                .filter(move |(_, (a, b))| fits(**a, **b))
+                .map(move |(at, _)| index * BLOCK + at)
+        })
+}
+
 fn find_subslice(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
-    haystack
-        .get(from..)?
-        .windows(needle.len())
-        .position(|w| w == needle)
-        .map(|p| p + from)
+    let (first, last) = (*needle.first()?, *needle.last()?);
+    let haystack = haystack.get(from..)?;
+    pairs(haystack, needle.len() - 1, |a, b| {
+        (a == first) & (b == last)
+    })
+    .find(|at| haystack[*at..].starts_with(needle))
+    .map(|at| at + from)
 }
 
 /// Read a uvarint-length-prefixed string at `pos`, returning `(bytes, next_pos)`.
@@ -442,7 +470,7 @@ fn parse_auditable_json(json_bytes: &[u8]) -> Vec<Component> {
 pub fn extract_rust_auditable(bytes: &[u8]) -> Vec<Component> {
     // 1. Direct uncompressed `{"packages":[...` payload (e.g. fixtures or uncompressed sections).
     let marker = b"{\"packages\":[";
-    if let Some(start) = bytes.windows(marker.len()).position(|w| w == marker) {
+    if let Some(start) = find_subslice(bytes, marker, 0) {
         let slice = &bytes[start..];
         let mut de = serde_json::Deserializer::from_slice(slice).into_iter::<Value>();
         if let Some(Ok(val)) = de.next()
@@ -457,22 +485,28 @@ pub fn extract_rust_auditable(bytes: &[u8]) -> Vec<Component> {
 
     // 2. Zlib-compressed `.dep-v0` section (standard `cargo-auditable` encoding).
     // Zlib headers typically start with 0x78 0x9C, 0x78 0xDA, or 0x78 0x01.
-    for idx in 0..bytes.len().saturating_sub(8) {
-        if bytes[idx] == 0x78 && matches!(bytes[idx + 1], 0x9C | 0xDA | 0x01) {
-            let mut decoder = ZlibDecoder::new(&bytes[idx..]);
-            let mut decoded = Vec::new();
-            // Cap decompression to 4 MiB to prevent zip-bomb abuse on untrusted binaries.
-            if decoder
-                .by_ref()
-                .take(4 * 1024 * 1024)
-                .read_to_end(&mut decoded)
-                .is_ok()
-                && decoded.starts_with(marker)
-            {
-                let parsed = parse_auditable_json(&decoded);
-                if !parsed.is_empty() {
-                    return parsed;
-                }
+    // A match of these two bytes is mostly a coincidence, so the start is decoded before the rest.
+    let mut decoder = ZlibDecoder::new(&[][..]);
+    let headers = pairs(bytes, 1, |a, b| {
+        (a == 0x78) & ((b == 0x9C) | (b == 0xDA) | (b == 0x01))
+    });
+    for idx in headers.take_while(|idx| idx + 8 < bytes.len()) {
+        decoder.reset(&bytes[idx..]);
+        let mut decoded = vec![0; marker.len()];
+        if decoder.read_exact(&mut decoded).is_err() || decoded != marker {
+            continue;
+        }
+        // Cap decompression to 4 MiB to prevent zip-bomb abuse on untrusted binaries.
+        let rest = 4 * 1024 * 1024 - marker.len() as u64;
+        if decoder
+            .by_ref()
+            .take(rest)
+            .read_to_end(&mut decoded)
+            .is_ok()
+        {
+            let parsed = parse_auditable_json(&decoded);
+            if !parsed.is_empty() {
+                return parsed;
             }
         }
     }
@@ -485,4 +519,57 @@ pub fn inspect_binary_bytes(bytes: &[u8]) -> Vec<Component> {
     let mut out = extract_go_buildinfo(bytes);
     out.extend(extract_rust_auditable(bytes));
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn the_block_search_finds_what_a_search_byte_by_byte_finds() {
+        // Two different bytes, so that nearly all positions are candidates.
+        let mut state = 1u32;
+        let mut next = || {
+            state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            b'a' + (state >> 16) as u8 % 2
+        };
+        for len in [0, 1, 2, 11, 12, 255, 256, 257, 511, 513, 1500] {
+            let text: Vec<u8> = (0..len).map(|_| next()).collect();
+            for needle_len in [1, 2, 5, 12] {
+                let needle: Vec<u8> = (0..needle_len).map(|_| next()).collect();
+                for from in [0, 1, 250, len, len + 1] {
+                    let expected = text.get(from..).and_then(|rest| {
+                        let mut windows = rest.windows(needle_len);
+                        windows.position(|w| w == needle).map(|at| at + from)
+                    });
+                    assert_eq!(find_subslice(&text, &needle, from), expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn auditable_data_is_found_anywhere_and_behind_other_compressed_data() {
+        let zlib = |data: &[u8]| {
+            let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), Default::default());
+            encoder.write_all(data).expect("write");
+            encoder.finish().expect("finish")
+        };
+        let audit =
+            zlib(br#"{"packages":[{"name":"serde","version":"1.0.0","source":"registry"}]}"#);
+        let mut before = zlib(&[b'x'; 5000]);
+        before.extend(zlib(b"short"));
+        // The start of the marker, cut off, and headers without valid data.
+        before.extend(&audit[..12]);
+        before.extend(b"\x78\x9c\x78\xda\x78\x01");
+        for padding in 0..600 {
+            let mut binary = vec![0u8; padding];
+            binary.extend(&before);
+            binary.extend(&audit);
+            let found = extract_rust_auditable(&binary);
+            assert_eq!(found.len(), 1, "{padding}");
+            assert_eq!(found[0].purl.as_deref(), Some("pkg:cargo/serde@1.0.0"));
+        }
+    }
 }

@@ -8,8 +8,10 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
+use super::dotnet::is_deps_json;
+use super::jar::{is_java_archive, is_left_out};
 use super::javascript::strip_jsonc;
-use super::{IGNORED_DIRS, LockfileParser, inputs, matching_parsers};
+use super::{IGNORED_DIRS, LockfileParser, ScanContext, inputs, matching_parsers, msbuild};
 use crate::scope::Scope;
 
 /// Files named in one warning before the rest is summarized as a count.
@@ -76,12 +78,8 @@ const MANIFESTS: [Manifest; 19] = [
 ];
 
 /// Lockfiles Ward knows but does not read. A registered parser that claims the file wins.
-pub(crate) const UNSUPPORTED_LOCKFILES: [(&str, &str); 9] = [
+pub(crate) const UNSUPPORTED_LOCKFILES: [(&str, &str); 5] = [
     ("bun.lockb", "npm"),
-    ("deno.lock", "npm"),
-    ("Pipfile.lock", "pypi"),
-    ("pdm.lock", "pypi"),
-    ("pylock.toml", "pypi"),
     ("pixi.lock", "pypi"),
     ("conda-lock.yml", "pypi"),
     ("gems.locked", "gem"),
@@ -220,6 +218,7 @@ struct Walk {
     locked: HashMap<PathBuf, BTreeSet<&'static str>>,
     manifests: Vec<(PathBuf, &'static Manifest)>,
     unsupported: BTreeSet<PathBuf>,
+    archives: BTreeSet<PathBuf>,
     unreadable: Vec<(PathBuf, String)>,
     seen: HashSet<PathBuf>,
     /// Folders of Rush projects with the directory that holds their lockfile.
@@ -262,10 +261,17 @@ impl Walk {
             if name == "rush.json" {
                 self.rush_projects.extend(rush_projects(dir, &path));
             }
+            if is_java_archive(&name) {
+                self.archives.insert(path);
+                continue;
+            }
             let mut supported = false;
             for parser in matching_parsers(parsers, &path) {
                 supported = true;
-                locked.insert(parser.ecosystem());
+                // A built application does not show all its project asks for, and may be outdated.
+                if !is_deps_json(&name) {
+                    locked.insert(parser.ecosystem());
+                }
             }
             if supported {
                 continue;
@@ -408,28 +414,75 @@ pub(crate) fn list_files(files: &[String]) -> String {
     }
 }
 
+/// Warnings for project files whose direct packages are all a scan can read. The flag of a file
+/// says that something it imports was not read.
+pub(crate) fn direct_only_warnings(files: &[(String, bool)]) -> Vec<String> {
+    let names = |all: bool| -> Vec<String> {
+        let named = files
+            .iter()
+            .filter(|(_, unread_import)| all || *unread_import);
+        named.map(|(file, _)| file.clone()).collect()
+    };
+    let mut warnings = Vec::new();
+    if !files.is_empty() {
+        warnings.push(format!(
+            "Only direct packages checked, as declared in the project file; the packages they \
+             depend on are unknown: {}. Add {NUGET} (set RestorePackagesWithLockFile to true).",
+            list_files(&names(true))
+        ));
+    }
+    let incomplete = names(false);
+    if !incomplete.is_empty() {
+        warnings.push(format!(
+            "Direct packages may be missing, because an imported MSBuild file was not found or its \
+             path is not certain: {}.",
+            list_files(&incomplete)
+        ));
+    }
+    warnings
+}
+
 /// Look for dependencies nobody reads in `dirs` and below. Paths in messages are relative to
-/// `base`; `excluded` directories are out of scope and stay silent. `included` holds the canonical
-/// paths of files that were read through another file (`-r` in requirements).
+/// `base`; `excluded` directories are out of scope and stay silent. `context` is that of the
+/// scans of these directories, whose files are not read again.
 pub(crate) fn find_gaps(
     base: &Path,
     dirs: &[&Path],
     excluded: &HashSet<PathBuf>,
-    included: &HashSet<PathBuf>,
+    context: &ScanContext,
     parsers: &[Box<dyn LockfileParser>],
 ) -> Gaps {
     let mut walk = Walk::default();
     for dir in dirs {
         walk.visit(dir, excluded, parsers);
     }
+    let included = context.included();
+    let is_included =
+        |path: &Path| fs::canonicalize(path).is_ok_and(|path| included.contains(&path));
     if !included.is_empty() {
-        walk.unsupported
-            .retain(|path| !fs::canonicalize(path).is_ok_and(|p| included.contains(&p)));
+        walk.unsupported.retain(|path| !is_included(path));
     }
 
     let label = |path: &Path| super::input_label(base, path);
+    let left_out: Vec<String> = walk
+        .archives
+        .iter()
+        .filter(|path| is_left_out(&label(path)) && !is_included(path))
+        .map(|path| label(path))
+        .collect();
     let mut unlocked: BTreeMap<&str, (&Manifest, Vec<String>)> = BTreeMap::new();
+    let mut direct_only = Vec::new();
     for (path, manifest) in &walk.manifests {
+        if msbuild::is_project_file(path) {
+            // Shared files can add packages the project itself does not name.
+            if walk.is_covered(path, manifest, "") {
+                continue;
+            }
+            if let Some(unread_import) = context.msbuild.direct_only(base, path) {
+                direct_only.push((label(path), unread_import));
+            }
+            continue;
+        }
         // An unreadable manifest may declare anything.
         let text = inputs::read_text(path);
         let declares = text.as_deref().map_or(true, manifest.declares);
@@ -443,6 +496,12 @@ pub(crate) fn find_gaps(
     }
 
     let mut warnings = Vec::new();
+    if !left_out.is_empty() {
+        warnings.push(format!(
+            "Java archives in build caches and test data not read: {}. Scan them on their own to check them.",
+            list_files(&left_out)
+        ));
+    }
     if !walk.unsupported.is_empty() {
         let files: Vec<String> = walk.unsupported.iter().map(|p| label(p)).collect();
         warnings.push(format!(
@@ -450,6 +509,8 @@ pub(crate) fn find_gaps(
             list_files(&files)
         ));
     }
+    direct_only.sort();
+    warnings.extend(direct_only_warnings(&direct_only));
     for (manifest, mut files) in unlocked.into_values() {
         files.sort();
         warnings.push(format!(
@@ -507,18 +568,13 @@ mod tests {
                     "[project]\nname = \"x\"\ndependencies = [\n  \"django\",\n]\n",
                 ),
                 ("empty/pyproject.toml", "[project]\ndependencies = []\n"),
-                (
-                    "net/App.csproj",
-                    "<Project><PackageReference Include=\"X\"/></Project>",
-                ),
             ],
             &["skip"],
         );
-        assert_eq!(found.len(), 3, "{found:?}");
+        assert_eq!(found.len(), 2, "{found:?}");
         assert!(found.iter().any(|w| w.contains("for: a/package.json. Add")));
         assert!(found.iter().any(|w| w.contains("py/pyproject.toml")));
         assert!(found.iter().any(|w| w.contains("poetry/pyproject.toml")));
-        assert!(found.iter().any(|w| w.contains("net/App.csproj")));
     }
 
     #[test]
@@ -552,16 +608,122 @@ mod tests {
         let found = gaps(
             &[
                 ("web/package.json", DEPS),
-                ("web/deno.lock", "{}"),
-                ("both/deno.lock", "{}"),
+                ("web/bun.lockb", ""),
+                ("both/bun.lockb", ""),
                 ("both/package-lock.json", "{}"),
             ],
             &[],
         );
         assert_eq!(
             found,
-            ["Dependencies not checked, lockfile format not supported: web/deno.lock."]
+            ["Dependencies not checked, lockfile format not supported: web/bun.lockb."]
         );
+    }
+
+    #[test]
+    fn project_files_without_a_lockfile_say_that_only_direct_packages_are_known() {
+        let project = r#"<Project><ItemGroup><PackageReference Include="X" Version="1.0.0"/></ItemGroup></Project>"#;
+        let dir = tempfile::tempdir().expect("tempdir");
+        for (path, content) in [
+            ("locked/App.csproj", project),
+            ("locked/packages.lock.json", r#"{"dependencies":{}}"#),
+            ("empty/Empty.csproj", "<Project></Project>"),
+            ("net/App.csproj", project),
+        ] {
+            let path = dir.path().join(path);
+            fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+            fs::write(path, content).expect("write");
+        }
+        let scanner = NativeSbomScanner::with_default_parsers();
+        for (target, named) in [
+            ("", ": net/App.csproj."),
+            ("net/App.csproj", ": App.csproj."),
+        ] {
+            let document = scanner.scan_path(&dir.path().join(target)).expect("scan");
+            assert_eq!(document.components.len(), 1, "{target}");
+            assert_eq!(document.warnings.len(), 1, "{:?}", document.warnings);
+            assert!(document.warnings[0].starts_with("Only direct packages checked"));
+            assert!(
+                document.warnings[0].contains(named),
+                "{:?}",
+                document.warnings
+            );
+            assert_eq!(
+                document.root_completeness,
+                Some(crate::models::Completeness::Incomplete)
+            );
+        }
+        let importing =
+            project.replace("<ItemGroup>", "<Import Project=\"gone.props\"/><ItemGroup>");
+        fs::write(dir.path().join("net/App.csproj"), importing).expect("write");
+        for target in ["", "net/App.csproj"] {
+            let document = scanner.scan_path(&dir.path().join(target)).expect("scan");
+            assert_eq!(document.warnings.len(), 2, "{:?}", document.warnings);
+            assert!(document.warnings[1].starts_with("Direct packages may be missing"));
+        }
+        // Neither file says anything about packages that could be checked.
+        assert!(
+            scanner
+                .scan_path(&dir.path().join("empty/Empty.csproj"))
+                .is_err()
+        );
+        assert!(
+            scanner
+                .scan_path(&dir.path().join("locked/App.csproj"))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn a_built_application_does_not_stand_for_its_project_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let project = r#"<Project><ItemGroup><PackageReference Include="X" Version="1.0.0"/><PackageReference Include="Build.Only" Version="2.0.0"/></ItemGroup></Project>"#;
+        let deps = r#"{"targets":{"net8.0":{"App/1.0.0":{"dependencies":{"X":"1.0.0"}},
+            "X/1.0.0":{"dependencies":{"Y":"3.0.0"}},"Y/3.0.0":{}}},
+            "libraries":{"App/1.0.0":{"type":"project"},"X/1.0.0":{"type":"package"},
+            "Y/3.0.0":{"type":"package"}}}"#;
+        for (path, content) in [
+            ("App.csproj", project),
+            ("App.deps.json", deps),
+            ("paket.lock", ""),
+        ] {
+            fs::write(dir.path().join(path), content).expect("write");
+        }
+        let document = NativeSbomScanner::with_default_parsers()
+            .scan_path(dir.path())
+            .expect("scan");
+        let mut purls: Vec<&str> = document
+            .components
+            .iter()
+            .filter_map(|c| c.purl.as_deref())
+            .collect();
+        purls.sort_unstable();
+        assert_eq!(
+            purls,
+            [
+                "pkg:nuget/Build.Only@2.0.0",
+                "pkg:nuget/X@1.0.0",
+                "pkg:nuget/Y@3.0.0"
+            ]
+        );
+        let x = document.components.iter().find(|c| c.name == "X");
+        assert_eq!(x.expect("X").dependencies, ["pkg:nuget/Y@3.0.0"]);
+        assert_eq!(
+            document.root_completeness,
+            Some(crate::models::Completeness::Incomplete)
+        );
+        // An unsupported lockfile speaks for the project file next to it, a build result does not.
+        let warned = |document: &crate::models::SbomDocument, start: &str| {
+            document.warnings.len() == 1 && document.warnings[0].starts_with(start)
+        };
+        let unsupported = "Dependencies not checked, lockfile format not supported: paket.lock";
+        assert!(warned(&document, unsupported), "{:?}", document.warnings);
+        fs::remove_file(dir.path().join("paket.lock")).expect("remove");
+        let document = NativeSbomScanner::with_default_parsers()
+            .scan_path(dir.path())
+            .expect("scan");
+        let direct = "Only direct packages checked";
+        assert!(warned(&document, direct), "{:?}", document.warnings);
     }
 
     #[test]

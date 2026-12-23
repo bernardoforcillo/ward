@@ -106,8 +106,13 @@ fn entity_v2(raw: &str) -> Option<SbomEntity> {
         .strip_prefix("Organization:")
         .or_else(|| raw.strip_prefix("Person:"))?
         .trim();
-    let (name, email) = match rest.split_once(" (") {
-        Some((name, email)) => (name, Some(email.trim_end_matches(')').to_string())),
+    // A name can have parentheses of its own: `Jane Doe (ACME) (a@b.c)`.
+    let contact = rest
+        .strip_suffix(')')
+        .and_then(|rest| rest.rsplit_once(" ("))
+        .filter(|(_, email)| email.is_empty() || email.contains('@'));
+    let (name, email) = match contact {
+        Some((name, email)) => (name, Some(email.to_string())),
         None => (rest, None),
     };
     (!name.is_empty()).then(|| SbomEntity {
@@ -642,6 +647,27 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn a_name_keeps_its_own_parentheses() {
+        let read = |raw: &str| entity_v2(raw).map(|e| (e.name, e.email));
+        let entity = |name: &str, email: Option<&str>| {
+            Some((name.to_string(), email.map(ToString::to_string)))
+        };
+        assert_eq!(
+            read("Person: Jane Doe (GCS) (gcs@debian.org)"),
+            entity("Jane Doe (GCS)", Some("gcs@debian.org"))
+        );
+        assert_eq!(
+            read("Organization: ACME (a@b.c)"),
+            entity("ACME", Some("a@b.c"))
+        );
+        assert_eq!(read("Organization: ACME ()"), entity("ACME", None));
+        assert_eq!(
+            read("Organization: ACME (Berlin)"),
+            entity("ACME (Berlin)", None)
+        );
+    }
     use crate::sbom::{cyclonedx_to_spdx, serialize_spdx3};
 
     fn source() -> SbomDocument {

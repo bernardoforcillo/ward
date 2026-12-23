@@ -1,0 +1,71 @@
+[
+  {
+    "bom_ref": "pypi:demo",
+    "dependencies": [],
+    "hashes": {},
+    "licenses": [],
+    "name": "demo",
+    "purl": null,
+    "skipped_reason": "local package, not a PyPI release",
+    "type": "library",
+    "version": null
+  },
+  {
+    "bom_ref": "pypi:from-git",
+    "dependencies": [],
+    "hashes": {},
+    "licenses": [],
+    "name": "from-git",
+    "properties": {
+      "ward:vcs_url": "https://git.example/from-git"
+    },
+    "purl": null,
+    "skipped_reason": "installed from Git, not from PyPI",
+    "type": "library",
+    "version": null
+  },
+  {
+    "bom_ref": "pkg:pypi/distlib@0.4.4",
+    "dependencies": [],
+    "hashes": {},
+    "licenses": [],
+    "name": "distlib",
+    "purl": "pkg:pypi/distlib@0.4.4",
+    "skipped_reason": null,
+    "type": "library",
+    "version": "0.4.4"
+  },
+  {
+    "bom_ref": "pkg:pypi/filelock@4.3.0",
+    "dependencies": [],
+    "hashes": {},
+    "licenses": [],
+    "name": "filelock",
+    "purl": "pkg:pypi/filelock@4.3.0",
+    "skipped_reason": null,
+    "type": "library",
+    "version": "4.3.0"
+  },
+  {
+    "bom_ref": "pkg:pypi/packaging@26.3",
+    "dependencies": [],
+    "hashes": {},
+    "licenses": [],
+    "name": "packaging",
+    "purl": "pkg:pypi/packaging@26.3",
+    "skipped_reason": null,
+    "type": "library",
+    "version": "26.3"
+  },
+  {
+    "bom_ref": "pkg:pypi/packaging@26.3",
+    "dependencies": [],
+    "hashes": {},
+    "licenses": [],
+    "name": "packaging",
+    "purl": "pkg:pypi/packaging@26.3",
+    "skipped_reason": null,
+    "type": "library",
+    "version": "26.3"
+  }
+]

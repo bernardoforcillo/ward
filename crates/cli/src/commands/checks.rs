@@ -11,6 +11,7 @@ use std::{
 
 use serde_json::Value;
 use ward_core::bundle::GitHead;
+use ward_core::report::{Sighting, Sightings, sees_cve};
 use ward_core::review::{Report, Review, review};
 
 const BASELINE: &str = "base/baseline.json";
@@ -296,6 +297,25 @@ impl Reports {
     }
 }
 
+/// The latest stored check.
+fn latest(store: &Store) -> io::Result<Loaded> {
+    let name = check_names(store)?.pop().ok_or_else(|| {
+        io::Error::new(
+            ErrorKind::NotFound,
+            "No stored checks. Run ward scan --save-check first.",
+        )
+    })?;
+    store.load(name)
+}
+
+/// The report at `path`, or the latest stored check.
+pub(super) fn current(path: Option<&Path>) -> io::Result<Loaded> {
+    match path {
+        Some(path) => Loaded::file(path),
+        None => latest(&Store::open()?),
+    }
+}
+
 pub(super) fn reports(current: Option<&Path>, baseline: Option<&Path>) -> io::Result<Reports> {
     if let Some(current) = current {
         return Ok(Reports {
@@ -305,12 +325,7 @@ pub(super) fn reports(current: Option<&Path>, baseline: Option<&Path>) -> io::Re
         });
     }
     let store = Store::open()?;
-    let latest = check_names(&store)?.pop().ok_or_else(|| {
-        io::Error::new(
-            ErrorKind::NotFound,
-            "No stored checks. Run ward scan --save-check first.",
-        )
-    })?;
+    let current = latest(&store)?;
     let key = baseline_key()?;
     let baseline = match baseline {
         Some(path) => Some(Loaded::file(path)?),
@@ -318,7 +333,7 @@ pub(super) fn reports(current: Option<&Path>, baseline: Option<&Path>) -> io::Re
         None => None,
     };
     Ok(Reports {
-        current: store.load(latest)?,
+        current,
         baseline,
         stored: true,
     })
@@ -414,6 +429,47 @@ pub(super) fn history(limit: usize) -> io::Result<Value> {
         }));
     }
     Ok(serde_json::json!({"total": total, "items": items}))
+}
+
+/// Look through the saved checks of `target`, oldest first, for the first ones that have a finding
+/// about `cve`. Checks that cannot be read are named, because one of them may be earlier.
+pub(super) fn first_sightings(target: &str, cve: &str) -> Sightings {
+    let mut seen = Sightings::default();
+    let stored = Store::open().and_then(|store| Ok((check_names(&store)?, store)));
+    let (names, store) = match stored {
+        Ok(stored) => stored,
+        Err(error) => {
+            seen.problems.push(format!("the check history: {error}"));
+            return seen;
+        }
+    };
+    for name in names {
+        let report = match store.read(&name) {
+            Ok((report, _)) => report,
+            Err(error) => {
+                seen.problems.push(error.to_string());
+                continue;
+            }
+        };
+        if report.target() != target {
+            continue;
+        }
+        seen.read += 1;
+        let Some(exploited) = sees_cve(&report, cve) else {
+            continue;
+        };
+        let sighting = Sighting {
+            check: name,
+            scanned_at: report.scanned_at(),
+        };
+        if exploited {
+            seen.first.get_or_insert_with(|| sighting.clone());
+            seen.first_exploited = Some(sighting);
+            break;
+        }
+        seen.first.get_or_insert(sighting);
+    }
+    seen
 }
 
 pub fn history_command(limit: u32) -> ExitCode {

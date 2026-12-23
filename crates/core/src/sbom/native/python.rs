@@ -8,26 +8,30 @@ use std::path::{Path, PathBuf};
 use crate::models::{Completeness, Component, SbomEntity};
 use crate::sbom::cyclonedx::component_ref;
 use crate::sbom::native::util::{
-    VCS_URL_PROP, make_skipped_component, mark_private_registry, normalize_vcs_url,
-    parse_author_entity, public_vcs_url, push_unique, record_archive, record_filename,
-    record_platform_files, toml_array_depth, without_userinfo,
+    Known, VCS_URL_PROP, make_skipped_component, mark_private_registry, normalize_vcs_url,
+    parse_author_entity, public_vcs_url, record_archive, record_filename, record_platform_files,
+    toml_array_depth, without_userinfo,
 };
 use crate::sbom::native::{LockfileParser, ParsedLockfile, Roots};
 use crate::sbom::purl::normalize_purl;
 
-fn normalize_pypi_name(name: &str) -> String {
-    name.trim().to_ascii_lowercase().replace('_', "-")
-}
-
-/// Key under which a dependency finds its package: PyPI treats `.`, `-` and `_` alike, and tools
-/// spell the same name differently within one lockfile.
-fn pypi_key(name: &str) -> String {
-    normalize_pypi_name(name).replace('.', "-")
+/// The normalized spelling of a package name (PEP 503, also the rule for `pkg:pypi` PURLs): lower
+/// case, with a single `-` for each run of `.`, `-` and `_`. Tools spell the same name differently,
+/// so without it several lockfiles of one project would list a package twice.
+pub(crate) fn normalize_pypi_name(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for c in name.trim().chars() {
+        match c {
+            '.' | '-' | '_' if out.ends_with('-') => {}
+            '.' | '-' | '_' => out.push('-'),
+            c => out.push(c.to_ascii_lowercase()),
+        }
+    }
+    out
 }
 
 pub(crate) fn make_pypi_component(name: &str, version: &str, sha256: Option<String>) -> Component {
-    // PURL spec: PyPI names are lowercased with underscores replaced by dashes.
-    let normalized_name = name.trim().to_ascii_lowercase().replace('_', "-");
+    let normalized_name = normalize_pypi_name(name);
     let purl = normalize_purl(Some(&format!("pkg:pypi/{normalized_name}@{version}")));
     let mut hashes = BTreeMap::new();
     if let Some(h) = sha256 {
@@ -102,12 +106,15 @@ fn direct_requirement(source: &str, name: Option<&str>) -> Component {
     let path = source.split(['#', '?']).next().unwrap_or(&source);
     let name = name
         .or_else(|| egg.and_then(|e| e.split(['&', '[']).next()))
-        .or_else(|| path.trim_end_matches('/').rsplit('/').next())
         .filter(|n| !n.is_empty())
-        .unwrap_or("unnamed requirement");
+        .map(normalize_pypi_name);
+    // A file or folder name is no package name: keep its dots.
+    let last = path.trim_end_matches('/').rsplit('/').next();
+    let last = last.filter(|n| !n.is_empty());
+    let last = last.unwrap_or("unnamed requirement").to_ascii_lowercase();
     let mut comp = make_skipped_component(
         "pypi",
-        &normalize_pypi_name(name),
+        &name.unwrap_or(last),
         None,
         "installed from a path or URL, not from PyPI",
     );
@@ -121,7 +128,7 @@ fn direct_requirement(source: &str, name: Option<&str>) -> Component {
 
 /// Exact version of a PEP 440 specifier list: the operand of `==` or `===`, unless it is a prefix
 /// match (`==1.4.*`) or not a version at all (`==${VERSION}`).
-fn pinned_version(specifiers: &str) -> Option<&str> {
+pub(super) fn pinned_version(specifiers: &str) -> Option<&str> {
     specifiers.split(',').find_map(|clause| {
         let version = clause.trim().strip_prefix("==")?;
         let version = version.strip_prefix('=').unwrap_or(version).trim();
@@ -133,7 +140,7 @@ fn pinned_version(specifiers: &str) -> Option<&str> {
     })
 }
 
-fn parse_requirement(line: &str) -> Option<Component> {
+pub(super) fn parse_requirement(line: &str) -> Option<Component> {
     if let Some(target) = pip_option(line, "-r", "--requirement") {
         // The target is shown in the SBOM: leave out credentials of a remote file, also in a query.
         let target = match target.contains("://") {
@@ -304,7 +311,7 @@ fn parse_quoted_value(line: &str) -> Option<String> {
     }
 }
 
-fn extract_sha256_token(line: &str) -> Option<String> {
+pub(super) fn extract_sha256_token(line: &str) -> Option<String> {
     let idx = line.find("sha256:")?;
     let rest = &line[idx + "sha256:".len()..];
     let hex: String = rest.chars().take_while(|c| c.is_ascii_hexdigit()).collect();
@@ -368,10 +375,10 @@ fn locked_archive(line: &str) -> Option<String> {
 }
 
 /// A file a lockfile lists for a package.
-struct LockedFile {
+pub(super) struct LockedFile {
     /// File name in Poetry, URL in uv.
-    archive: Option<String>,
-    sha256: Option<String>,
+    pub(super) archive: Option<String>,
+    pub(super) sha256: Option<String>,
 }
 
 impl LockedFile {
@@ -403,7 +410,7 @@ impl LockedFile {
 /// The file that is the release as such: the only one, the source archive or the wheel for every
 /// platform. `None` when the lockfile lists only builds for several platforms, of which it does
 /// not say which one is installed.
-fn release_file(files: &[LockedFile]) -> Option<&LockedFile> {
+pub(super) fn release_file(files: &[LockedFile]) -> Option<&LockedFile> {
     if let [only] = files {
         return Some(only);
     }
@@ -446,12 +453,14 @@ fn holds_dependencies(path: &[&str]) -> bool {
             | ["tool", "poetry", "group"]
             | ["tool", "poetry", "group", _]
             | ["tool", "poetry", "group", _, "dependencies", ..]
+            | ["tool", "pdm"]
+            | ["tool", "pdm", "dev-dependencies", ..]
     )
 }
 
 /// Names a `pyproject.toml` declares as direct dependencies, or `None` when it uses a form this
 /// line-based reader does not know.
-fn pyproject_direct_names(content: &str) -> Option<Vec<String>> {
+pub(super) fn pyproject_direct_names(content: &str) -> Option<Vec<String>> {
     let requirement_name = |raw: &str| {
         let raw = raw.trim();
         let end = raw
@@ -516,7 +525,9 @@ fn pyproject_direct_names(content: &str) -> Option<Vec<String>> {
             };
             let is_list = match path[..] {
                 ["project"] => key.trim() == "dependencies",
-                ["project", "optional-dependencies"] | ["dependency-groups"] => true,
+                ["project", "optional-dependencies"]
+                | ["dependency-groups"]
+                | ["tool", "pdm", "dev-dependencies"] => true,
                 _ => false,
             };
             if !is_list {
@@ -556,29 +567,49 @@ fn pyproject_direct_names(content: &str) -> Option<Vec<String>> {
     (found && !in_array).then_some(names)
 }
 
-/// The packages of a lockfile by [`pypi_key`], each with its version and ref.
+/// The packages of a lockfile by [`normalize_pypi_name`], each with its version and ref.
 #[derive(Default)]
-struct LockedPackages(HashMap<String, Vec<(String, String)>>);
+pub(super) struct LockedPackages(HashMap<String, LockedVersions>);
+
+/// The versions of one package in a lockfile.
+struct LockedVersions {
+    /// Version and ref of the first entry.
+    first: (String, String),
+    /// Whether another entry differs from it.
+    is_ambiguous: bool,
+    /// The first ref of each version.
+    refs: HashMap<String, String>,
+}
 
 impl LockedPackages {
+    pub(super) fn add(&mut self, name: &str, version: &str, id: String) {
+        let known = self.0.entry(normalize_pypi_name(name));
+        let known = known.or_insert_with(|| LockedVersions {
+            first: (version.to_string(), id.clone()),
+            is_ambiguous: false,
+            refs: HashMap::new(),
+        });
+        known.is_ambiguous |= known.first.0 != version || known.first.1 != id;
+        known.refs.entry(version.to_string()).or_insert(id);
+    }
+
     /// The package `dep` (`name` or `name version`) stands for. `None` when it is not locked, or
     /// when several versions are and `dep` does not say which.
-    fn resolve(&self, dep: &str) -> Option<&str> {
+    pub(super) fn resolve(&self, dep: &str) -> Option<&str> {
         let (name, version) = match dep.split_once(' ') {
             Some((name, version)) => (name, Some(version)),
             None => (dep, None),
         };
-        let candidates = self.0.get(&pypi_key(name))?;
-        let found = match version {
-            Some(version) => candidates.iter().find(|(v, _)| v == version)?,
-            None => candidates.first().filter(|_| candidates.len() == 1)?,
-        };
-        Some(&found.1)
+        let known = self.0.get(&normalize_pypi_name(name))?;
+        match version {
+            Some(version) => known.refs.get(version).map(String::as_str),
+            None => (!known.is_ambiguous).then_some(known.first.1.as_str()),
+        }
     }
 }
 
 /// Component for a locked package; `source` is where uv or Poetry says it was installed from.
-fn locked_python_component(
+pub(super) fn locked_python_component(
     name: &str,
     version: Option<&str>,
     files: &[LockedFile],
@@ -687,11 +718,7 @@ impl LockfileParser for PythonTomlLockParser {
                 if is_member {
                     members.push(component_ref(&comp));
                 }
-                let locked = (version.unwrap_or_default(), component_ref(&comp));
-                let known = packages.0.entry(pypi_key(&n)).or_default();
-                if !known.contains(&locked) {
-                    known.push(locked);
-                }
+                packages.add(&n, &version.unwrap_or_default(), component_ref(&comp));
                 parsed.push((comp, std::mem::take(deps)));
             } else {
                 deps.clear();
@@ -752,7 +779,7 @@ impl LockfileParser for PythonTomlLockParser {
             }
             if in_uv_groups {
                 for dep_name in extract_uv_inline_dep_names(line) {
-                    push_unique(&mut deps, dep_name);
+                    deps.push(dep_name);
                 }
                 continue;
             }
@@ -780,21 +807,21 @@ impl LockfileParser for PythonTomlLockParser {
                     // Several constraints for one name continue on lines that start with `{`.
                     let is_name = dep_name.starts_with(|c: char| c.is_ascii_alphanumeric());
                     if is_name && dep_name != "python" {
-                        push_unique(&mut deps, dep_name);
+                        deps.push(dep_name);
                     }
                 }
                 continue;
             }
             if uv_deps_depth > 0 {
                 for dep_name in extract_uv_inline_dep_names(line) {
-                    push_unique(&mut deps, dep_name);
+                    deps.push(dep_name);
                 }
                 uv_deps_depth = toml_array_depth(line, uv_deps_depth);
                 continue;
             }
             if line.starts_with("dependencies") && line.contains('[') {
                 for dep_name in extract_uv_inline_dep_names(line) {
-                    push_unique(&mut deps, dep_name);
+                    deps.push(dep_name);
                 }
                 uv_deps_depth = toml_array_depth(line, 0);
             } else if line.starts_with("source = {") && source.is_none() {
@@ -824,14 +851,15 @@ impl LockfileParser for PythonTomlLockParser {
         let mut out = Vec::with_capacity(parsed.len());
         for (mut comp, dep_names) in parsed {
             let self_ref = component_ref(&comp);
+            let mut known = Known::default();
             for dep in dep_names {
                 match packages.resolve(&dep) {
                     Some(target) if target != self_ref => {
-                        push_unique(&mut comp.dependencies, target.to_string());
+                        known.push(&mut comp.dependencies, target.to_string());
                     }
                     Some(_) => {}
                     None if optional.contains(&dep)
-                        && !packages.0.contains_key(&pypi_key(&dep)) => {}
+                        && !packages.0.contains_key(&normalize_pypi_name(&dep)) => {}
                     None => {
                         incomplete.insert(self_ref.clone());
                     }
@@ -1137,7 +1165,7 @@ pub(crate) fn enrich_python_components_from_venv(root: &Path, components: &mut [
                 && let Some((pkg_name, meta)) = parse_dist_info_metadata(&text)
             {
                 let (public, local) = split(meta.version.as_deref());
-                let key = (pypi_key(&pkg_name), public);
+                let key = (normalize_pypi_name(&pkg_name), public);
                 meta_map.entry(key).or_default().push((local, meta));
             }
         }
@@ -1157,7 +1185,7 @@ pub(crate) fn enrich_python_components_from_venv(root: &Path, components: &mut [
             continue;
         }
         let (public, local) = split(comp.version.as_deref());
-        let Some(installed) = meta_map.get(&(pypi_key(&comp.name), public)) else {
+        let Some(installed) = meta_map.get(&(normalize_pypi_name(&comp.name), public)) else {
             continue;
         };
         // A pin without a local version, as `2.1.0`, also accepts a build of it, as `2.1.0+cpu`.
@@ -1351,7 +1379,7 @@ mod tests {
     fn poetry_dependencies_with_a_table_of_their_own_are_direct() {
         let names = |content: &str| pyproject_direct_names(content);
         let expected = Some(
-            ["idna", "requests", "ruamel.yaml", "ms", "b"]
+            ["idna", "requests", "ruamel-yaml", "ms", "b"]
                 .map(String::from)
                 .into(),
         );

@@ -21,6 +21,7 @@ use crate::error::{Result, WardError};
 use crate::kev::extract_cves;
 use crate::models::{ScanResult, Triage, VulnMatch};
 use crate::providers::{match_cves, set_euvd_id};
+use crate::sbom::native::python::normalize_pypi_name;
 use crate::workspace::WorkspaceScanResult;
 
 /// Name of the OpenVEX file at the scan root that `ward scan` applies without being told to.
@@ -237,7 +238,15 @@ fn finding_id(m: &VulnMatch) -> &str {
 
 fn norm_purl(purl: &str) -> String {
     let end = purl.find(['?', '#']).unwrap_or(purl.len());
-    purl[..end].to_ascii_lowercase()
+    let purl = purl[..end].to_ascii_lowercase();
+    // `zope.interface` and `zope-interface` are one package; decisions may use either spelling.
+    match purl.strip_prefix("pkg:pypi/") {
+        Some(rest) => {
+            let (name, version) = rest.split_at(rest.find('@').unwrap_or(rest.len()));
+            format!("pkg:pypi/{}{version}", normalize_pypi_name(name))
+        }
+        None => purl,
+    }
 }
 
 /// A normalized PURL without its version, which names every version of the package.
@@ -600,6 +609,17 @@ mod tests {
             warnings: vec![],
             kev_catalog: None,
         }
+    }
+
+    #[test]
+    fn decisions_match_every_spelling_of_a_pypi_name() {
+        let normalized = "pkg:pypi/zope-interface@1.0";
+        assert_eq!(norm_purl("pkg:pypi/Zope.Interface@1.0?x=y"), normalized);
+        assert_eq!(norm_purl(normalized), normalized);
+        assert_eq!(
+            norm_purl("pkg:pypi/zope_interface"),
+            "pkg:pypi/zope-interface"
+        );
     }
 
     #[test]

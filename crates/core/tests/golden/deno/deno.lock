@@ -1,0 +1,52 @@
+{
+  "version": "5",
+  "specifiers": {
+    "jsr:@std/fmt@1": "1.0.9",
+    "jsr:@std/fs@1": "1.0.23",
+    "npm:chalk@4": "4.1.2"
+  },
+  "jsr": {
+    "@std/fmt@1.0.9": {
+      "integrity": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "@std/fs@1.0.23": {
+      "integrity": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "dependencies": [
+        "jsr:@std/fmt"
+      ]
+    }
+  },
+  "npm": {
+    "ansi-styles@4.3.0": {
+      "integrity": "sha512-AAAA",
+      "dependencies": [
+        "color-convert"
+      ]
+    },
+    "chalk@4.1.2": {
+      "integrity": "sha512-AAAA",
+      "dependencies": [
+        "ansi-styles"
+      ]
+    },
+    "color-convert@2.0.1": {
+      "integrity": "sha512-AAAA"
+    },
+    "demo-plugin@1.0.0_chalk@4.1.2": {
+      "integrity": "sha512-AAAA",
+      "dependencies": [
+        "chalk"
+      ]
+    }
+  },
+  "remote": {
+    "https://deno.land/std@0.224.0/assert/mod.ts": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "https://deno.land/std@0.224.0/fs/mod.ts": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+  },
+  "workspace": {
+    "dependencies": [
+      "jsr:@std/fs@1",
+      "npm:chalk@4"
+    ]
+  }
+}

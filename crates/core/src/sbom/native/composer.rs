@@ -7,7 +7,7 @@ use serde_json::Value;
 
 use crate::models::{Completeness, Component, SbomEntity};
 use crate::sbom::cyclonedx::component_ref;
-use crate::sbom::native::util::{VCS_URL_PROP, public_vcs_url, push_unique, without_userinfo};
+use crate::sbom::native::util::{Known, VCS_URL_PROP, public_vcs_url, without_userinfo};
 use crate::sbom::native::{LockfileParser, ParsedLockfile, Roots};
 use crate::sbom::purl::normalize_purl;
 
@@ -154,10 +154,11 @@ impl LockfileParser for ComposerLockParser {
         let mut out = Vec::with_capacity(parsed.len());
         for (mut comp, requires) in parsed {
             let self_ref = component_ref(&comp);
+            let mut known = Known::default();
             for req in requires {
                 match name_to_ref.get(&req) {
                     Some(target) if *target != self_ref => {
-                        push_unique(&mut comp.dependencies, target.clone());
+                        known.push(&mut comp.dependencies, target.clone());
                     }
                     Some(_) => {}
                     // Also a virtual package that another one provides or replaces.

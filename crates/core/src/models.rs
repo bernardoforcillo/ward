@@ -786,6 +786,16 @@ impl ScanResult {
         !self.unverified_components.is_empty() || !self.sbom.unread_inputs.is_empty()
     }
 
+    /// How many components were looked up for vulnerabilities, answered or not. Without any, a scan
+    /// checked nothing and must not be called clean.
+    pub fn looked_up(&self) -> usize {
+        let has_purl = |c: &&Component| c.purl.is_some();
+        let skipped = self.skipped_components.iter().filter(has_purl);
+        let skipped = skipped.filter(|c| !c.is_looked_up_in_part()).count();
+        let all = self.sbom.components.iter().filter(has_purl).count();
+        all.saturating_sub(skipped)
+    }
+
     /// Which RPM packages were not checked, or `None`. A scan with some must not be called clean.
     pub fn unchecked_rpm(&self) -> Option<String> {
         unchecked_rpm([self])

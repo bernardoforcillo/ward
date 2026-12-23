@@ -100,7 +100,7 @@ struct Gaps {
 }
 
 /// Verdict when there are no matches. `clean` is only for a scan without gaps.
-fn no_matches(clean: &str, components: usize, gaps: &Gaps) -> String {
+fn no_matches(clean: &str, looked_up: usize, gaps: &Gaps) -> String {
     let mut missing = Vec::new();
     if gaps.unverified > 0 {
         missing.push(format!(
@@ -127,8 +127,8 @@ fn no_matches(clean: &str, components: usize, gaps: &Gaps) -> String {
             "No vulnerability matches{scope}; {}.",
             missing.join(" and ")
         )
-    } else if components == 0 {
-        "Nothing was checked: no supported dependency files were found, or they list no packages."
+    } else if looked_up == 0 {
+        "Nothing was checked: no supported dependency files were found, or none of their packages could be looked up."
             .to_string()
     } else {
         clean.to_string()
@@ -164,7 +164,7 @@ pub fn render_markdown(result: &ScanResult) -> String {
             } else {
                 "No open vulnerability matches."
             },
-            result.sbom.components.len(),
+            result.looked_up(),
             &Gaps {
                 unverified: result.unverified_components.len(),
                 place: "",
@@ -296,7 +296,7 @@ pub fn render_workspace_markdown(result: &WorkspaceScanResult) -> String {
             } else {
                 "No open vulnerability matches across workspace."
             },
-            result.summary.total_components,
+            result.looked_up(),
             &Gaps {
                 unverified: result.summary.total_unverified,
                 place: " across the workspace",

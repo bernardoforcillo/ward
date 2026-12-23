@@ -1551,7 +1551,14 @@ fn damaged_dependency_files_make_the_scan_incomplete() {
         ),
         ("bun.lock", b"{\"lockfileVersion\": 1, \"packages\": {"),
         ("pom.xml", b"<project><dependencies>"),
+        ("Pipfile.lock", b"{\"_meta\": {}}"),
+        ("pdm.lock", b"[metadata]\nlock_version = \"9.0\"\n"),
+        ("pylock.toml", b"lock-version = \"1.0\"\n[[packages]]\nna"),
+        ("deno.lock", b"{\"version\": \"99\"}"),
+        ("App.csproj", b"<Project><ItemGroup>"),
         ("requirements.txt", b"d\0j\0a\0n\0g\0o\0"),
+        ("app.jar", b"PK\x03\x04 cut off"),
+        ("App.deps.json", b"{\"targets\": {}}"),
     ] {
         let dir = tempdir().expect("tempdir");
         let file = dir.path().join(name);
@@ -1609,7 +1616,7 @@ fn a_file_target_nothing_recognizes_is_an_error() {
         ),
         ("other.json", "{\"a\":1}"),
         ("img.tar", "garbage"),
-        ("pdm.lock", ""),
+        ("pixi.lock", ""),
         ("package.json", "{\"dependencies\":{\"a\":\"1\"}}"),
         ("notes.txt", "hello"),
     ] {
@@ -2675,4 +2682,415 @@ fn rpm_packages_without_osv_advisories_are_listed_and_never_called_clean() {
         text.contains("pkg:rpm/fedora/bash@5.1.8-9.el9?arch=x86_64&distro=fedora-41"),
         "{text}"
     );
+}
+
+#[test]
+fn sbom_diff_lists_changes_and_never_hides_unread_entries() {
+    let dir = tempdir().expect("tempdir");
+    let write = |name: &str, components: Value| {
+        let sbom = json!({"bomFormat": "CycloneDX", "specVersion": "1.6",
+            "metadata": {"component": {"type": "application", "name": "app", "version": name}},
+            "components": components});
+        fs::write(dir.path().join(name), sbom.to_string()).expect("write");
+    };
+    write(
+        "1.json",
+        json!([
+            {"name": "a", "version": "1.0.0", "purl": "pkg:npm/a@1.0.0"},
+            {"name": "b", "version": "1.0.0", "purl": "pkg:npm/b@1.0.0"},
+        ]),
+    );
+    write(
+        "2.json",
+        json!([
+            {"name": "a", "version": "1.1.0", "purl": "pkg:npm/a@1.1.0",
+             "licenses": [{"license": {"id": "MIT"}}]},
+            {"name": "evil|x\n::error::", "version": "1"},
+        ]),
+    );
+    write("damaged.json", json!([{"version": "1"}]));
+    fs::write(dir.path().join("other.json"), r#"{"target": "."}"#).expect("write");
+
+    let diff = |args: &[&str]| {
+        let out = ward_in(dir.path(), &[&["sbom", "diff"], args].concat());
+        let text = |bytes: Vec<u8>| String::from_utf8(bytes).expect("utf-8");
+        (out.status.code(), text(out.stdout), text(out.stderr))
+    };
+    let (code, table, _) = diff(&["1.json", "2.json"]);
+    assert_eq!(code, Some(0));
+    assert!(table.contains("1 added, 1 removed, 1 changed, 0 without a difference."));
+    assert!(table.contains("license not stated -> MIT"), "{table}");
+    assert!(
+        !table.lines().any(|line| line.starts_with("::error")),
+        "{table}"
+    );
+    let (_, markdown, _) = diff(&["1.json", "2.json", "--format", "markdown"]);
+    assert!(
+        markdown.contains(
+            "| changed | `pkg:npm/a` | `1.0.0` | `1.1.0` | license not stated -> `MIT` |"
+        )
+    );
+    assert!(markdown.contains("| added | `evil_x_::error::` |  | `1` |"));
+    let (code, text, _) = diff(&["1.json", "2.json", "--format", "json"]);
+    assert_eq!(code, Some(0));
+    let value: Value = serde_json::from_str(&text).expect("json");
+    assert_eq!(value["removed"][0]["package"], "pkg:npm/b");
+    assert_eq!(value["changed"][0]["new_versions"], json!(["1.1.0"]));
+    assert_eq!(
+        (&value["product_changed"], &value["incomplete"]),
+        (&json!(true), &json!(false))
+    );
+    let (code, text, stderr) = diff(&["damaged.json", "damaged.json"]);
+    assert_eq!(code, Some(2));
+    assert!(text.contains("Incomplete: 1 component(s) of the old and 1 of the new"));
+    assert!(stderr.contains("SBOM comparison incomplete"));
+    for file in ["other.json", "missing.json"] {
+        let (code, text, stderr) = diff(&["1.json", file]);
+        assert_eq!((code, text.as_str()), (Some(2), ""));
+        assert!(stderr.contains(file), "{stderr}");
+    }
+}
+
+#[test]
+fn a_draft_names_the_first_saved_checks_with_the_finding() {
+    let dir = tempdir().expect("tempdir");
+    let history = dir.path().join(".ward/checks/history");
+    fs::create_dir_all(&history).expect("mkdir");
+    let check = |day: u8, target: &str, matches: Value| {
+        let name = format!("2026-01-0{day}T030405.000000000Z-ward-check-abc{day}.json");
+        let time = format!("2026-01-0{day}T03:04:05Z");
+        let report = json!({"target": target, "scanned_at": time, "sbom": {}, "matches": matches});
+        fs::write(history.join(name), report.to_string()).expect("check");
+    };
+    let finding = |kev: bool| {
+        json!([{"purl": "pkg:npm/a@1", "osv_id": "OSV-1", "cve_id": "CVE-2024-0001",
+            "in_kev": kev}])
+    };
+    check(1, "other", finding(true));
+    check(2, "app", json!([]));
+    check(3, "app", finding(false));
+    check(4, "app", finding(true));
+    check(5, "app", finding(true));
+    let out = ward_in(dir.path(), &["draft", "cve-2024-0001"]);
+    assert_eq!(out.status.code(), Some(0));
+    let text = String::from_utf8(out.stdout).expect("utf-8");
+    assert!(text.contains("saved check with this finding: 2026-01-03T03:04:05Z"));
+    assert!(text.contains("lists it as exploited: 2026-01-04T03:04:05Z"));
+    assert!(text.contains("completed 2026-01-05T03:04:05Z"), "{text}");
+
+    let damaged = history.join("2026-01-01T000000.000000000Z-ward-check-bad.json");
+    fs::write(&damaged, "{").expect("damaged");
+    let out = ward_in(dir.path(), &["draft", "CVE-2024-0001"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("**Not read:**"));
+    for id in ["CVE-2024-9999", "OSV-1"] {
+        let out = ward_in(dir.path(), &["draft", id]);
+        assert_eq!(out.status.code(), Some(2));
+        assert!(out.stdout.is_empty());
+    }
+}
+
+/// The commands of a step in an example workflow.
+#[cfg(unix)]
+fn example_step(file: &str, step: &str) -> String {
+    let path = format!("{}/../../examples/{file}", env!("CARGO_MANIFEST_DIR"));
+    let text = fs::read_to_string(path).expect("example");
+    let (_, rest) = text
+        .split_once(&format!("- name: {step}\n        run: |\n"))
+        .expect("step");
+    rest.lines()
+        .map_while(|line| line.strip_prefix("          "))
+        .map(|line| format!("{line}\n"))
+        .collect()
+}
+
+#[cfg(unix)]
+#[test]
+fn the_release_watch_example_reports_newly_exploited_findings_until_they_are_assessed() {
+    let dir = tempdir().expect("tempdir");
+    let releases = dir.path().join("releases");
+    fs::create_dir(&releases).expect("mkdir");
+    let cache = Cache::open(dir.path().join("cache.db")).expect("cache");
+    let kev = |cve: &str| {
+        cache
+            .save_kev_catalog(
+                &json!({"vulnerabilities": [{"cveID": cve, "dateAdded": "2026-01-02"}]}),
+            )
+            .expect("kev");
+    };
+    let purl = |name: &str| format!("pkg:npm/{name}@1.0.0");
+    cache
+        .save_osv(
+            &purl("a"),
+            &[json!({"id": "OSV-1", "aliases": ["CVE-2024-0001"]})],
+        )
+        .expect("osv");
+    cache.save_osv(&purl("b"), &[]).expect("osv");
+    cache.save_euvd("CVE-2024-0001", None).expect("euvd");
+    let script = example_step("ward-watch.yml", "Check every release");
+    let bin = std::path::Path::new(ward_bin()).parent().expect("bin");
+    let path = std::env::join_paths(std::iter::once(bin.to_path_buf()).chain(
+        std::env::split_paths(&std::env::var_os("PATH").expect("PATH")),
+    ))
+    .expect("path");
+    let watch = || {
+        let summary = dir.path().join("summary.md");
+        let _ = fs::remove_file(&summary);
+        let out = Command::new("bash")
+            .args(["-e", "-c", &script])
+            .current_dir(dir.path())
+            .env("PATH", &path)
+            .env("WARD_HOME", dir.path())
+            .env("GITHUB_STEP_SUMMARY", &summary)
+            .output()
+            .expect("run example");
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+            fs::read_to_string(&summary).unwrap_or_default(),
+        )
+    };
+    let (code, stderr, _) = watch();
+    assert_eq!(code, Some(2), "{stderr}");
+
+    kev("CVE-2020-0001");
+    for (release, component) in [("app 1", "a"), ("app-2", "b")] {
+        let sbom = json!({"bomFormat": "CycloneDX", "specVersion": "1.6", "components": [
+            {"name": component, "version": "1.0.0", "purl": purl(component)}]});
+        let sbom_name = format!("releases/{release}.cdx.json");
+        fs::write(dir.path().join(&sbom_name), sbom.to_string()).expect("sbom");
+        let output = format!("json=releases/{release}.baseline.json");
+        let out = ward_in(
+            dir.path(),
+            &["scan", &sbom_name, "--fail-on", "none", "--output", &output],
+        );
+        assert!(out.status.success());
+    }
+    let (code, stderr, summary) = watch();
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(summary.contains("# app 1\n") && summary.contains("# app-2\n"));
+
+    kev("CVE-2024-0001");
+    // Reported again until somebody has assessed it.
+    for _ in 0..2 {
+        let (code, stderr, summary) = watch();
+        assert_eq!(code, Some(1), "{stderr}");
+        assert!(stderr.contains("Newly exploited: app 1\n"), "{stderr}");
+        assert!(summary.contains("### Newly exploited since the baseline"));
+    }
+    let baseline = releases.join("app 1.baseline.json");
+    fs::copy(dir.path().join("watch/app 1.json"), &baseline).expect("assess");
+    assert_eq!(watch().0, Some(0));
+
+    // Nor is one with components that were not looked up, until somebody has accepted exactly that.
+    let sbom = releases.join("app-2.cdx.json");
+    let accepted = releases.join("app-2.accepted");
+    let own = json!({"name": "own", "version": "1"});
+    let known = json!({"name": "b", "version": "1.0.0", "purl": purl("b")});
+    for (components, coverage) in [
+        (json!([own]), "components=1 skipped=1 unread=0"),
+        (json!([known, own]), "components=2 skipped=1 unread=0"),
+        (
+            json!([known, {"version": "1"}, 5]),
+            "components=1 skipped=0 unread=2",
+        ),
+        (json!([]), "components=0 skipped=0 unread=0"),
+    ] {
+        let text = json!({"bomFormat": "CycloneDX", "specVersion": "1.6",
+            "components": components});
+        fs::write(&sbom, text.to_string()).expect("sbom");
+        let (code, stderr, summary) = watch();
+        assert_eq!(code, Some(2), "{coverage}: {stderr}");
+        assert!(stderr.contains("Not checked completely: app-2\n"));
+        assert!(summary.contains(coverage), "{summary}");
+        fs::write(&accepted, format!("{coverage}\n")).expect("accept");
+        assert_eq!(watch().0, Some(0), "{coverage}");
+    }
+
+    // A release that cannot be compared is no clean result.
+    fs::remove_file(&baseline).expect("remove");
+    let (code, stderr, _) = watch();
+    assert_eq!(code, Some(2), "{stderr}");
+    assert!(
+        stderr.contains("Not checked completely: app 1\n"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn files_shared_by_workspace_projects_are_read_as_in_a_plain_scan() {
+    let home = offline_home(&["pkg:nuget/Good@1.0.0", "pkg:pypi/flask@1.0"]);
+    let advisory = json!({"id": "GHSA-1", "aliases": ["CVE-2024-1"],
+        "database_specific": {"severity": "CRITICAL"}});
+    let cache = Cache::open(home.path().join("cache.db")).expect("open cache");
+    for purl in ["pkg:nuget/Evil@1.0.0", "pkg:pypi/django@1.0"] {
+        cache
+            .save_osv(purl, std::slice::from_ref(&advisory))
+            .expect("seed osv");
+    }
+    drop(cache);
+    let write = |dir: &std::path::Path, files: &[(&str, &str)]| {
+        for (path, content) in files {
+            let path = dir.join(path);
+            fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+            fs::write(path, content).expect("write");
+        }
+    };
+    let project = r#"<Project Sdk="Microsoft.NET.Sdk"><Import Project="..\..\build\common.props"/>
+        <ItemGroup><PackageReference Include="Good" Version="1.0.0"/></ItemGroup></Project>"#;
+    let uses_property = project.replace(
+        "</ItemGroup>",
+        r#"<PackageReference Include="Evil" Version="$(EvilV)"/></ItemGroup>"#,
+    );
+    let names_package = r#"<Project><ItemGroup><PackageReference Include="Evil" Version="1.0.0"/>
+        </ItemGroup></Project>"#;
+    let sets_property = "<Project><PropertyGroup><EvilV>1.0.0</EvilV></PropertyGroup></Project>";
+    let unread = "not read: build/common.props";
+    // Files, exit code, and what the output says.
+    type Case<'a> = (&'a [(&'a str, &'a str)], i32, &'a str);
+    let cases: [Case; 5] = [
+        (
+            &[
+                ("build/common.props", names_package),
+                ("src/App/App.csproj", project),
+                ("src/Lib/Lib.csproj", project),
+            ],
+            1,
+            "Evil",
+        ),
+        (
+            &[
+                ("build/common.props", sets_property),
+                ("src/App/App.csproj", &uses_property),
+                ("src/Lib/Lib.csproj", &uses_property),
+            ],
+            1,
+            "Evil",
+        ),
+        (
+            &[
+                ("build/common.props", "<Project><ItemGroup>"),
+                ("src/App/App.csproj", project),
+                ("src/Lib/Lib.csproj", project),
+            ],
+            2,
+            unread,
+        ),
+        (
+            &[
+                ("src/App/App.csproj", project),
+                ("src/Lib/Lib.csproj", project),
+            ],
+            0,
+            "Direct packages may be missing",
+        ),
+        (
+            &[
+                ("shared/base.in", "django==1.0\n"),
+                ("a/requirements.txt", "-r ../shared/base.in\n"),
+                ("b/requirements.txt", "flask==1.0\n"),
+            ],
+            1,
+            "django",
+        ),
+    ];
+    for (files, expected, text) in cases {
+        let dir = tempdir().expect("tempdir");
+        write(dir.path(), files);
+        // Several projects make a workspace scan by default.
+        for mode in [&[][..], &["--no-workspace"]] {
+            let args = [&["--fail-on", "critical"], mode].concat();
+            let (code, stdout, stderr) = scan(&home, dir.path(), &args);
+            assert_eq!(code, Some(expected), "{mode:?}: {stdout}{stderr}");
+            assert!(stdout.contains(text), "{mode:?}: {stdout}");
+            if expected == 2 {
+                assert_eq!(stdout.matches("not read:").count(), 1, "{stdout}");
+                assert!(stderr.contains("1 input(s) could not be read"), "{stderr}");
+            }
+        }
+    }
+}
+
+/// An empty ZIP archive: a Java archive that states no coordinates.
+fn unnamed_archive() -> Vec<u8> {
+    [b"PK\x05\x06".as_slice(), &[0; 18]].concat()
+}
+
+fn write_tree(root: &std::path::Path, files: &[(&str, &[u8])]) {
+    for (path, content) in files {
+        let path = root.join(path);
+        fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        fs::write(path, content).expect("write");
+    }
+}
+
+#[test]
+fn a_scan_that_looked_up_nothing_is_never_called_clean() {
+    let home = offline_home(&["pkg:pypi/flask@3.0.0"]);
+    let archive = &unnamed_archive()[..];
+    let gradle: [(&str, &[u8]); 2] = [
+        ("app/build.gradle", b"plugins { id 'java' }\n"),
+        ("app/gradle/wrapper/gradle-wrapper.jar", archive),
+    ];
+    let library = [("lib.jar", archive)];
+    let workspace = [("a/lib.jar", archive), ("b/lib.jar", archive)];
+    for (files, no_files) in [
+        (&gradle[..], true),
+        (&library[..], false),
+        (&workspace[..], false),
+    ] {
+        let dir = tempdir().expect("tempdir");
+        write_tree(dir.path(), files);
+        for format in ["table", "markdown"] {
+            let (code, stdout, stderr) = scan(&home, dir.path(), &["--format", format]);
+            let all = format!("{stdout}{stderr}");
+            assert_eq!(code, Some(0), "{all}");
+            assert!(!all.contains("Clean"), "{all}");
+            assert!(all.contains("Nothing was checked"), "{all}");
+            assert!(all.contains("no components were checked"), "{all}");
+            assert!(all.contains("could not be looked up"), "{all}");
+            let warned = all.contains("No supported dependency files were found");
+            assert_eq!(warned, no_files, "{all}");
+        }
+    }
+    // One package that was looked up is enough.
+    let dir = tempdir().expect("tempdir");
+    write_tree(dir.path(), &gradle);
+    write_tree(dir.path(), &[("app/requirements.txt", b"flask==3.0.0\n")]);
+    let (_, stdout, _) = scan(&home, dir.path(), &[]);
+    assert!(stdout.contains("Clean"), "{stdout}");
+}
+
+#[test]
+fn archives_of_a_test_folder_that_is_a_project_are_left_out_too() {
+    let home = offline_home(&["pkg:pypi/flask@3.0.0", "pkg:pypi/pytest@8.0.0"]);
+    let dir = tempdir().expect("tempdir");
+    write_tree(
+        dir.path(),
+        &[
+            (
+                "package-lock.json",
+                br#"{"lockfileVersion":3,"packages":{}}"#,
+            ),
+            ("svc/requirements.txt", b"flask==3.0.0\n"),
+            ("tests/requirements.txt", b"pytest==8.0.0\n"),
+            ("tests/broken.jar", b"broken on purpose"),
+            ("tests/data/x.jar", b"broken on purpose"),
+        ],
+    );
+    let warning = "test data not read: tests/broken.jar, tests/data/x.jar.";
+    for extra in [&[][..], &["--no-workspace"]] {
+        let (code, stdout, stderr) = scan(&home, dir.path(), extra);
+        assert_eq!(code, Some(0), "{extra:?}: {stdout}{stderr}");
+        assert!(stdout.contains(warning), "{extra:?}: {stdout}");
+    }
+    // Asked for by name, the folder is read.
+    for (target, extra) in [
+        (dir.path().join("tests"), &[][..]),
+        (dir.path().to_path_buf(), &["--project", "tests"]),
+    ] {
+        let (code, stdout, _) = scan(&home, &target, extra);
+        assert_eq!(code, Some(2), "{stdout}");
+        assert!(stdout.contains("not read: broken.jar"), "{stdout}");
+    }
 }

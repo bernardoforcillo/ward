@@ -10,9 +10,9 @@ use serde_json::{Map, Value};
 use crate::models::{Completeness, Component, SbomEntity};
 use crate::sbom::cyclonedx::component_ref;
 use crate::sbom::native::util::{
-    VCS_URL_PROP, decode_sri_to_hex, make_library_component, make_skipped_component,
-    mark_private_registry, normalize_vcs_url, parse_author_entity, public_vcs_url, push_unique,
-    record_archive, without_userinfo,
+    Known, VCS_URL_PROP, decode_sri_to_hex, make_library_component, make_skipped_component,
+    mark_private_registry, normalize_vcs_url, parse_author_entity, public_vcs_url, record_archive,
+    without_userinfo,
 };
 use crate::sbom::native::{LockfileParser, ParsedLockfile, Roots};
 
@@ -45,7 +45,11 @@ fn is_npm_version(version: &str) -> bool {
 
 /// Component for a release on the npm registry. A name or version npm could not have published
 /// means this parser misread the lockfile, so it is reported as skipped rather than looked up.
-fn build_npm_component_with_hash(name: &str, version: &str, integrity: Option<&str>) -> Component {
+pub(super) fn build_npm_component_with_hash(
+    name: &str,
+    version: &str,
+    integrity: Option<&str>,
+) -> Component {
     let mut comp = if is_npm_name(name) && is_npm_version(version) {
         make_library_component(name, version, &format!("pkg:npm/{name}@{version}"))
     } else {
@@ -63,7 +67,7 @@ fn build_npm_component_with_hash(name: &str, version: &str, integrity: Option<&s
 }
 
 /// Split `name@spec` or `@scope/name@spec`.
-fn split_npm_spec(raw: &str) -> Option<(&str, &str)> {
+pub(super) fn split_npm_spec(raw: &str) -> Option<(&str, &str)> {
     let search_from = usize::from(raw.starts_with('@'));
     let at = raw[search_from..].find('@')? + search_from;
     if raw[..at].contains("://") {
@@ -320,9 +324,10 @@ fn parse_npm_packages(packages: &Map<String, Value>) -> ParsedLockfile {
     let mut components = Vec::with_capacity(entries.len());
     for (key, obj, mut comp) in entries {
         let id = component_ref(&comp);
+        let mut known = Known::default();
         for (name, _) in dependency_names(obj, &RUNTIME_DEPS) {
             match resolve_npm_dependency(&refs, key, name) {
-                Some(dep) => push_unique(&mut comp.dependencies, dep.to_string()),
+                Some(dep) => known.push(&mut comp.dependencies, dep.to_string()),
                 None => {
                     incomplete.insert(id.clone());
                 }
@@ -332,7 +337,7 @@ fn parse_npm_packages(packages: &Map<String, Value>) -> ParsedLockfile {
         let is_member = !key.contains("node_modules/");
         for (name, _) in dependency_names(obj, &PEER_DEPS) {
             if let Some(dep) = resolve_npm_dependency(&refs, key, name) {
-                push_unique(&mut comp.dependencies, dep.to_string());
+                known.push(&mut comp.dependencies, dep.to_string());
                 if is_member {
                     roots.add(Some(dep));
                 }
@@ -596,10 +601,11 @@ impl LockfileParser for YarnLockParser {
             if entry.has_peers {
                 incomplete.insert(id.clone());
             }
+            let mut known = Known::default();
             for (name, range) in &entry.dependencies {
                 match resolve(name, range) {
                     Some(Some(dep)) if *dep != id => {
-                        push_unique(&mut comp.dependencies, dep.clone());
+                        known.push(&mut comp.dependencies, dep.clone());
                     }
                     Some(_) => {}
                     None => {
@@ -1138,16 +1144,18 @@ fn pnpm_graph(lines: &PnpmLines, roots: &mut Roots) -> (Vec<Component>, BTreeSet
     };
 
     let mut incomplete = BTreeSet::new();
+    let mut known: HashMap<usize, Known> = HashMap::new();
     for (package, owner) in lines.packages.iter().zip(&owners) {
         let Some(at) = *owner else { continue };
         let id = component_ref(&components[at]);
         if package.unclear {
             incomplete.insert(id.clone());
         }
+        let known = known.entry(at).or_default();
         for (name, version) in &package.dependencies {
             match resolve(name, version) {
                 Some(Some(dep)) if dep != id => {
-                    push_unique(&mut components[at].dependencies, dep.to_string());
+                    known.push(&mut components[at].dependencies, dep.to_string());
                 }
                 Some(_) => {}
                 None => {
@@ -1339,12 +1347,13 @@ impl LockfileParser for BunLockParser {
         let mut components = Vec::with_capacity(entries.len());
         for (key, mut comp, info) in entries {
             let id = component_ref(&comp);
+            let mut known = Known::default();
             for (name, _) in info
                 .into_iter()
                 .flat_map(|info| dependency_names(info, &RUNTIME_DEPS))
             {
                 match resolve_bun_dependency(&refs, key, name) {
-                    Some(dep) => push_unique(&mut comp.dependencies, dep.clone()),
+                    Some(dep) => known.push(&mut comp.dependencies, dep.clone()),
                     None => {
                         incomplete.insert(id.clone());
                     }
@@ -1355,7 +1364,7 @@ impl LockfileParser for BunLockParser {
                 .flat_map(|info| dependency_names(info, &PEER_DEPS))
             {
                 if let Some(dep) = resolve_bun_dependency(&refs, key, name) {
-                    push_unique(&mut comp.dependencies, dep.clone());
+                    known.push(&mut comp.dependencies, dep.clone());
                 }
             }
             components.push(comp);

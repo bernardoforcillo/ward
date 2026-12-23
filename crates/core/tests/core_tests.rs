@@ -342,11 +342,14 @@ fn scan_pipeline_supports_custom_providers_and_enrichers() {
             let mut advisories = HashMap::new();
             advisories.insert(
                 "pkg:cargo/demo@1.0.0".to_string(),
-                vec![json!({
-                    "id": "RUSTSEC-2026-0001",
-                    "aliases": ["CVE-2026-9999"],
-                    "database_specific": { "severity": "HIGH" }
-                })],
+                vec![
+                    json!({
+                        "id": "RUSTSEC-2026-0001",
+                        "aliases": ["CVE-2026-9999"],
+                        "database_specific": { "severity": "HIGH" }
+                    })
+                    .into(),
+                ],
             );
             Ok(AdvisoryBatchResult {
                 advisories,
@@ -2298,6 +2301,12 @@ fn workspace_markdown_names_unread_rpm_packages() {
             target: "image".to_string(),
             scanned_at: Timestamp::now(),
             sbom: ward_core::models::SbomDocument {
+                components: vec![
+                    serde_json::from_value(serde_json::json!({
+                        "name": "a", "version": "1.0.0", "purl": "pkg:npm/a@1.0.0"
+                    }))
+                    .expect("component"),
+                ],
                 unread_rpm_databases: rpm.iter().map(ToString::to_string).collect(),
                 ..Default::default()
             },

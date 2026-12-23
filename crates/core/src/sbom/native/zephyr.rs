@@ -1,11 +1,11 @@
 //! Pure-Rust parsers for Zephyr RTOS `west.yml` manifests and `zephyr/module.yml` module descriptors.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
 use crate::models::Component;
 use crate::sbom::native::LockfileParser;
-use crate::sbom::native::util::{dep_placeholder, make_library_component, push_unique};
+use crate::sbom::native::util::{ImpliedEdges, Known, dep_placeholder, make_library_component};
 
 /// Parses Zephyr RTOS `west.yml` manifest projects (`name`, `revision`, and `import:` relationships).
 #[derive(Debug, Default, Clone, Copy)]
@@ -27,6 +27,13 @@ impl LockfileParser for ZephyrWestParser {
     }
 
     fn parse(&self, content: &str) -> Vec<Component> {
+        Self::read(content).0
+    }
+}
+
+impl ZephyrWestParser {
+    /// Components, and why some of their dependencies are left out, if they are.
+    pub(crate) fn read(content: &str) -> (Vec<Component>, Option<String>) {
         let mut projects: Vec<WestProject> = Vec::new();
         let mut current_name: Option<String> = None;
         let mut current_rev: Option<String> = None;
@@ -94,24 +101,22 @@ impl LockfileParser for ZephyrWestParser {
             .collect();
 
         // Projects with `import:` (typically `zephyr`) pull in sibling module projects in the manifest.
-        let all_refs: Vec<Option<String>> = components
+        let mut seen = HashSet::new();
+        let plain: Vec<String> = components
             .iter()
-            .map(|c| c.bom_ref.clone().or_else(|| c.purl.clone()))
+            .zip(&projects)
+            .filter(|(_, project)| !project.has_import)
+            .filter_map(|(c, _)| c.bom_ref.clone().or_else(|| c.purl.clone()))
+            .filter(|id| seen.insert(id.clone()))
             .collect();
-        for (idx, proj) in projects.iter().enumerate() {
-            if proj.has_import {
-                for (other_idx, other_ref) in all_refs.iter().enumerate() {
-                    if other_idx != idx
-                        && !projects[other_idx].has_import
-                        && let Some(r) = other_ref
-                    {
-                        push_unique(&mut components[idx].dependencies, r.clone());
-                    }
-                }
+        let mut edges = ImpliedEdges::default();
+        for (comp, project) in components.iter_mut().zip(&projects) {
+            if project.has_import {
+                edges.add(comp, plain.iter());
             }
         }
 
-        components
+        (components, edges.problem())
     }
 }
 
@@ -131,9 +136,20 @@ impl LockfileParser for ZephyrModuleParser {
     }
 
     fn parse(&self, content: &str) -> Vec<Component> {
+        Self::read(content).0
+    }
+}
+
+/// Most modules one descriptor may depend on; every version of the module gets all of them.
+const MAX_MODULE_DEPENDS: usize = 256;
+
+impl ZephyrModuleParser {
+    /// The module, and why some of its dependencies are left out, if they are.
+    pub(crate) fn read(content: &str) -> (Vec<Component>, Option<String>) {
         let mut name: Option<String> = None;
         let mut depends: Vec<String> = Vec::new();
         let mut in_depends = false;
+        let mut known = Known::default();
 
         for raw_line in content.lines() {
             let trimmed = raw_line.split('#').next().unwrap_or("").trim();
@@ -152,7 +168,7 @@ impl LockfileParser for ZephyrModuleParser {
                     for part in inline[1..inline.len() - 1].split(',') {
                         let dep = part.trim().trim_matches(['"', '\'']);
                         if !dep.is_empty() {
-                            push_unique(&mut depends, dep_placeholder("zephyr", dep));
+                            known.push(&mut depends, dep_placeholder("zephyr", dep));
                         }
                     }
                     in_depends = false;
@@ -165,7 +181,7 @@ impl LockfileParser for ZephyrModuleParser {
                     .trim()
                     .trim_matches(['"', '\'']);
                 if !dep.is_empty() {
-                    push_unique(&mut depends, dep_placeholder("zephyr", dep));
+                    known.push(&mut depends, dep_placeholder("zephyr", dep));
                 }
             } else if !raw_line.starts_with(' ') && trimmed.ends_with(':') {
                 in_depends = false;
@@ -173,13 +189,16 @@ impl LockfileParser for ZephyrModuleParser {
         }
 
         let Some(mod_name) = name else {
-            return Vec::new();
+            return (Vec::new(), None);
         };
         if depends.is_empty() {
-            return Vec::new();
+            return (Vec::new(), None);
         }
+        let problem = (depends.len() > MAX_MODULE_DEPENDS)
+            .then(|| format!("depends on more than {MAX_MODULE_DEPENDS} modules"));
+        depends.truncate(MAX_MODULE_DEPENDS);
         // Unversioned metadata stub folded into the matching versioned `west.yml` component.
-        vec![Component {
+        let module = Component {
             component_type: "library".to_string(),
             bom_ref: None,
             name: mod_name,
@@ -191,6 +210,7 @@ impl LockfileParser for ZephyrModuleParser {
             dependencies: depends,
             properties: BTreeMap::new(),
             skipped_reason: None,
-        }]
+        };
+        (vec![module], problem)
     }
 }

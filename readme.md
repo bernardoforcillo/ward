@@ -132,9 +132,9 @@ Source repository: [github.com/bernardoforcillo/ward](https://github.com/bernard
 | **Scan scope** | Docker-style context: `--dir`, `--exclude` / `.wardignore`, `--project` (see [Scope](#scope-context-exclusions-and-projects)) |
 | **Enrichment** | One `--enrich` list: `nvd`, `epss`, `euvd`, `licenses` (deps.dev), `hashes` (SHA-512 from registry archives) |
 | **Outputs** | Repeatable `-o` writes several files from one scan; `--bundle` writes a signed evidence bundle |
-| **Application ecosystems (25)** | Rust, JS/TS (npm/Yarn/pnpm/Bun), Python (pip/Poetry/uv), Go (+ `go.sum`), PHP, Java/Kotlin (Maven/Gradle), Ruby, .NET/NuGet, Dart/Flutter, Swift, Elixir, CocoaPods, R, Julia, Zig, Erlang, Crystal, Haskell, Perl, Terraform |
+| **Application ecosystems (25)** | Rust, JS/TS (npm/Yarn/pnpm/Bun/Deno), Python (pip/Poetry/uv/PDM/Pipenv), Go (+ `go.sum`), PHP, Java/Kotlin (Maven/Gradle), Ruby, .NET/NuGet, Dart/Flutter, Swift, Elixir, CocoaPods, R, Julia, Zig, Erlang, Crystal, Haskell, Perl, Terraform |
 | **C/C++ & Embedded / IoT (8)** | Conan, vcpkg, Arduino (`sketch.yaml`, `library.properties`), PlatformIO, ESP-IDF, Zephyr RTOS (`west.yml`), OpenWrt/Yocto (`opkg`) |
-| **OS & Container images** | `dpkg` (Debian/Ubuntu), `apk` (Alpine), `rpm` (see [RPM packages](#rpm-packages) for the distributions that are looked up), `opkg`, installed Python (`*.dist-info`) and npm (`node_modules`) packages, Docker `save` tarballs, OCI Image Layouts (with `.wh.` whiteouts), remote OCI Distribution Spec v2 registries |
+| **OS & Container images** | `dpkg` (Debian/Ubuntu), `apk` (Alpine), `rpm` (see [RPM packages](#rpm-packages) for the distributions that are looked up), `opkg`, installed Python (`*.dist-info`) and npm (`node_modules`) packages, Java archives, Docker `save` tarballs, OCI Image Layouts (with `.wh.` whiteouts), remote OCI Distribution Spec v2 registries |
 | **Compiled binaries** | Go `BuildInfo` (modules, `replace` directives, standard library; streamed so large binaries are covered) and Rust `cargo-auditable` (runtime crates only) |
 | **Caching** | Bundled WAL-mode SQLite cache (`~/.ward/cache.db`) with explicit `--allow-partial` gating |
 | **Runtime dependencies** | None (single executable; no Syft, no Docker daemon, no system SQLite or OpenSSL) |
@@ -315,6 +315,32 @@ Use the manual [S3 verification workflow](.github/workflows/check-s3.yml)
 with a test prefix and an OIDC role. The workflow retains its isolated check
 objects for inspection. Configure a lifecycle policy if they should expire.
 
+### Watch shipped releases
+
+A vulnerability can become exploited long after a release. The
+[release watch workflow](examples/ward-watch.yml) scans the stored SBOM of each release every day and
+fails when a finding is newly exploited compared with the baseline a person has assessed. It also fails
+when a release could not be checked completely. That includes components that were not looked up, until a
+person has accepted that gap in a file. The [setup](examples/README.md#watch-shipped-releases) uses only
+`ward scan`, `ward review` and `ward sbom diff`.
+
+### Draft for an exploited finding
+
+`ward draft CVE [REPORT]` writes a Markdown draft for a person to complete. Without a report it uses the
+latest stored check.
+
+```sh
+ward draft CVE-2021-44228 current.json > draft.md
+```
+
+It has what the report states: product, component, versions, advisory, listing in CISA KEV with its date,
+the ENISA EUVD flag, fixed releases and VEX status. It repeats the warnings of the scan, such as a failed
+EUVD lookup, because what they name may be missing. It also names the earliest saved check of the same
+target that has the finding. Everything Ward cannot know is marked `TO COMPLETE BY A PERSON`. The draft is
+not a report: a person decides whether and what to report, Ward sends it nowhere, and it states no
+deadlines. The exit code is 2 when the report has no finding about the CVE, or when saved checks could not
+be read. In the second case the draft is still written.
+
 ### Local MCP server
 
 Use the same Ward JSON report with your terminal or an MCP client.
@@ -484,10 +510,12 @@ ward review [CURRENT] [--baseline REPORT] [--json] [--github-output FILE]     (d
 ward set-baseline CHECK_ID|REPORT
 ward compare-checks BASELINE_ID CURRENT_ID
 ward history [--limit N]                   (1 to 50, default 10)
+ward draft CVE [REPORT]                    (Markdown draft for a person; default: latest stored check)
 ward mcp [CURRENT] [--baseline REPORT]     (read-only MCP server on stdio)
 ward sbom verify FILE [--public-key PUBLIC_KEY_PEM]
 ward bundle verify DIR [--public-key PUBLIC_KEY_PEM]
 ward sbom lint FILE [--profile {cra,bsi,ntia,cisa,certin,acn}]... [--strict]
+ward sbom diff OLD NEW [--format {table,json,markdown}]   (default: table)
 
 Global (every command): --quiet, --verbose
 ```
@@ -564,12 +592,23 @@ than silently writing another format.
   are all checked. A single described package of type `github`, `bitbucket`, `oci`, `docker` or
   `generic` is never looked up.
 - **Application lockfiles & manifests:** `Cargo.lock`, `package-lock.json`, `npm-shrinkwrap.json`,
-  `yarn.lock`, `pnpm-lock.yaml`, `bun.lock`, `requirements*.txt`, `poetry.lock`, `uv.lock`,
+  `yarn.lock`, `pnpm-lock.yaml`, `bun.lock`, `deno.lock`, `requirements*.txt`, `poetry.lock`, `uv.lock`,
+  `pdm.lock`, `Pipfile.lock`, `pylock.toml` (PEP 751, also `pylock.<name>.toml`),
   `go.mod` (+ `go.sum`), `composer.lock`, `pom.xml`, `gradle.lockfile`,
-  `Gemfile.lock`, `packages.lock.json`, `pubspec.lock`, `Package.resolved`,
+  `Gemfile.lock`, `packages.lock.json`, `.csproj`/`.fsproj`/`.vbproj` (direct packages only,
+  see [Known limitations](#known-limitations)), `pubspec.lock`, `Package.resolved`,
   `mix.lock`, `Podfile.lock`, `renv.lock`, `Manifest.toml` (Julia),
   `build.zig.zon`, `rebar.lock`, `shard.lock`, `cabal.project.freeze`,
   `cpanfile.snapshot`, `.terraform.lock.hcl`.
+- **Java archives:** `.jar`, `.war` and `.ear` files, as the scan target (`ward scan app.jar`), in
+  directories and in images, with the archives inside them (Spring Boot, WAR in EAR) up to three
+  levels deep. `META-INF/maven/**/pom.properties` gives the exact PURL; a shaded JAR with several of
+  them gives several components. An archive without one of its own is listed by file name without a
+  PURL, with the reason, and counts as not looked up: Ward does not guess its group. The property
+  `ward:archive_path` says where a component lies, e.g. `app.jar!/BOOT-INF/lib/x-1.0.jar`.
+- **.NET deployments:** `*.deps.json`, with the packages, their dependencies and the runtime of
+  self-contained applications. The file does not prove that the list is complete, so Ward does not
+  say it is.
 - **C/C++ & Embedded / IoT / Arduino:** `conan.lock`, `vcpkg.json`,
   `sketch.yaml`, `library.properties`, `platformio.ini`, `dependencies.lock`
   (ESP-IDF), `west.yml` (Zephyr RTOS), `opkg` (OpenWrt/Yocto).
@@ -579,6 +618,10 @@ than silently writing another format.
   Alpine images Ward looks up advisories by source package and distribution release,
   as OSV files them, and reports them on the installed binary package. The PURL
   records both, e.g. `pkg:deb/debian/libssl3@3.0.11-1?arch=amd64&distro=debian-12&upstream=openssl`.
+  Debian and Ubuntu packages get their licenses from `/usr/share/doc/<package>/copyright` when the file
+  is in the machine-readable format 1.0. Only the licenses stated for files count, and a choice such as
+  `Expat or GPL-3+` stays a choice. Names without an SPDX identifier are kept in the property
+  `ward:debian:unmapped_licenses`, with `unnamed` for files without a stated license.
 - **Compiled binaries:**
   - *Go* (1.18+ inline `BuildInfo`): module dependencies, with `replace` directives
     resolved to the module that was actually compiled in, `(devel)` modules kept
@@ -589,19 +632,20 @@ than silently writing another format.
 - **Container images:** Docker `save` tarballs (`.tar`/`.tar.gz`), OCI Image
   Layouts (`oci-layout` + `index.json`), and remote OCI Distribution Spec v2
   registries. Layers may be uncompressed, gzip or zstd, and contribute OS packages,
-  lockfiles, binaries, and installed Python (`*.dist-info/METADATA`) and npm
-  (`node_modules/**/package.json`) packages. Manifests and layers are checked against
-  their SHA-256/SHA-512 digests, and `docker save` layers against the image config. A
+  lockfiles, binaries, Java archives, `*.deps.json` files, and installed Python
+  (`*.dist-info/METADATA`) and npm (`node_modules/**/package.json`) packages. Manifests and layers
+  are checked against their SHA-256/SHA-512 digests, and `docker save` layers against the image config. A
   layer that is missing, corrupt, in an unsupported format or altered stops the scan
-  with exit code 2. A damaged lockfile, package database or
+  with exit code 2. A damaged lockfile, Java archive, package database or
   metadata file of an installed npm or Python package inside a layer is reported as not
   read and makes the scan incomplete (exit code 2), as in a directory scan. Other damaged
   files inside third-party packages (`node_modules`, `site-packages`, the Cargo and Go
   module caches) or test data only give a warning, and lockfiles Ward skips there are named
-  in a warning. Hard links inside a layer are followed. In a multi-platform index Ward scans
-  `linux/amd64`, then any other Linux platform, then the first image, and a warning names
-  the scanned platform and counts the others. In an OCI layout, images whose manifest is
-  present are preferred and the missing platforms are named. A directory holding both an OCI layout and lockfiles reports both.
+  in a warning. A Java archive there that exceeds a [limit](#known-limitations) counts as not read. Hard
+  links inside a layer are followed. In a multi-platform index Ward scans `linux/amd64`, then any other
+  Linux platform, then the first image, and a warning names the scanned platform and counts the others.
+  In an OCI layout, images whose manifest is present are preferred and the missing platforms are named. A
+  directory holding both an OCI layout and lockfiles reports both.
 
 ### RPM packages
 
@@ -661,10 +705,25 @@ not mean that these packages have no known vulnerabilities.
 
 - **RPM packages** of several distributions are not checked for vulnerabilities, or only in part. See
   [RPM packages](#rpm-packages).
-- **Manifests without a lockfile** (`package.json`, `pyproject.toml`, `*.csproj` and similar) and
-  lockfiles in other formats (`Pipfile.lock`, `pdm.lock`, `deno.lock`, the binary `bun.lockb` and
-  similar) are not resolved. Ward names them in a warning and does not change the exit code. In container
+- **Manifests without a lockfile** (`package.json`, `pyproject.toml` and similar) and
+  lockfiles in other formats (`pixi.lock`, the binary `bun.lockb` and similar) are not resolved. Ward
+  names them in a warning and does not change the exit code. In container
   images only the unsupported lockfiles are named, not manifests without a lockfile.
+- **.NET projects without `packages.lock.json`**: Ward reads the direct packages from `.csproj`, `.fsproj`
+  and `.vbproj` files, with `Directory.Packages.props`, `Directory.Build.props`, `Directory.Build.targets`
+  and the files they import inside the scanned directory. NuGet treats a version there as a minimum, so
+  the restored version can be higher. Only exact versions are looked up. Ranges, floating versions and
+  properties Ward cannot resolve are listed as skipped, with the reason. Conditions are not evaluated: when
+  package entries give several exact versions, all are listed, and a version from a property that is set
+  under a condition is skipped. The packages that the direct ones bring with them are
+  unknown, and a warning says so. For the full list, set `RestorePackagesWithLockFile` to `true` and commit
+  `packages.lock.json`. A project whose files hold more than 50,000 properties, packages and versions is
+  reported as not read, and so is every further project when the .NET project files of a scan name more
+  than 500,000 packages or take too much work or memory. Project files in container images are not read.
+- **`deno.lock`**: npm packages are looked up. JSR packages and modules loaded from a URL are listed
+  without a PURL and are not looked up.
+- **`Pipfile.lock`** records no dependencies between packages and does not say which hash belongs to which
+  file, so a package has a hash in the SBOM only when a single one is listed.
 - **Truncated YAML and plain-text lockfiles** cannot always be told apart from complete ones.
 - **Symbolic links** are not followed.
 - **`dpkg` and `apk` packages of an unknown release** (Debian sid, Alpine edge, other distributions,
@@ -673,10 +732,24 @@ not mean that these packages have no known vulnerabilities.
 - **Image limits:** an image may hold up to 64 GiB of decompressed data, 5 million files
   and 1 GiB of package metadata, with lockfiles up to 64 MiB and RPM databases up to 256 MiB
   each. Larger images fail with exit code 2 instead of being scanned partially.
+- **Java archives:** in a directory, archives in build caches (`.m2`, `.gradle`, `.ivy2`, `.cache`) and
+  test folders (`test`, `tests`, `testdata`, `fixtures` and similar) are not read, and a warning names
+  them. Name such a folder as the target to read it, or select it alone with `--project` if it is a project
+  of its own. Build output folders such as `target`, `build` and `dist` are skipped as for every other
+  file, without a warning: scan the built archive itself, e.g. `ward scan target/app.jar`. Images are read everywhere.
+  Archives nested deeper than three levels, over 512 MiB inside an image or another archive or over
+  4 GiB on disk, and archives that exceed the limits for data (16 GiB for all archives of an image or
+  project, compressed or unpacked, whichever is larger) or time (120 seconds each, 300 seconds for all
+  archives of a scan) are reported as not read (exit code 2). `.aar`, `.rar`, `.hpi` and `.zip` files,
+  classes unpacked without their archive, and licenses inside archives are not read. The wrapper archives
+  of Gradle and Maven are listed, but do not count as dependency files.
+- **Debian licenses** describe the source package, not only the installed files. Documentation folders
+  that are symbolic links are not followed, so the license stays unknown. When the licenses of
+  all packages need more than 64 MiB of memory, the rest is reported as not read (exit code 2).
 - **Image archives:** only one image of a `docker save` archive (the first) or of an OCI
   layout, and only one platform of a multi-platform image, is scanned; Ward warns when there are others. An OCI layout packed in a tar without a Docker `manifest.json` must be extracted first.
 - **Scope:** after a single `--project` selection anchored `--exclude` patterns are relative to
-  that project's folder.
+  that project's folder, and shared files outside it (`-r ../base.txt`, imported `.props`) are not read.
 - **GitHub Action:** the Action image is Linux x86_64 only.
 - **Vendored or statically linked C/C++ libraries** inside binaries are not detected.
 - **Go binaries built before Go 1.18** are only read when under 32 MiB; **Rust
@@ -687,14 +760,15 @@ not mean that these packages have no known vulnerabilities.
   OSV matches them, but other tools may expect `%40scope`.
 - Some dependencies cannot be matched to a published release from the file alone: versions
   managed by a parent POM/BOM, unresolvable `${property}` values, Maven version ranges,
-  requirements without an exact `==` pin, and requirements installed from a path or URL.
+  requirements without an exact `==` pin, requirements installed from a path or URL, and Java
+  archives without a `pom.properties`.
   They stay in the SBOM without a PURL, with the reason recorded, and are skipped for
   vulnerability lookup, so they show up as gaps rather than as clean results. They do not
   fail the scan by themselves.
 - **Local and Git packages** (workspace members, path and Git dependencies in `Cargo.lock`,
-  `package-lock.json`, `pnpm-lock.yaml`, `bun.lock`, `uv.lock`, `poetry.lock` and
-  `Gemfile.lock`) are listed the same way. Advisories for a registry package with the same
-  name would not describe them, so check forks of published packages separately. Workspace
+  `package-lock.json`, `pnpm-lock.yaml`, `bun.lock`, `deno.lock`, `uv.lock`, `poetry.lock`,
+  `pdm.lock`, `Pipfile.lock`, `pylock.toml` and `Gemfile.lock`) are listed the same way. Advisories
+  for a registry package with the same name would not describe them, so check forks of published packages separately. Workspace
   members in `yarn.lock` and `bun.lock` are left out. Workspace members and path packages are code
   of the scanned project, so they are not counted as skipped; this includes a vendored copy of a
   published package that is used as a path dependency, so check such copies separately. Git, URL,
@@ -735,7 +809,7 @@ do not show which packages the product or a component needs. A missing PURL is o
 `bsi` profile.
 
 Ward records the **generation context** as a CycloneDX `metadata.lifecycles` phase:
-`pre-build` for lockfile and directory scans, `post-build` for container images.
+`pre-build` for lockfile and directory scans, `post-build` for container images and for a Java archive as the scan target.
 
 Not covered because Ward has no field for them: producer country (ACN). Of the 21 CERT-In data
 fields, `certin` scores the 9 listed above; vulnerabilities are delivered in the VEX documents, not
@@ -758,8 +832,8 @@ cached for 14 days; an unreachable API leaves licenses unknown and adds a warnin
 `--license-deny GPL-*,AGPL-3.0-only` exits 1 when a component's license is on the list. Ids are
 compared case-insensitively, a trailing `*` matches a prefix, and `+` suffixes are ignored. For an
 SPDX expression, every `OR` alternative must contain a denied license (a permissive alternative
-keeps the component allowed), one denied term in an `AND` denies it, and a `WITH` exception does
-not lift the denial. Unknown or empty licenses are never denied, so combine the flag with
+keeps the component allowed), one denied term in an `AND` denies it, parentheses are respected, and a
+`WITH` exception does not lift the denial. Unknown or empty licenses are never denied, so combine the flag with
 `--enrich licenses` for useful coverage. This is a policy gate, not legal advice.
 
 ### SHA-512 hashes (`--enrich hashes`)
@@ -851,6 +925,30 @@ most lockfiles carry only SHA-256 or weaker hashes, or, for Go and NuGet, none o
 file, and Ward does not download packages to compute SHA-512 unless `--enrich hashes` is used.
 
 License strings in a file are checked as they stand: `MIT/Apache-2.0` is not an SPDX expression.
+
+### Comparing two SBOMs
+
+`ward sbom diff OLD NEW` lists the packages that were added, removed or changed between two CycloneDX,
+SPDX 2.3 or SPDX 3.0.1 JSON files, also when the two have different formats. Use `--format markdown` for
+release notes and `--format json` for scripts.
+
+```sh
+ward sbom diff release-1.3.cdx.json release-1.4.cdx.json --format markdown
+```
+
+Packages are matched by package URL without version (and with the `arch`, `classifier`, `platform` and
+`type` qualifiers), or by CycloneDX group and name when they have no package URL. SPDX has no field for
+the group, so such a package can be listed as removed and added when the two files have different formats.
+The version in the package URL counts, because vulnerability lookups use it. When the version field states
+another one, the output shows both. A change is another version, license or supplier name, or another hash
+for the same version. The order of licenses, also within a license expression, is no change. When several
+versions of a package differ, they are listed together, because the files do not say which one replaced
+which. Dependencies, other package URL qualifiers and other fields are not compared. The output counts the
+packages without a common hash algorithm, for which nothing shows whether the content is the same.
+
+The exit code is 0 whether or not the files differ, and 2 when a file or a component entry in it cannot be
+read, such as one with neither a name nor a package URL. An SBOM lists what its generator found: a package
+that only one file lists was not necessarily missing from the other product.
 
 ## VEX and signatures
 
