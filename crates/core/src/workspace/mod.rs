@@ -14,6 +14,7 @@ use crate::models::{
     Completeness, Component, FailOn, SbomDocument, SbomMetadata, SbomTool, ScanResult, UnreadInput,
     VulnMatch,
 };
+use crate::sbom::native::dotnet::DEVELOPMENT_PROP;
 use crate::sbom::native::util::{Known, merge_lifecycle};
 use crate::sbom::native::{detect_root_project_metadata, mark_roots_incomplete};
 
@@ -181,7 +182,8 @@ impl WorkspaceScanResult {
 
         for project in &self.projects {
             for comp in &project.result.sbom.components {
-                let key = comp.purl.clone().unwrap_or_else(|| {
+                let key = comp.purl.clone().or_else(|| comp.bom_ref.clone());
+                let key = key.unwrap_or_else(|| {
                     format!(
                         "{}@{}",
                         comp.name,
@@ -196,6 +198,9 @@ impl WorkspaceScanResult {
                     Entry::Occupied(slot) => {
                         let at = *slot.get();
                         merge_lifecycle(&mut components[at], comp);
+                        if !comp.properties.contains_key(DEVELOPMENT_PROP) {
+                            components[at].properties.remove(DEVELOPMENT_PROP);
+                        }
                         let known = known.entry(at).or_default();
                         for dep in &comp.dependencies {
                             known.push(&mut components[at].dependencies, dep.clone());
@@ -310,9 +315,8 @@ pub fn folder_name(root: &str) -> String {
 mod tests {
     use super::*;
 
-    #[test]
-    fn merged_sbom_keeps_unread_rpm_databases_and_calls_no_list_complete() {
-        let project = |path: &str, sbom: SbomDocument| ProjectScanResult {
+    fn project(path: &str, sbom: SbomDocument) -> ProjectScanResult {
+        ProjectScanResult {
             name: path.to_string(),
             relative_path: path.to_string(),
             ecosystems: Vec::new(),
@@ -327,7 +331,59 @@ mod tests {
                 warnings: Vec::new(),
                 kev_catalog: None,
             },
+        }
+    }
+
+    fn merge(projects: Vec<ProjectScanResult>) -> SbomDocument {
+        let result = WorkspaceScanResult {
+            root: ".".to_string(),
+            scanned_at: Timestamp::UNIX_EPOCH,
+            summary: WorkspaceSummary {
+                project_count: 2,
+                ecosystems: Vec::new(),
+                total_components: 1,
+                total_matches: 0,
+                total_kev_hits: 0,
+                total_unverified: 0,
+            },
+            projects,
+            warnings: Vec::new(),
+            unread_inputs: Vec::new(),
         };
+        result.merged_sbom()
+    }
+
+    #[test]
+    fn merged_sbom_joins_only_the_same_package() {
+        let file = |components: serde_json::Value| SbomDocument {
+            components: serde_json::from_value(components).expect("components"),
+            ..SbomDocument::default()
+        };
+        let merged = merge(vec![
+            project(
+                "ios",
+                file(serde_json::json!([
+                    {"name": "share", "version": "1.0", "bom_ref": "cocoapods:share@1.0"},
+                    {"name": "x", "version": "1", "purl": "pkg:nuget/x@1",
+                     "properties": {DEVELOPMENT_PROP: "true"}}
+                ])),
+            ),
+            project(
+                "app",
+                file(serde_json::json!([
+                    {"name": "share", "version": "1.0", "bom_ref": "pub:share@1.0"},
+                    {"name": "x", "version": "1", "purl": "pkg:nuget/x@1"}
+                ])),
+            ),
+        ]);
+        let names: Vec<&str> = merged.components.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["share", "x", "share"]);
+        // One project needs it at runtime.
+        assert!(merged.components[1].properties.is_empty());
+    }
+
+    #[test]
+    fn merged_sbom_keeps_unread_rpm_databases_and_calls_no_list_complete() {
         let component: Component = serde_json::from_value(serde_json::json!({
             "name": "a", "version": "1.0.0", "purl": "pkg:npm/a@1.0.0"
         }))
@@ -356,22 +412,7 @@ mod tests {
                 Completeness::Incomplete,
             ),
         ] {
-            let merged = WorkspaceScanResult {
-                root: ".".to_string(),
-                scanned_at: Timestamp::UNIX_EPOCH,
-                summary: WorkspaceSummary {
-                    project_count: 2,
-                    ecosystems: Vec::new(),
-                    total_components: 1,
-                    total_matches: 0,
-                    total_kev_hits: 0,
-                    total_unverified: 0,
-                },
-                projects: vec![project(".", app.clone()), project("images", other)],
-                warnings: Vec::new(),
-                unread_inputs: Vec::new(),
-            }
-            .merged_sbom();
+            let merged = merge(vec![project(".", app.clone()), project("images", other)]);
             assert_eq!(merged.unread_rpm_databases, databases);
             assert_eq!(merged.root_completeness, Some(expected));
         }

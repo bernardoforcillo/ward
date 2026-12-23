@@ -32,6 +32,11 @@ All notable changes to this project will be documented here.
   central package management (`Directory.Packages.props`). Only exact versions are looked up; ranges,
   floating versions and unresolved properties are listed with the reason. Warnings say that the packages
   they depend on are unknown, and when an imported file was not read.
+- `packages.config` of NuGet is read. Packages only needed for development have the property
+  `nuget:developmentDependency`. A file that can also be one of Chocolatey is listed without PURLs.
+- `pom.xml` files take properties and managed versions from their parent POMs inside the scanned directory.
+- `mix.lock` and `Podfile.lock` give the dependencies between packages, and `Podfile.lock` the direct ones.
+- Dependencies in `vcpkg.json` without an exact version, and those of features, are listed as not looked up.
 - `-r` includes in requirements files are followed when they stay inside the scanned directory.
 - Container layers compressed with zstd are scanned.
 - Warnings when an archive, OCI layout or multi-platform image holds several images and only one is
@@ -109,6 +114,17 @@ All notable changes to this project will be documented here.
   `ward:distribution:package`, when the file and its digest are in the package database.
 - Known malicious packages are named with version and advisory in the table header, the summary and the
   `--fail-on` failure line, and counted in Markdown.
+- Images: Go and `cargo-auditable` executables are found by content in every folder, not only in `bin`
+  folders. Files over 32 MiB are also searched for `cargo-auditable` data and the module info of Go versions
+  before 1.18.
+- Images of Wolfi and Chainguard: packages have `pkg:apk/wolfi/` and `pkg:apk/chainguard/` PURLs and are
+  looked up by their own name and that of their source package.
+- The main module of a Go binary is listed, and names the product when the binary is the scan target. Images
+  also list the `package.json` of the application itself. Without a known release they have no PURL. In
+  images, `ward:binary_path` names the files of a main module.
+- Images: installed Composer packages are read from `vendor/composer/installed.json`.
+- `--license-deny` understands the license names that Fedora and Red Hat used before SPDX, as written and as
+  SPDX, and a warning counts the declared licenses it cannot read.
 
 ### Changed
 - `Wrote ...` messages of `--output` are printed on `stderr` instead of `stdout`.
@@ -240,6 +256,24 @@ All notable changes to this project will be documented here.
   `merged_advisories`, `severity_source`, `cvss_v2`, `euvd_exploited_since`, `score_lookup_failed` and
   `score_missing`, `CveStatus` has `euvd_exploited_since`, and `AdvisoryProvider` has `rate_unscored` with a
   default.
+- `pubspec.lock`, `Podfile.lock` and `mix.lock`: packages from Git, a path, an SDK, a podspec file or a
+  private repository are listed with the reason and no longer with the PURL of a public package of the same
+  name. `version>=` in `vcpkg.json` is no longer shown as the installed version. Modules of the same Maven
+  project, which are the POMs connected by `<parent>` or `<modules>`, also of a profile, have no PURL when
+  the project is scanned from its root. A
+  comparison with an older baseline shows these packages, and renamed Hex and Swift packages, as changed once.
+- Images: entries of npm, pnpm, Yarn and Composer lockfiles that are found nowhere in the image are left out
+  when the record of the package manager shows that the lockfile was installed next to it. When that is not
+  certain, as always for Bun, they stay, with the property `ward:installed`. Warnings name the lockfiles.
+  Scans of such images can report fewer findings.
+- Images: packages that the `pnpm` linker of Yarn installed in `node_modules/.store` are listed.
+- Lockfiles that an installed npm, Python or Composer package brings along are not read as if their packages
+  were installed. A warning names them.
+- RPM packages: old Fedora license names are given as SPDX when they are certain, with the original text in
+  `ward:rpm:license`, which SPDX files keep in a comment. A `--license-deny` list can now match packages that
+  passed before.
+- Executables over 2 GiB, with `cargo-auditable` data over 4 MiB, or with far more compressed data than real
+  ones have are reported as not read (exit code 2) instead of being ignored or taking minutes.
 
 ### Fixed
 - `ward scan . | head` and other commands panicked with exit code 101 when the reader closed the pipe. Ward
@@ -369,6 +403,20 @@ All notable changes to this project will be documented here.
   on a full disk. They now exit with 2, like the other formats. A closed pipe still keeps the exit code.
 - Deprecation messages in `pnpm-lock.yaml` with escapes that JSON does not know, such as `\xNN`, `\_`, `\e` or an
   escaped line break, were shown undecoded.
+- Swift packages were never checked: OSV refused their PURL. It now contains the repository, e.g.
+  `pkg:swift/github.com/vapor/vapor@4.84.1`.
+- One package URL that OSV refuses (HTTP 400) no longer leaves the up to 99 other packages of the same
+  request unverified. A warning names the refused one.
+- Packages in `mix.lock` whose name on Hex differs from the application (`chatterbox` is `ts_chatterbox`) were
+  looked up under the wrong name. A damaged `mix.lock` is reported as not read.
+- `pom.xml`: the `<properties>` of a developer or plugin hid those of the project.
+- The SBOM of a whole workspace no longer joins packages without a PURL from different ecosystems that have
+  the same name and version.
+- Packages of Wolfi and Chainguard images were taken for Alpine packages, so none of their advisories were
+  found.
+- A finding no longer shows the version of a Go commit as a fix when another advisory names a release.
+- CycloneDX: license text that is not a valid SPDX expression, such as `LGPLv2+ and GPLv3+`, is written as a
+  license name instead of an invalid `expression`.
 
 ### Security
 - Control characters are removed from the deprecation messages of lockfiles before they are recorded.

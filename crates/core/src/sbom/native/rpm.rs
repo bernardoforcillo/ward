@@ -17,6 +17,7 @@ use rusqlite::limits::Limit;
 use rusqlite::{Connection, ErrorCode};
 
 use crate::models::{Component, SbomEntity};
+use crate::sbom::fedora_license;
 use crate::sbom::native::LockfileParser;
 use crate::sbom::native::os_packages::{
     RawOsStanza, detect_os_distro, os_release_value, resolve_os_stanzas,
@@ -705,6 +706,9 @@ fn distribution(os_release: &str) -> Option<(String, String)> {
     Some((namespace, distro))
 }
 
+/// Property with the license as an RPM package states it, when Ward gives it as an SPDX expression.
+pub(crate) const LICENSE_PROP: &str = "ward:rpm:license";
+
 /// The packages as components, and why their dependencies are left out, if they are.
 fn components(packages: &Packages, os_release: Option<&str>) -> (Vec<Component>, Option<String>) {
     let packages = &packages.list;
@@ -728,6 +732,7 @@ fn components(packages: &Packages, os_release: Option<&str>) -> (Vec<Component>,
         .filter(|p| !p.is_key())
         .map(|p| {
             let purl = rpm_purl(p, distribution.as_ref(), &source_epochs);
+            let spdx = p.license.as_deref().and_then(fedora_license::to_spdx);
             RawOsStanza {
                 component: Component {
                     component_type: "library".to_string(),
@@ -743,10 +748,14 @@ fn components(packages: &Packages, os_release: Option<&str>) -> (Vec<Component>,
                         email: None,
                         url: None,
                     }),
-                    licenses: p.license.clone().into_iter().collect(),
+                    licenses: spdx.clone().or(p.license.clone()).into_iter().collect(),
                     hashes: BTreeMap::new(),
                     dependencies: Vec::new(),
-                    properties: BTreeMap::new(),
+                    properties: spdx
+                        .and(p.license.clone())
+                        .map(|stated| (LICENSE_PROP.to_string(), stated))
+                        .into_iter()
+                        .collect(),
                 },
                 depends: p.requires.clone(),
                 provides: p.provides.clone(),
@@ -1076,7 +1085,8 @@ pub(crate) mod tests {
                 ]
             );
             assert_eq!(found[0].version.as_deref(), Some("3.0.7-27.el9"));
-            assert_eq!(found[0].licenses, ["ASL 2.0"]);
+            assert_eq!(found[0].licenses, ["Apache-2.0"]);
+            assert_eq!(found[0].properties["ward:rpm:license"], "ASL 2.0");
             let supplier = found[0].supplier.as_ref().map(|s| s.name.as_str());
             assert_eq!(supplier, Some("Rocky Enterprise Software Foundation"));
             assert_eq!(Some(&found[0].dependencies[0]), found[1].purl.as_ref());

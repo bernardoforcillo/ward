@@ -14,8 +14,10 @@ use crate::kev::extract_cves;
 use crate::matcher::rate_from_cves;
 use crate::models::VulnMatch;
 use crate::providers::match_cves;
+use crate::sbom::native::coverage::list_files;
 use crate::sbom::purl::{
-    OsSourcePackage, is_os_package_without_release, os_source_package, percent_decode, rpm_lookups,
+    OsSourcePackage, is_os_package_without_release, os_source_package, percent_decode,
+    rolling_source, rpm_lookups,
 };
 
 /// OSV batch query endpoint.
@@ -267,8 +269,9 @@ struct ChunkOutcome<'a> {
 }
 
 /// Build the OSV queries for `purl`: by source package and release for OS packages, else by PURL.
-/// Some RPM distributions need a second one for the name of the binary package, and Go modules with an
-/// upper-case letter one for the name as it is written.
+/// Some RPM distributions need a second one for the name of the binary package, Wolfi and Chainguard
+/// for that of the source package, Go modules with an upper-case letter one for the name as it is
+/// written, and Swift packages on GitHub with one a query in lower case.
 ///
 /// The query depends on the PURL alone, so the PURL (with its `distro` and `upstream` qualifiers)
 /// is also a sufficient cache key.
@@ -277,7 +280,8 @@ fn osv_queries(purl: &str) -> Vec<Value> {
     packages.extend(os_source_package(purl));
     if packages.is_empty() {
         let mut queries = vec![json!({ "package": { "purl": purl } })];
-        queries.extend(go_query(purl));
+        queries.extend(rolling_source(purl).map(|source| json!({ "package": { "purl": source } })));
+        queries.extend(go_query(purl).or_else(|| swift_query(purl)));
         return queries;
     }
     let query = |source: OsSourcePackage| {
@@ -309,20 +313,100 @@ fn go_query(purl: &str) -> Option<Value> {
     Some(query)
 }
 
+/// The query in lower case for a Swift package on GitHub that has an upper-case letter in its name.
+///
+/// GitHub ignores the case of a repository, so projects spell it as they like. OSV does not, and most of
+/// its records have it in lower case.
+fn swift_query(purl: &str) -> Option<Value> {
+    let (name, version) = purl.split_once('@')?;
+    let is_other =
+        name.starts_with("pkg:swift/github.com/") && name.bytes().any(|b| b.is_ascii_uppercase());
+    let purl = format!("{}@{version}", name.to_ascii_lowercase());
+    is_other.then(|| json!({ "package": { "purl": purl } }))
+}
+
+/// Why a `querybatch` request has no answer.
+#[derive(Debug, Clone)]
+struct QueryError {
+    reason: String,
+    /// OSV refuses the request as it is (HTTP 400), which one query in it is enough for.
+    is_rejected: bool,
+}
+
+impl From<String> for QueryError {
+    fn from(reason: String) -> Self {
+        Self {
+            reason,
+            is_rejected: false,
+        }
+    }
+}
+
+type Answer = std::result::Result<Value, QueryError>;
+
 /// Send one `querybatch` request and return its JSON body, or a description of the failure.
-fn post_querybatch(agent: &ureq::Agent, payload: &Value) -> std::result::Result<Value, String> {
-    http::with_retry(|| agent.post(OSV_QUERYBATCH).send_json(payload))
-        .map_err(|err| format!("request failed: {err}"))?
-        .body_mut()
-        .read_json()
-        .map_err(|err| format!("returned unreadable JSON: {err}"))
+fn post_querybatch(agent: &ureq::Agent, payload: &Value) -> Answer {
+    let mut answer =
+        http::with_retry(|| agent.post(OSV_QUERYBATCH).send_json(payload)).map_err(|err| {
+            QueryError {
+                reason: format!("request failed: {err}"),
+                is_rejected: matches!(err, ureq::Error::StatusCode(400)),
+            }
+        })?;
+    let body = answer.body_mut().read_json();
+    body.map_err(|err| format!("returned unreadable JSON: {err}").into())
+}
+
+/// Most requests of one chunk that OSV may refuse before the rest is given up. Finding one invalid
+/// query among 100 takes 8.
+const MAX_REJECTED: usize = 60;
+
+/// The result of each query, where there is one.
+type Results = Vec<Option<Value>>;
+
+/// Ask for the results of `queries`. A request that OSV refuses is sent again in halves, so that only
+/// the queries it cannot answer stay without a result. Also returns the last failure, and how many
+/// queries were refused on their own.
+fn ask(queries: &[&Value], post: impl Fn(&Value) -> Answer) -> (Results, Option<String>, usize) {
+    let mut results: Results = vec![None; queries.len()];
+    let (mut failure, mut refused, mut attempts) = (None, 0, 0);
+    let mut parts = vec![(0, queries.len())];
+    while let Some((start, end)) = parts.pop() {
+        let part = start..end;
+        let answer = post(&json!({ "queries": queries[part.clone()] })).and_then(|mut body| {
+            match body.get_mut("results").map(Value::take) {
+                Some(Value::Array(list)) => Ok(list),
+                _ => Err(QueryError::from(
+                    "response has no 'results' array".to_string(),
+                )),
+            }
+        });
+        match answer {
+            Ok(list) => {
+                for (slot, result) in results[part].iter_mut().zip(list) {
+                    *slot = Some(result);
+                }
+            }
+            Err(error) if error.is_rejected && part.len() == 1 => {
+                refused += 1;
+                attempts += 1;
+            }
+            Err(error) if error.is_rejected && attempts < MAX_REJECTED => {
+                attempts += 1;
+                let middle = start + part.len() / 2;
+                parts.extend([(middle, end), (start, middle)]);
+            }
+            Err(error) => {
+                failure = Some(error.reason);
+                break;
+            }
+        }
+    }
+    (results, failure, refused)
 }
 
 /// Query one chunk, following `next_page_token` until every advisory list is complete.
-fn query_chunk<'a>(
-    chunk: &[&'a String],
-    post: impl Fn(&Value) -> std::result::Result<Value, String>,
-) -> ChunkOutcome<'a> {
+fn query_chunk<'a>(chunk: &[&'a String], post: impl Fn(&Value) -> Answer) -> ChunkOutcome<'a> {
     let mut out = ChunkOutcome::default();
     let mut found: Vec<Vec<Value>> = vec![Vec::new(); chunk.len()];
     let mut pending: Vec<(usize, Value)> = chunk
@@ -337,27 +421,29 @@ fn query_chunk<'a>(
             break;
         }
         let queries: Vec<&Value> = pending.iter().map(|(_, query)| query).collect();
-        let answer = post(&json!({ "queries": queries })).and_then(|mut body| {
-            match body.get_mut("results").map(Value::take) {
-                Some(Value::Array(results)) => Ok(results),
-                _ => Err("response has no 'results' array".to_string()),
-            }
-        });
-        let results = match answer {
-            Ok(results) => results,
-            Err(reason) => {
-                out.warnings.push(format!(
-                    "OSV querybatch {reason} ({} component(s) affected).",
-                    pending.len()
-                ));
-                break;
-            }
-        };
-
-        let mut results = results.into_iter();
+        let (results, failure, refused) = ask(&queries, &post);
+        let unanswered: BTreeSet<usize> = pending
+            .iter()
+            .zip(&results)
+            .filter(|(_, result)| result.is_none())
+            .map(|((idx, _), _)| *idx)
+            .collect();
+        if let Some(reason) = failure {
+            out.warnings.push(format!(
+                "OSV querybatch {reason} ({} component(s) affected).",
+                unanswered.len()
+            ));
+        } else if refused > 0 {
+            let refused: Vec<String> = unanswered.iter().map(|idx| chunk[*idx].clone()).collect();
+            out.warnings.push(format!(
+                "OSV does not accept the package URL of {} component(s), which were not checked: {}.",
+                refused.len(),
+                list_files(&refused)
+            ));
+        }
         let mut next = Vec::new();
-        for (idx, mut query) in std::mem::take(&mut pending) {
-            let Some(Value::Object(mut item)) = results.next() else {
+        for ((idx, mut query), result) in std::mem::take(&mut pending).into_iter().zip(results) {
+            let Some(Value::Object(mut item)) = result else {
                 incomplete.insert(idx);
                 continue;
             };
@@ -381,7 +467,7 @@ fn query_chunk<'a>(
         pending = next;
     }
 
-    // What is still pending ran into an error or the page limit.
+    // What is still pending ran into the page limit.
     incomplete.extend(pending.into_iter().map(|(idx, _)| idx));
     if !incomplete.is_empty() && out.warnings.is_empty() {
         out.warnings.push(format!(
@@ -416,7 +502,7 @@ pub fn query_batch(purls: &[String], cache: &Cache) -> Result<OsvBatchResult> {
 fn query_batch_with(
     purls: &[String],
     cache: &Cache,
-    post: impl Fn(&Value) -> std::result::Result<Value, String> + Sync,
+    post: impl Fn(&Value) -> Answer + Sync,
     fetch: impl FnOnce(&[String]) -> Vec<Option<Value>>,
 ) -> Result<OsvBatchResult> {
     let mut found = Advisories::default();
@@ -674,7 +760,7 @@ mod tests {
             if payload["queries"][0]["page_token"].is_null() {
                 Ok(first_page())
             } else {
-                Err("request failed: http status: 503".to_string())
+                Err("request failed: http status: 503".to_string().into())
             }
         };
         let endless = |payload: &Value| {
@@ -683,7 +769,7 @@ mod tests {
             page["results"].as_array_mut().unwrap().truncate(count);
             Ok(page)
         };
-        let run = |post: &(dyn Fn(&Value) -> std::result::Result<Value, String> + Sync)| {
+        let run = |post: &(dyn Fn(&Value) -> Answer + Sync)| {
             let (_dir, cache) = open_cache();
             let result = query_batch_with(&purls, &cache, post, no_details).unwrap();
             assert_eq!(result.unverified_purls, [purls[0].clone()]);
@@ -695,6 +781,72 @@ mod tests {
         };
         run(&failing);
         run(&endless);
+    }
+
+    #[test]
+    fn a_package_url_osv_refuses_leaves_the_others_verified() {
+        let bad = "pkg:swift/vapor@4.84.1";
+        // As OSV answers: one invalid query fails the whole request.
+        let posts = Mutex::new(0usize);
+        let post = |payload: &Value| {
+            *posts.lock().unwrap() += 1;
+            let queries = payload["queries"].as_array().unwrap();
+            assert!(!queries.is_empty());
+            if queries
+                .iter()
+                .any(|q| q["package"]["purl"].as_str().unwrap().starts_with(bad))
+            {
+                return Err(QueryError {
+                    reason: "request failed: http status: 400".to_string(),
+                    is_rejected: true,
+                });
+            }
+            let found = |q: &Value| match q["package"]["purl"].as_str() {
+                Some("pkg:npm/p98@1") => json!({"vulns": [{"id": "CVE-2021-23337"}]}),
+                _ => json!({}),
+            };
+            Ok(json!({"results": queries.iter().map(found).collect::<Vec<_>>()}))
+        };
+        let run = |purls: &[String]| {
+            let (_dir, cache) = open_cache();
+            *posts.lock().unwrap() = 0;
+            let result = query_batch_with(purls, &cache, post, no_details).unwrap();
+            assert_eq!(result.warnings.len(), 1, "{:?}", result.warnings);
+            for purl in purls {
+                let is_cached = cache.get_osv(purl).unwrap().is_some();
+                assert_eq!(is_cached, !result.unverified_purls.contains(purl));
+            }
+            (result, *posts.lock().unwrap())
+        };
+        let mut purls: Vec<String> = (0..99).map(|i| format!("pkg:npm/p{i}@1")).collect();
+        purls.insert(40, bad.to_string());
+        let (result, requests) = run(&purls);
+        assert_eq!(result.unverified_purls, [bad]);
+        assert_eq!(ids(&result, "pkg:npm/p98@1"), ["CVE-2021-23337"]);
+        assert!(result.warnings[0].contains(bad), "{:?}", result.warnings);
+        assert!(requests <= 16, "{requests}");
+        // The number of requests is limited when all are refused.
+        let all: Vec<String> = (0..100).map(|i| format!("{bad}{i}")).collect();
+        let (result, requests) = run(&all);
+        assert_eq!(result.unverified_purls.len(), 100);
+        assert!(requests <= 2 * MAX_REJECTED + 1, "{requests}");
+    }
+
+    #[test]
+    fn swift_packages_on_github_are_also_looked_up_in_lower_case() {
+        let purls = |purl: &str| -> Vec<Value> {
+            let queries = osv_queries(purl);
+            queries
+                .iter()
+                .map(|q| q["package"]["purl"].clone())
+                .collect()
+        };
+        let spelled = "pkg:swift/github.com/Vapor/Vapor@4.84.1-Beta";
+        let lower = "pkg:swift/github.com/vapor/vapor@4.84.1-Beta";
+        assert_eq!(purls(spelled), [spelled, lower]);
+        for other in [lower, "pkg:swift/git.example/A/B@1", "pkg:npm/Haraka@1"] {
+            assert_eq!(purls(other), [other]);
+        }
     }
 
     #[test]
@@ -772,7 +924,7 @@ mod tests {
             let listed = cache.get_osv(purl).unwrap().unwrap();
             assert_eq!(listed, [answer["results"][0]["vulns"][0].clone()]);
         }
-        let offline = |_: &Value| Err("offline".to_string());
+        let offline = |_: &Value| Err("offline".to_string().into());
         let cached = query_batch_with(&purls, &cache, offline, no_details).unwrap();
         for result in [online, cached] {
             let [first, second] = purls.each_ref().map(|purl| &result.advisories[purl][0]);
@@ -863,6 +1015,25 @@ mod tests {
             json!({"upstream": ["CVE-2021-44228"]}),
         );
         assert_eq!(merged["upstream"], json!(["CVE-2021-44228"]));
+    }
+
+    #[test]
+    fn wolfi_packages_are_also_looked_up_by_their_source() {
+        let purls = |purl: &str| -> Vec<String> {
+            let queries = osv_queries(purl);
+            let purl = |q: &Value| q["package"]["purl"].as_str().map(str::to_string);
+            queries.iter().filter_map(purl).collect()
+        };
+        let libssl = "pkg:apk/wolfi/libssl3@3.3.0-r0?distro=wolfi-20230201&upstream=openssl";
+        assert_eq!(purls(libssl), [libssl, "pkg:apk/wolfi/openssl@3.3.0-r0"]);
+        let plus = "pkg:apk/chainguard/x@1-r0?upstream=libstdc%2B%2B";
+        assert_eq!(purls(plus)[1], "pkg:apk/chainguard/libstdc%2B%2B@1-r0");
+        for own in ["?distro=wolfi-20230201", "?upstream=openssl"] {
+            assert_eq!(
+                purls(&format!("pkg:apk/wolfi/openssl@3.3.0-r0{own}")).len(),
+                1
+            );
+        }
     }
 
     #[test]

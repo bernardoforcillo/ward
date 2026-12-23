@@ -583,7 +583,7 @@ fn native_scanner_supports_extended_ecosystems_os_dbs_and_binaries() {
     fs::write(
         dir.path().join("Package.resolved"),
         json!({
-            "pins": [{ "identity": "swift-nio", "state": { "version": "2.64.0" } }]
+            "pins": [{ "identity": "swift-nio", "location": "https://github.com/apple/swift-nio.git", "state": { "version": "2.64.0" } }]
         })
         .to_string(),
     )
@@ -610,7 +610,7 @@ fn native_scanner_supports_extended_ecosystems_os_dbs_and_binaries() {
     assert!(purls.contains(&"pkg:gem/rack@3.0.9"));
     assert!(purls.contains(&"pkg:nuget/Newtonsoft.Json@13.0.3"));
     assert!(purls.contains(&"pkg:pub/http@1.2.0"));
-    assert!(purls.contains(&"pkg:swift/swift-nio@2.64.0"));
+    assert!(purls.contains(&"pkg:swift/github.com/apple/swift-nio@2.64.0"));
     assert!(purls.contains(&"pkg:hex/jason@1.4.1"));
 
     // OS package DBs

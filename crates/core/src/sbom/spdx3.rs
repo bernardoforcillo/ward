@@ -16,6 +16,7 @@ use crate::sbom::cyclonedx::{
     valid_hash, written_completeness,
 };
 use crate::sbom::native::util::FILENAME_PROP;
+use crate::sbom::spdx::license_comment;
 
 const CONTEXT: &str = "https://spdx.org/rdf/3.0.1/spdx-context.jsonld";
 /// SPDX's own elements for "there are none" and "not known".
@@ -217,11 +218,12 @@ pub fn serialize_spdx3(document: &SbomDocument) -> Value {
                 "to": [lic_id],
             }));
         }
-        if !free_text.is_empty() {
-            package["comment"] = json!(format!(
-                "Declared license is not an SPDX expression: {}",
-                free_text.join("; ")
-            ));
+        let problem = (!free_text.is_empty()).then(|| {
+            let licenses = free_text.join("; ");
+            format!("Declared license is not an SPDX expression: {licenses}")
+        });
+        if let Some(comment) = license_comment(problem, component) {
+            package["comment"] = json!(comment);
         }
         packages.push(package);
         if let Some(file) = file_value(document, component, &id("file", idx + 1)) {

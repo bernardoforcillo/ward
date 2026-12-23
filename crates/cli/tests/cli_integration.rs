@@ -631,6 +631,68 @@ fn license_deny_uses_looked_up_licenses_and_respects_or_alternatives() {
 }
 
 #[test]
+fn license_deny_names_licenses_it_cannot_read() {
+    let dir = tempdir().expect("tempdir");
+    let sbom = dir.path().join("a.cdx.json");
+    let component = |name: &str, license: &str| json!({ "type": "library", "name": name, "version": "1", "licenses": [{ "license": { "name": license } }] });
+    let content = json!({
+        "bomFormat": "CycloneDX", "specVersion": "1.6", "version": 1,
+        "components": [component("a", "Public Domain"), component("b", "LGPLv2+")]
+    });
+    fs::write(&sbom, content.to_string()).expect("write sbom");
+    let run = |extra: &[&str]| {
+        Command::new(ward_bin())
+            .env("WARD_HOME", dir.path())
+            .arg("scan")
+            .arg(&sbom)
+            .args(["--fail-on", "none", "--allow-partial"])
+            .args(extra)
+            .output()
+            .expect("run scan")
+    };
+    let warning = "--license-deny may miss 1 declared license(s)";
+    let checked = run(&["--license-deny", "gpl-*"]);
+    assert_eq!(checked.status.code(), Some(0));
+    let stderr = String::from_utf8_lossy(&checked.stderr).into_owned();
+    assert!(stderr.contains(warning), "{stderr}");
+    assert!(stderr.contains("Public Domain (1)"), "{stderr}");
+    let denied = run(&["--license-deny", "lgpl-2.1-or-later"]);
+    assert_eq!(denied.status.code(), Some(1));
+    let plain = run(&[]);
+    assert!(!String::from_utf8_lossy(&plain.stderr).contains("--license-deny"));
+}
+
+#[test]
+fn an_executable_as_the_target_names_the_product() {
+    let dir = tempdir().expect("tempdir");
+    let target = dir.path().join("gosu");
+    let info = b"\x7fELF\x30\x77\xaf\x0c\x92\x74\x08\x02\x41\xe1\xc1\x07\xe6\xd6\x18\xe6\
+        mod\texample.org/tool/v2\tv2.1.0+dirty\t\n\
+        \xf9\x32\x43\x31\x86\x18\x20\x72\x00\x82\x42\x10\x41\x16\xd8\xf2";
+    fs::write(&target, info).expect("write binary");
+    // What lies next to it does not describe it.
+    let manifest = "[package]\nname = \"other\"\nversion = \"9.9.9\"\n";
+    fs::write(dir.path().join("Cargo.toml"), manifest).expect("write manifest");
+    let out = dir.path().join("out.json");
+    let scan = Command::new(ward_bin())
+        .env("WARD_HOME", dir.path())
+        .arg("scan")
+        .arg(&target)
+        .args(["--fail-on", "none", "--allow-partial", "-o"])
+        .arg(format!("cyclonedx={}", out.display()))
+        .output()
+        .expect("run scan");
+    assert_eq!(scan.status.code(), Some(0), "{scan:?}");
+    let sbom: serde_json::Value =
+        serde_json::from_slice(&fs::read(&out).expect("read")).expect("json");
+    let product = &sbom["metadata"]["component"];
+    assert_eq!(product["name"], "example.org/tool/v2");
+    assert_eq!(product["version"], "v2.1.0+dirty");
+    assert_eq!(sbom["metadata"]["lifecycles"][0]["phase"], "post-build");
+    assert_eq!(sbom["components"][0]["type"], "application");
+}
+
+#[test]
 fn one_scan_writes_several_outputs_and_stdout_stays_empty() {
     let dir = tempdir().expect("tempdir");
     let proj = dir.path().join("proj");

@@ -15,7 +15,8 @@ use crate::sbom::native::util::make_library_component;
 pub enum InstalledKind {
     /// `<site-packages>/<name>-<version>.dist-info/METADATA` (or `.egg-info/PKG-INFO`).
     PythonMetadata,
-    /// `node_modules/<name>/package.json` (including scoped and nested packages).
+    /// `node_modules/<name>/package.json` (including scoped and nested packages), or
+    /// `node_modules/.store/<slug>/package/package.json` as Yarn's `pnpm` linker lays them out.
     NpmPackageJson,
 }
 
@@ -40,7 +41,9 @@ pub fn installed_kind(path: &str) -> Option<InstalledKind> {
         let above = segments[n - 3];
         let plain = above == "node_modules" && !pkg_dir.starts_with('@');
         let scoped = n >= 4 && segments[n - 4] == "node_modules" && above.starts_with('@');
-        if plain || scoped {
+        let stored =
+            n >= 5 && pkg_dir == "package" && segments[n - 5..n - 3] == ["node_modules", ".store"];
+        if plain || scoped || stored {
             return Some(InstalledKind::NpmPackageJson);
         }
     }
@@ -104,8 +107,111 @@ pub fn parse_installed(kind: InstalledKind, text: &str) -> Option<Component> {
         InstalledKind::PythonMetadata => parse_python_metadata(text),
         InstalledKind::NpmPackageJson => parse_npm_package_json(text),
     }?;
-    comp.properties
-        .insert("ward:source".to_string(), "installed".to_string());
+    mark_installed(&mut comp);
+    Some(comp)
+}
+
+/// What a `package.json` says about the package it is in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Identity {
+    /// PURL of the npm release it can be.
+    Purl(String),
+    /// It is valid, but does not have both a name and a version.
+    Unstated,
+    Damaged,
+}
+
+impl Identity {
+    /// Memory it needs beside itself.
+    pub(crate) fn size(&self) -> u64 {
+        match self {
+            Self::Purl(purl) => purl.len() as u64,
+            Self::Unstated | Self::Damaged => 0,
+        }
+    }
+}
+
+/// Read who the `package.json` with the content `text` belongs to, whatever it lies in.
+pub(crate) fn npm_identity(text: &str) -> Identity {
+    #[derive(serde::Deserialize)]
+    struct Manifest {
+        #[serde(default)]
+        name: Value,
+        #[serde(default)]
+        version: Value,
+    }
+    let Ok(Manifest { name, version }) = serde_json::from_str(text) else {
+        return Identity::Damaged;
+    };
+    let (Some(name), Some(version)) = (name.as_str(), version.as_str()) else {
+        return Identity::Unstated;
+    };
+    let purl = release_purl(name.trim(), version);
+    purl.map_or(Identity::Unstated, Identity::Purl)
+}
+
+/// PURL of the npm release with the version `raw` as a `package.json` states it. The registry and
+/// the lockfiles have it without a leading `v` and without build metadata.
+fn release_purl(name: &str, raw: &str) -> Option<String> {
+    let version = raw.trim().trim_start_matches(['v', '=', ' ']);
+    let version = version.split('+').next().unwrap_or(version);
+    // The registry allows 214 characters for a name and 256 for a version.
+    let is_possible = |text: &str| !text.is_empty() && text.len() <= 256;
+    if !is_possible(name) || !is_possible(version) {
+        return None;
+    }
+    make_library_component(name, version, &format!("pkg:npm/{name}@{version}")).purl
+}
+
+/// Record that `component` was found installed, not only locked.
+pub(crate) fn mark_installed(component: &mut Component) {
+    let source = "ward:source".to_string();
+    component.properties.insert(source, "installed".to_string());
+}
+
+/// Applications from the npm registry that images keep outside `node_modules`: name, repository and
+/// the folder their installer uses, with `{}` for the version.
+const NPM_APPLICATIONS: [(&str, &str, &str); 3] = [
+    ("ghost", "github.com/TryGhost/Ghost", "/versions/{}"),
+    (
+        "ghost-cli",
+        "github.com/TryGhost/Ghost-CLI",
+        "/lib/ghost-cli",
+    ),
+    ("yarn", "yarnpkg/yarn", "/yarn-v{}"),
+];
+
+/// Read the `package.json` at `path` of an application in an image.
+///
+/// Any project can have the name of a package in the npm registry, so only the applications Ward
+/// knows get a PURL, in the folder of their installer. Others are listed when `is_project`.
+pub(crate) fn parse_application(path: &str, text: &str, is_project: bool) -> Option<Component> {
+    let mut comp = parse_npm_package_json(text)?;
+    let manifest: Value = serde_json::from_str(text).ok()?;
+    let repository = &manifest["repository"];
+    let repository = repository.as_str().or_else(|| repository["url"].as_str());
+    let repository = repository.unwrap_or_default().trim_end_matches(".git");
+    let is_private = manifest["private"] == true;
+    let version = comp.version.as_deref().unwrap_or_default();
+    let is_known = !is_private
+        && NPM_APPLICATIONS.iter().any(|(name, home, folder)| {
+            let file = format!("{}/package.json", folder.replace("{}", version));
+            comp.name == *name && repository.ends_with(home) && path.ends_with(&file)
+        });
+    if !is_known {
+        if !is_project {
+            return None;
+        }
+        comp.purl = None;
+        comp.bom_ref = None;
+        let reason = match is_private {
+            true => "application that is not published to npm",
+            false => "application, not known to be a package of the npm registry",
+        };
+        comp.skipped_reason = Some(reason.to_string());
+    }
+    comp.component_type = "application".to_string();
+    mark_installed(&mut comp);
     Some(comp)
 }
 
@@ -129,6 +235,10 @@ mod tests {
         assert!(npm("app/node_modules/express/package.json"));
         assert!(npm("app/node_modules/@scope/pkg/package.json"));
         assert!(npm("app/node_modules/a/node_modules/b/package.json"));
+        assert!(npm(
+            "app/node_modules/.store/ms-npm-2.0.0-ab/package/package.json"
+        ));
+        assert!(!npm("app/.store/ms-npm-2.0.0-ab/package/package.json"));
         // The application's own package.json and files deeper inside a package are not packages.
         assert!(!npm("app/package.json"));
         assert!(!npm("app/node_modules/express/lib/package.json"));
@@ -150,6 +260,14 @@ mod tests {
         let c = parse_installed(InstalledKind::NpmPackageJson, pkg).expect("npm");
         assert_eq!(c.purl.as_deref(), Some("pkg:npm/@scope/pkg@2.0.1"));
         assert_eq!(c.licenses, vec!["MIT".to_string()]);
+
+        for version in ["1.0.0", " v1.0.0", "=1.0.0", "1.0.0+build.5"] {
+            let text = format!("{{\"name\":\"@s/x\",\"version\":\"{version}\",\"main\":[1]}}");
+            let purl = Identity::Purl("pkg:npm/@s/x@1.0.0".to_string());
+            assert_eq!(npm_identity(&text), purl, "{version}");
+        }
+        assert_eq!(npm_identity("{\"version\":1}"), Identity::Unstated);
+        assert_eq!(npm_identity("{"), Identity::Damaged);
 
         assert!(parse_installed(InstalledKind::NpmPackageJson, "{\"name\":\"x\"}").is_none());
         assert!(parse_installed(InstalledKind::PythonMetadata, "Name: x\n").is_none());

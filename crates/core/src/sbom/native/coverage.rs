@@ -32,7 +32,7 @@ const PYPI: &str = "poetry.lock, uv.lock or a pinned requirements.txt";
 const NUGET: &str = "packages.lock.json";
 const GRADLE: &str = "gradle.lockfile";
 
-const MANIFESTS: [Manifest; 19] = [
+const MANIFESTS: [Manifest; 18] = [
     manifest("package.json", "npm", NPM, package_json_declares),
     manifest("pyproject.toml", "pypi", PYPI, pyproject_declares),
     manifest("Pipfile", "pypi", PYPI, |t| {
@@ -48,9 +48,6 @@ const MANIFESTS: [Manifest; 19] = [
     manifest("*.csproj", "nuget", NUGET, has_package_reference),
     manifest("*.fsproj", "nuget", NUGET, has_package_reference),
     manifest("*.vbproj", "nuget", NUGET, has_package_reference),
-    manifest("packages.config", "nuget", NUGET, |t| {
-        t.contains("<package ")
-    }),
     manifest(
         "composer.json",
         "composer",
@@ -269,7 +266,8 @@ impl Walk {
             for parser in matching_parsers(parsers, &path) {
                 supported = true;
                 // A built application does not show all its project asks for, and may be outdated.
-                if !is_deps_json(&name) {
+                // `packages.config` says nothing about the packages a project file refers to.
+                if !is_deps_json(&name) && name != "packages.config" {
                     locked.insert(parser.ecosystem());
                 }
             }
@@ -672,6 +670,26 @@ mod tests {
                 .scan_path(&dir.path().join("locked/App.csproj"))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn packages_config_is_read_and_does_not_stand_for_a_project_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let list = r#"<packages><package id="Newtonsoft.Json" version="13.0.1" targetFramework="net48" /></packages>"#;
+        fs::write(dir.path().join("packages.config"), list).expect("write");
+        let scan = || {
+            let scanner = NativeSbomScanner::with_default_parsers();
+            scanner.scan_path(dir.path()).expect("scan")
+        };
+        let document = scan();
+        let purl = document.components[0].purl.as_deref();
+        assert_eq!(purl, Some("pkg:nuget/Newtonsoft.Json@13.0.1"));
+        assert!(document.warnings.is_empty(), "{:?}", document.warnings);
+        let project = r#"<Project><ItemGroup><PackageReference Include="X" Version="1.0.0"/></ItemGroup></Project>"#;
+        fs::write(dir.path().join("App.csproj"), project).expect("write");
+        let document = scan();
+        assert_eq!(document.components.len(), 2);
+        assert!(document.warnings[0].starts_with("Only direct packages checked"));
     }
 
     #[test]

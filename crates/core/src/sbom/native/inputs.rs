@@ -13,6 +13,7 @@ use crate::models::Component;
 use crate::sbom::native::arduino::ArduinoSketchParser;
 use crate::sbom::native::deno::deno_problem;
 use crate::sbom::native::dotnet::is_deps_json;
+use crate::sbom::native::elixir::MixLockParser;
 use crate::sbom::native::javascript::{pnpm_problem, strip_jsonc};
 use crate::sbom::native::msbuild::is_project_file;
 use crate::sbom::native::platformio::PlatformIoParser;
@@ -154,6 +155,10 @@ fn find_problem(name: &str, text: &str, valid: bool) -> Option<String> {
         "west.yml" => return ZephyrWestParser::read(text).1,
         "platformio.ini" => return PlatformIoParser::read(text).1,
         "sketch.yaml" => return ArduinoSketchParser::read(text).1,
+        "mix.lock" => return MixLockParser::problem(text),
+        "packages.config" => {
+            return xml_problem(text, "packages").map(|p| format!("invalid XML: {p}"));
+        }
         _ => {}
     }
     if name == "pom.xml" {
@@ -278,6 +283,10 @@ pub(super) fn xml_tag_end(rest: &str) -> Option<usize> {
     })
 }
 
+/// Start and end of the parts of an XML file in which `<` starts no tag.
+pub(super) const XML_WITHOUT_TAGS: [(&str, &str); 3] =
+    [("<!--", "-->"), ("<![CDATA[", "]]>"), ("<?", "?>")];
+
 /// Structural XML check: the root is called `root` and every tag is closed in order.
 fn xml_problem(text: &str, root: &str) -> Option<String> {
     let mut open: Vec<&str> = Vec::new();
@@ -285,7 +294,7 @@ fn xml_problem(text: &str, root: &str) -> Option<String> {
     let mut rest = text;
     while let Some(start) = rest.find('<') {
         rest = &rest[start..];
-        let skip_to = [("<!--", "-->"), ("<![CDATA[", "]]>"), ("<?", "?>")]
+        let skip_to = XML_WITHOUT_TAGS
             .iter()
             .find(|(prefix, _)| rest.starts_with(prefix));
         if let Some((prefix, end)) = skip_to {
@@ -402,6 +411,8 @@ mod tests {
             ("pom.xml", "<project><a></b></project>"),
             ("App.deps.json", "{\"targets\": {"),
             ("App.deps.json", "{\"targets\": {}}"),
+            ("mix.lock", "%{\n  \"jason\": {:hex, :jason, \"1.4"),
+            ("packages.config", "<packages><package id=\"a\""),
         ] {
             assert!(problem(name, text.as_bytes()).is_some(), "{name}: {text}");
         }
@@ -430,6 +441,8 @@ deps = [
 <project xmlns="x" note="a > b"><a/><b c="d" /><![CDATA[<x>]]><d></d ></project>"#;
         assert_eq!(xml_problem(pom, "project"), None);
         assert!(problem("library.json", b"[1]").is_none());
+        assert!(problem("mix.lock", b"%{\n}\n").is_none());
+        assert!(problem("packages.config", b"<packages />").is_none());
         assert!(problem("other.deps.json", b"[\"a.d\"]").is_none());
         assert!(problem("METADATA", b"Name: UNKNOWN\nVersion: 0.0.0\n").is_none());
     }

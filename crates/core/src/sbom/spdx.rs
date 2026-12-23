@@ -14,6 +14,7 @@ use crate::sbom::cyclonedx::{
     archive_url, bsi_properties, component_ref, is_left_out, is_unknown_license, is_valid_hash,
     spdx_license_expression, stated_completeness, stated_root_completeness, written_completeness,
 };
+use crate::sbom::native::rpm::LICENSE_PROP;
 use crate::sbom::native::util::{FILENAME_PROP, encode_hex};
 
 fn spdx_id(name: &str, version: Option<&str>) -> String {
@@ -88,6 +89,20 @@ pub(crate) fn combined_license(licenses: &[String]) -> Result<Option<String>, St
         }
     }
     Ok((!expressions.is_empty()).then(|| expressions.join(" AND ")))
+}
+
+/// Starts the last line of the comment on a package that keeps its [`LICENSE_PROP`].
+pub(crate) const RPM_LICENSE_COMMENT: &str = "License as the RPM package states it: ";
+
+/// The comment on a package: `text`, and the license an RPM package states, which SPDX has no field
+/// for when the declared license is its SPDX form.
+pub(crate) fn license_comment(text: Option<String>, component: &Component) -> Option<String> {
+    let stated = component.properties.get(LICENSE_PROP).map(|license| {
+        let line = license.split_whitespace().collect::<Vec<_>>().join(" ");
+        format!("{RPM_LICENSE_COMMENT}{line}")
+    });
+    let lines: Vec<String> = text.into_iter().chain(stated).collect();
+    (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
 fn spdx_checksum_algorithm(alg: &str) -> Option<&'static str> {
@@ -194,6 +209,7 @@ pub fn cyclonedx_to_spdx(document: &SbomDocument) -> Value {
             "supplier".to_string(),
             json!(spdx_supplier(component.supplier.as_ref())),
         );
+        let mut comment = None;
         let license_expr = match combined_license(&component.licenses) {
             Ok(Some(expression)) => {
                 custom_licenses.extend(
@@ -205,11 +221,14 @@ pub fn cyclonedx_to_spdx(document: &SbomDocument) -> Value {
                 expression
             }
             Ok(None) => "NOASSERTION".to_string(),
-            Err(comment) => {
-                pkg.insert("licenseComments".to_string(), json!(comment));
+            Err(problem) => {
+                comment = Some(problem);
                 "NOASSERTION".to_string()
             }
         };
+        if let Some(comment) = license_comment(comment, component) {
+            pkg.insert("licenseComments".to_string(), json!(comment));
+        }
         pkg.insert("licenseConcluded".to_string(), json!(license_expr));
         packages.push(Value::Object(pkg));
     }

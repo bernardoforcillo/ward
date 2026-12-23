@@ -2,12 +2,15 @@
 //! and the `<app>.deps.json` next to a deployed application.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fs;
 use std::path::Path;
 
 use serde_json::Value;
 
 use crate::models::{Completeness, Component};
 use crate::sbom::cyclonedx::component_ref;
+use crate::sbom::native::inputs::xml_tag_end;
+use crate::sbom::native::msbuild::{attribute, exact_version, is_package_id};
 use crate::sbom::native::util::{
     Known, decode_base64, make_library_component, make_skipped_component,
 };
@@ -128,6 +131,131 @@ impl LockfileParser for NugetLockParser {
             out.push(comp);
         }
         ParsedLockfile::new(out, Completeness::Complete, incomplete, Some(roots))
+    }
+}
+
+/// Property of a package that every file listing it marks as only needed for development.
+pub(crate) const DEVELOPMENT_PROP: &str = "nuget:developmentDependency";
+
+/// Parses .NET `packages.config`, the flat list of every package an older project installs.
+///
+/// It does not say which of them the project asked for and which came with others.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NugetConfigParser;
+
+/// Attributes of the `<package>` elements in `content`.
+fn config_packages(content: &str) -> Vec<&str> {
+    let mut found = Vec::new();
+    let mut rest = content;
+    while let Some(start) = rest.find('<') {
+        rest = &rest[start..];
+        if let Some(comment) = rest.strip_prefix("<!--") {
+            let Some(end) = comment.find("-->") else {
+                break;
+            };
+            rest = &comment[end..];
+            continue;
+        }
+        let Some(end) = xml_tag_end(rest) else {
+            break;
+        };
+        let tag = rest[1..end].trim_end_matches('/');
+        if let Some(attributes) = tag.strip_prefix("package")
+            && attributes.starts_with(char::is_whitespace)
+        {
+            found.push(attributes);
+        }
+        rest = &rest[end..];
+    }
+    found
+}
+
+/// Whether NuGet reads the `packages.config` at `path`: it lies next to a project file, or in the
+/// folder `.nuget` of a solution.
+pub(crate) fn is_nuget_folder(path: &Path) -> bool {
+    let folder = path.parent().filter(|dir| !dir.as_os_str().is_empty());
+    let Ok(folder) = fs::canonicalize(folder.unwrap_or(Path::new("."))) else {
+        return false;
+    };
+    // `.csproj`, `.vcxproj` and so on.
+    let is_project = |file: fs::DirEntry| {
+        let name = file.file_name();
+        let extension = Path::new(&name).extension().and_then(|e| e.to_str());
+        extension.is_some_and(|e| e.to_ascii_lowercase().ends_with("proj"))
+    };
+    folder.ends_with(".nuget")
+        || fs::read_dir(&folder).is_ok_and(|files| files.flatten().any(is_project))
+}
+
+impl NugetConfigParser {
+    /// Read `content`. Chocolatey uses the same file name and elements for packages of its own, so
+    /// one of them, or `is_nuget_folder`, must show that the file is one of NuGet.
+    pub(crate) fn read(content: &str, is_nuget_folder: bool) -> Vec<Component> {
+        let packages = config_packages(content);
+        let any_has = |names: &[&str]| {
+            let has = |package| names.iter().any(|name| attribute(package, name).is_some());
+            packages.iter().copied().any(has)
+        };
+        // NuGet refuses a file with a package that has no version.
+        let is_chocolatey = any_has(&["source", "installArguments", "packageParameters"])
+            || packages.iter().any(|p| attribute(p, "version").is_none());
+        let is_nuget = is_nuget_folder
+            || any_has(&[
+                "targetFramework",
+                "developmentDependency",
+                "allowedVersions",
+                "requireReinstallation",
+            ]);
+        let other = match (is_chocolatey, is_nuget) {
+            (true, _) => Some((
+                "chocolatey",
+                "listed in a packages.config of Chocolatey, not of NuGet",
+            )),
+            (false, false) => Some((
+                "packages.config",
+                "listed in a packages.config that can be one of NuGet or of Chocolatey \
+                 (no `targetFramework`)",
+            )),
+            (false, true) => None,
+        };
+        packages
+            .into_iter()
+            .filter_map(|package| {
+                let id = attribute(package, "id").filter(|id| !id.is_empty())?;
+                let stated = attribute(package, "version");
+                if let Some((kind, reason)) = other {
+                    return Some(make_skipped_component(kind, id, stated, reason));
+                }
+                let version = stated.and_then(exact_version);
+                let Some(version) = version.filter(|_| is_package_id(id)) else {
+                    let reason = "not a valid package name and version";
+                    return Some(make_skipped_component("nuget", id, stated, reason));
+                };
+                let purl = format!("pkg:nuget/{id}@{version}");
+                let mut comp = make_library_component(id, &version, &purl);
+                if attribute(package, "developmentDependency")
+                    .is_some_and(|value| value.eq_ignore_ascii_case("true"))
+                {
+                    comp.properties
+                        .insert(DEVELOPMENT_PROP.to_string(), "true".to_string());
+                }
+                Some(comp)
+            })
+            .collect()
+    }
+}
+
+impl LockfileParser for NugetConfigParser {
+    fn ecosystem(&self) -> &'static str {
+        "nuget"
+    }
+
+    fn matches(&self, path: &Path) -> bool {
+        path.file_name().and_then(|n| n.to_str()) == Some("packages.config")
+    }
+
+    fn parse(&self, content: &str) -> Vec<Component> {
+        Self::read(content, false)
     }
 }
 
@@ -268,6 +396,91 @@ impl LockfileParser for DotnetDepsParser {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Entries of `dep/nuget/packages.config` of microsoft/terminal.
+    #[test]
+    fn packages_config_lists_every_installed_package() {
+        let nuget = r#"<?xml version="1.0" encoding="utf-8"?>
+<packages>
+  <!-- <package id="Old" version="1.0.0" /> -->
+  <package id="Microsoft.Taef" version="11.0.260925001" targetFramework="native" />
+  <package id="Microsoft.VisualStudio.Setup.Configuration.Native" version="2.3.2262" targetFramework="native" developmentDependency="true" />
+  <package id="Newtonsoft.Json" version="13.0.1" targetFramework="net45" />
+  <package id="Microsoft.MSBuildCache.Local" version="0.1.340-preview" />
+  <package id="Two.Parts" version="4.1"></package>
+  <package id="Range" version="[1.0,2.0)" />
+</packages>"#;
+        let parsed = NugetConfigParser.parse_graph(nuget, None);
+        let refs: Vec<_> = parsed.components.iter().map(component_ref).collect();
+        assert_eq!(
+            refs,
+            [
+                "pkg:nuget/Microsoft.Taef@11.0.260925001",
+                "pkg:nuget/Microsoft.VisualStudio.Setup.Configuration.Native@2.3.2262",
+                "pkg:nuget/Newtonsoft.Json@13.0.1",
+                "pkg:nuget/Microsoft.MSBuildCache.Local@0.1.340-preview",
+                "pkg:nuget/Two.Parts@4.1.0",
+                "nuget:Range@[1.0,2.0)",
+            ]
+        );
+        assert_eq!(parsed.components[1].properties[DEVELOPMENT_PROP], "true");
+        assert!(parsed.components[2].properties.is_empty());
+        assert_eq!(parsed.completeness, Completeness::Unknown);
+        assert_eq!(parsed.root_completeness, Completeness::Unknown);
+
+        let chocolatey =
+            r#"<packages><package id="git" /><package id="vim" version="9.1" /></packages>"#;
+        let comps = NugetConfigParser.parse(chocolatey);
+        assert_eq!(comps.len(), 2);
+        assert!(
+            comps
+                .iter()
+                .all(|c| c.purl.is_none() && c.skipped_reason.is_some())
+        );
+    }
+
+    #[test]
+    fn a_packages_config_without_a_sign_of_nuget_gets_no_identity() {
+        let list = |more: &str| {
+            format!(
+                r#"<packages><package id="git" version="2.40.0"{more} /><package id="b" version="1.0.0" /></packages>"#
+            )
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        let has_purls = |folder: &str, content: &str, beside: Option<&str>| {
+            let folder = dir.path().join(folder);
+            fs::create_dir_all(&folder).expect("mkdir");
+            fs::write(folder.join("packages.config"), content).expect("write");
+            if let Some(name) = beside {
+                fs::write(folder.join(name), "<Project/>").expect("write");
+            }
+            let scanner = crate::sbom::NativeSbomScanner::with_default_parsers();
+            let document = scanner.scan_path(&folder).expect("scan");
+            assert_eq!(document.components.len(), 2);
+            let with_purl = |c: &&Component| c.purl.is_some();
+            match document.components.iter().filter(with_purl).count() {
+                0 => false,
+                2 => true,
+                _ => panic!("{:?}", document.components),
+            }
+        };
+        assert!(!has_purls("plain", &list(""), None));
+        assert!(!has_purls("solution", &list(""), Some("App.sln")));
+        assert!(has_purls("project", &list(""), Some("App.vcxproj")));
+        assert!(has_purls("a/.nuget", &list(""), None));
+        for sign in [
+            "targetFramework",
+            "developmentDependency",
+            "allowedVersions",
+        ] {
+            assert!(has_purls(sign, &list(&format!(r#" {sign}="x""#)), None));
+        }
+        let install = list(r#" installArguments="/quiet""#);
+        assert!(!has_purls("arguments", &install, Some("App.csproj")));
+        let component = &NugetConfigParser.parse(&list(""))[0];
+        let reason = component.skipped_reason.as_deref().expect("reason");
+        assert!(reason.contains("Chocolatey"), "{reason}");
+    }
 
     const DEPS: &str = r#"{
         "runtimeTarget": {"name": ".NETCoreApp,Version=v8.0/linux-x64"},

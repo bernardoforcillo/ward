@@ -25,12 +25,14 @@ pub(crate) mod jar;
 pub mod java;
 pub mod javascript;
 pub mod julia;
+mod locked;
 pub(crate) mod msbuild;
 pub mod opkg;
 pub mod os_packages;
 pub(crate) mod owners;
 pub mod perl;
 pub mod platformio;
+pub(crate) mod pom;
 pub mod python;
 pub mod python_locks;
 pub mod r;
@@ -57,7 +59,9 @@ use crate::error::{Result, WardError};
 use crate::models::{Completeness, Component, SbomDocument, SbomMetadata, SbomTool, UnreadInput};
 use crate::sbom::cyclonedx::component_ref;
 use crate::sbom::native::arduino::{ArduinoLibraryParser, ArduinoSketchParser};
-use crate::sbom::native::binaries::{inspect_binary_file, is_executable_magic};
+use crate::sbom::native::binaries::{
+    AuditBudget, Inspected, MAIN_MODULE_TYPE, inspect_file, is_executable_magic,
+};
 use crate::sbom::native::cargo_lock::CargoLockParser;
 use crate::sbom::native::cocoapods::CocoaPodsLockParser;
 use crate::sbom::native::composer::ComposerLockParser;
@@ -69,7 +73,9 @@ use crate::sbom::native::container::{
 use crate::sbom::native::crystal::CrystalShardLockParser;
 use crate::sbom::native::dart::PubspecLockParser;
 use crate::sbom::native::deno::DenoLockParser;
-use crate::sbom::native::dotnet::{DotnetDepsParser, NugetLockParser};
+use crate::sbom::native::dotnet::{
+    DotnetDepsParser, NugetConfigParser, NugetLockParser, is_nuget_folder,
+};
 use crate::sbom::native::elixir::MixLockParser;
 use crate::sbom::native::erlang::RebarLockParser;
 use crate::sbom::native::espidf::EspIdfLockParser;
@@ -78,7 +84,7 @@ use crate::sbom::native::haskell::CabalFreezeParser;
 use crate::sbom::native::jar::{
     ArchiveBudget, is_build_wrapper, is_java_archive, is_left_out, read_archive_file,
 };
-use crate::sbom::native::java::{GradleLockParser, MavenPomParser};
+use crate::sbom::native::java::{GradleLockParser, MavenPomParser, parse_pom_file};
 use crate::sbom::native::javascript::{
     BunLockParser, NpmLockParser, PnpmLockParser, YarnLockParser,
 };
@@ -87,6 +93,7 @@ use crate::sbom::native::opkg::OpkgStatusParser;
 use crate::sbom::native::os_packages::{ApkInstalledParser, DpkgStatusParser};
 use crate::sbom::native::perl::CpanSnapshotParser;
 use crate::sbom::native::platformio::{PlatformIoLibraryJsonParser, PlatformIoParser};
+use crate::sbom::native::pom::{PomFiles, text_in_project};
 use crate::sbom::native::python::{PythonTomlLockParser, RequirementsTxtParser};
 use crate::sbom::native::python_locks::{PdmLockParser, PipfileLockParser, PylockParser};
 use crate::sbom::native::r::RenvLockParser;
@@ -120,7 +127,7 @@ const MAX_BINARY_STREAM_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// Summary list of ecosystems and artifacts supported natively without external binaries.
 pub const SUPPORTED_LOCKFILES: &str = "\
 Cargo.lock, package-lock.json, npm-shrinkwrap.json, yarn.lock, pnpm-lock.yaml, bun.lock, deno.lock, requirements.txt, poetry.lock, uv.lock, \
-pdm.lock, Pipfile.lock, pylock.toml, go.mod, composer.lock, pom.xml, gradle.lockfile, Gemfile.lock, packages.lock.json, .csproj/.fsproj/.vbproj (direct packages), pubspec.lock, \
+pdm.lock, Pipfile.lock, pylock.toml, go.mod, composer.lock, pom.xml, gradle.lockfile, Gemfile.lock, packages.lock.json, packages.config, .csproj/.fsproj/.vbproj (direct packages), pubspec.lock, \
 Package.resolved, mix.lock, conan.lock, vcpkg.json, sketch.yaml, library.properties, \
 platformio.ini, dependencies.lock (ESP-IDF), west.yml (Zephyr), Podfile.lock, renv.lock, \
 Manifest.toml (Julia), build.zig.zon, rebar.lock, shard.lock, cabal.project.freeze, \
@@ -315,7 +322,9 @@ pub(crate) struct ScanContext {
     /// Canonical paths of the requirements files read through `-r`, and of the Java archives.
     included: Mutex<HashSet<PathBuf>>,
     msbuild: Arc<msbuild::ProjectFiles>,
+    poms: Arc<PomFiles>,
     archive_time: ScanTime,
+    audit: AuditBudget,
     edges: EdgeBudget,
 }
 
@@ -339,6 +348,7 @@ struct Collected {
     /// Canonical paths of requirements files read through `-r`, and of Java archives.
     included: HashSet<PathBuf>,
     archives: ArchiveBudget,
+    audit: AuditBudget,
     edges: EdgeBudget,
     completeness: BTreeMap<String, Completeness>,
     roots: Vec<String>,
@@ -347,8 +357,11 @@ struct Collected {
     /// Project name and version from a lockfile in the scanned directory itself.
     project: Option<(String, Option<String>)>,
     msbuild: msbuild::ProjectReader,
+    poms: Arc<PomFiles>,
     /// Refs of the packages project files named so far.
     msbuild_refs: HashSet<String>,
+    /// Whether the target itself is an executable.
+    is_executable: bool,
 }
 
 impl Collected {
@@ -544,23 +557,8 @@ fn extract_xml_tag_value(xml: &str, tag: &str) -> Option<String> {
 }
 
 fn parse_pom_xml_root(content: &str) -> (Option<String>, Option<String>) {
-    // Strip `<dependencies>...</dependencies>` and `<parent>...</parent>` so we read the project's own coordinates.
-    let mut stripped = content.to_string();
-    for block in ["dependencies", "parent", "build", "profiles"] {
-        let open = format!("<{block}>");
-        let close = format!("</{block}>");
-        while let Some(s) = stripped.find(&open) {
-            if let Some(e_rel) = stripped[s..].find(&close) {
-                stripped.replace_range(s..s + e_rel + close.len(), "");
-            } else {
-                break;
-            }
-        }
-    }
-    (
-        extract_xml_tag_value(&stripped, "artifactId"),
-        extract_xml_tag_value(&stripped, "version"),
-    )
+    let own = |tag| text_in_project(content, &[tag]).filter(|text| !text.starts_with("${"));
+    (own("artifactId"), own("version"))
 }
 
 fn parse_zig_zon_root(content: &str) -> (Option<String>, Option<String>) {
@@ -709,6 +707,7 @@ impl NativeSbomScanner {
                 Box::new(GradleLockParser),
                 Box::new(GemfileLockParser),
                 Box::new(NugetLockParser),
+                Box::new(NugetConfigParser),
                 Box::new(DotnetDepsParser),
                 Box::new(PubspecLockParser),
                 Box::new(SwiftResolvedParser),
@@ -845,8 +844,10 @@ impl NativeSbomScanner {
         let mut found = Collected {
             base: base.to_path_buf(),
             archives: ArchiveBudget::new(context.archive_time.clone()),
+            audit: context.audit.clone(),
             edges: context.edges.clone(),
             msbuild: msbuild::ProjectReader::new(&context.msbuild),
+            poms: Arc::clone(&context.poms),
             ..Collected::default()
         };
         if root.is_file() {
@@ -879,6 +880,7 @@ impl NativeSbomScanner {
             included: read,
             completeness: dependency_completeness,
             project: locked_project,
+            is_executable,
             ..
         } = found;
         context.included().extend(read);
@@ -934,9 +936,9 @@ impl NativeSbomScanner {
                         .map(ToString::to_string)
                 })
             });
-        // What lies next to an archive does not describe it.
+        // What lies next to an archive or executable does not describe it.
         let is_archive = root.is_file() && is_java_archive(&root.to_string_lossy());
-        let (manifest_name, manifest_version) = match is_archive {
+        let (manifest_name, manifest_version) = match is_archive || is_executable {
             true => (None, None),
             false => detect_root_project_metadata(root),
         };
@@ -962,7 +964,7 @@ impl NativeSbomScanner {
                 }],
                 // Lockfiles/manifests describe dependencies before the build, an archive is its result.
                 lifecycle: Some(
-                    if is_archive {
+                    if is_archive || is_executable {
                         "post-build"
                     } else {
                         "pre-build"
@@ -1122,7 +1124,27 @@ impl NativeSbomScanner {
             };
             let start_len = found.components.len();
             let in_project_dir = path == root || path.parent() == Some(root);
+            let mut left_out = None;
             for parser in matching {
+                if parser.ecosystem() == "maven" && path.ends_with("pom.xml") {
+                    let parsed = parse_pom_file(&input.text, &found.base, path, &found.poms);
+                    found.add_parsed(parsed, in_project_dir);
+                    left_out = found.poms.problem().filter(|_| {
+                        ["<parent>", "<module>"]
+                            .iter()
+                            .any(|t| input.text.contains(t))
+                    });
+                    continue;
+                }
+                if parser.ecosystem() == "nuget" && path.ends_with("packages.config") {
+                    let components = NugetConfigParser::read(&input.text, is_nuget_folder(path));
+                    let parsed = ParsedLockfile {
+                        components,
+                        ..ParsedLockfile::default()
+                    };
+                    found.add_parsed(parsed, in_project_dir);
+                    continue;
+                }
                 let manifest = parser
                     .manifest()
                     .and_then(|name| inputs::read_text(&path.with_file_name(name)).ok());
@@ -1132,7 +1154,7 @@ impl NativeSbomScanner {
             let parsed = &mut found.components[start_len..];
             util::label_stubs(parsed, &label);
             let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            let left_out = found.edges.keep(name, parsed);
+            let left_out = left_out.or(found.edges.keep(name, parsed));
             let problem = input.problem.or(left_out);
             if let Some(reason) = problem.or_else(|| inputs::find_undecodable(parsed)) {
                 found.unread.push(UnreadInput::new(&label, &reason));
@@ -1158,7 +1180,7 @@ impl NativeSbomScanner {
         let Ok(meta) = fs::metadata(path) else {
             return;
         };
-        if meta.len() < 64 || meta.len() > MAX_BINARY_STREAM_BYTES {
+        if meta.len() < 64 {
             return;
         }
         let Ok(mut file) = fs::File::open(path) else {
@@ -1169,12 +1191,37 @@ impl NativeSbomScanner {
             return;
         }
         found.recognized += 1;
-        let components = inspect_binary_file(path, meta.len(), MAX_BINARY_INSPECT_BYTES);
+        let inspected = match meta.len() <= MAX_BINARY_STREAM_BYTES {
+            true => inspect_file(path, meta.len(), MAX_BINARY_INSPECT_BYTES, &found.audit)
+                .map_err(|e| e.to_string()),
+            false => Err(format!(
+                "the executable is larger than {MAX_BINARY_STREAM_BYTES} bytes"
+            )),
+        };
+        let (
+            Inspected {
+                components,
+                problem,
+            },
+            error,
+        ) = match inspected {
+            Ok(inspected) => (inspected, None),
+            Err(error) => (Inspected::default(), Some(error)),
+        };
+        if let Some(reason) = error.or_else(|| problem.map(ToString::to_string)) {
+            let label = input_label(root, path);
+            found.unread.push(UnreadInput::new(&label, &reason));
+        }
+        found.is_executable = path == root;
+        let main = components
+            .first()
+            .filter(|c| c.component_type == MAIN_MODULE_TYPE);
         let parsed = ParsedLockfile {
+            project: main.map(|main| (main.name.clone(), main.version.clone())),
             components,
             ..ParsedLockfile::default()
         };
-        found.add_parsed(parsed, false);
+        found.add_parsed(parsed, path == root);
     }
 }
 
@@ -1195,6 +1242,37 @@ mod tests {
         );
         assert_eq!(found.unread.len(), 1);
         assert_eq!(found.unread[0].path, "gone");
+    }
+
+    #[test]
+    fn an_executable_that_is_not_read_in_full_is_reported() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut binary = b"\x7fELF".to_vec();
+        binary.extend(b"\x78\x9c0123456789ab".repeat(100));
+        fs::write(dir.path().join("a"), &binary).expect("write");
+        let scanner = NativeSbomScanner::with_default_parsers();
+        let unread = |context: &ScanContext| {
+            let scanned = scanner.scan_project(dir.path(), dir.path(), &HashSet::new(), context);
+            scanned.expect("scan").0.unread_inputs
+        };
+        assert!(unread(&ScanContext::default()).is_empty());
+        let context = ScanContext {
+            audit: AuditBudget::new(99, 0),
+            ..ScanContext::default()
+        };
+        let found = unread(&context);
+        assert_eq!(found.len(), 1);
+        assert!(found[0].reason.contains("scan limit"));
+
+        // A sparse file, which takes no space.
+        #[cfg(target_os = "linux")]
+        {
+            let file = fs::File::options().write(true).open(dir.path().join("a"));
+            let large = file.and_then(|f| f.set_len(MAX_BINARY_STREAM_BYTES + 1));
+            large.expect("resize");
+            let found = unread(&ScanContext::default());
+            assert!(found[0].reason.contains("larger than"), "{found:?}");
+        }
     }
 
     #[test]

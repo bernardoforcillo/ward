@@ -9,6 +9,7 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
+use crate::fixes::prefer_releases;
 use crate::models::{MergedAdvisory, VulnMatch};
 use crate::providers::match_cves;
 
@@ -238,6 +239,7 @@ fn combine(rows: &[VulnMatch], same: &[usize], covering: &[usize]) -> VulnMatch 
             covers_others: covering.contains(at),
         });
     }
+    prefer_releases(&mut fixes);
     row.fixed_versions = fixes.into_iter().collect();
     row
 }
@@ -291,6 +293,28 @@ mod tests {
         assert_eq!(urllib3.len(), 1);
         assert!(urllib3[0].cvss_v3.is_some() && urllib3[0].cvss_v4.is_some());
         assert_eq!(urllib3[0].fixed_versions, ["1.26.18"]);
+    }
+
+    #[test]
+    fn the_commit_of_a_fix_is_not_offered_next_to_its_release() {
+        // Excerpts of the two records.
+        let azidentity = "pkg:golang/github.com/Azure/azure-sdk-for-go/sdk/azidentity";
+        let record = |id: &str, alias: &str, fix: &str| {
+            json!({"id": id, "aliases": ["CVE-2024-35255", alias], "affected": [{
+                "package": {"ecosystem": "Go", "purl": azidentity},
+                "ranges": [{"type": "SEMVER", "events": [{"introduced": "0"}, {"fixed": fix}]}]
+            }]})
+        };
+        let commit = "1.6.0-beta.4.0.20240610221955-50774cd97099";
+        let github = record("GHSA-m5vv-6r4h-3vj9", "GO-2024-2918", commit);
+        let go = record("GO-2024-2918", "GHSA-m5vv-6r4h-3vj9", "1.6.0");
+        let installed = format!("{azidentity}@v1.5.0");
+        let rows = findings(&installed, vec![github.clone(), go]);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].fixed_versions, ["1.6.0"]);
+        // It is all that is known here.
+        let rows = findings(&installed, vec![github]);
+        assert_eq!(rows[0].fixed_versions, [commit]);
     }
 
     #[test]

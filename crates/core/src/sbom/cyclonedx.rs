@@ -166,20 +166,17 @@ fn license_expression(license: &str, operand: fn(&str) -> Option<String>) -> Opt
     (!wants_operand && depth == 0).then_some(out)
 }
 
-/// CycloneDX license entry: an `expression` for compound licenses, an `id` only for a known
-/// SPDX identifier, and a free-form `name` otherwise (an unknown `id` is schema-invalid).
+/// CycloneDX license entry: an `expression` for compound SPDX expressions, an `id` only for a known
+/// SPDX identifier, and a free-form `name` otherwise (an unknown `id` is schema-invalid, and
+/// validators reject other text as an expression).
 fn license_to_cdx(license: &str) -> Value {
     let normalized = normalize_license_expression(license);
-    let compound = [" AND ", " OR ", " WITH "]
-        .iter()
-        .any(|op| normalized.contains(op))
-        || normalized.starts_with('(');
-    if compound {
-        json!({ "expression": normalized })
-    } else if let Some(id) = canonical_spdx_id(&normalized) {
-        json!({ "license": { "id": id } })
-    } else {
-        json!({ "license": { "name": normalized } })
+    if let Some(id) = canonical_spdx_id(&normalized) {
+        return json!({ "license": { "id": id } });
+    }
+    match spdx_license_expression(license) {
+        Some(expression) if expression.contains([' ', '(']) => json!({ "expression": expression }),
+        _ => json!({ "license": { "name": normalized } }),
     }
 }
 
@@ -1341,6 +1338,14 @@ mod license_serialization_tests {
             license_to_cdx("Custom Corp EULA"),
             json!({ "license": { "name": "Custom Corp EULA" } })
         );
+        // From RPM packages: operators do not make text an SPDX expression.
+        for text in [
+            "LGPLv2+ and GPLv3+",
+            "BSD or GPLv2",
+            "Copyright only AND MIT",
+        ] {
+            assert_eq!(license_to_cdx(text), json!({ "license": { "name": text } }));
+        }
     }
 
     #[test]

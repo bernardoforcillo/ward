@@ -3,10 +3,11 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::models::{Completeness, Component, SbomEntity};
 use crate::sbom::cyclonedx::component_ref;
+use crate::sbom::native::installed::mark_installed;
 use crate::sbom::native::util::{
     Known, VCS_URL_PROP, public_vcs_url, record_lifecycle, without_userinfo,
 };
@@ -44,156 +45,183 @@ impl LockfileParser for ComposerLockParser {
         let Ok(Value::Object(root)) = serde_json::from_str::<Value>(content) else {
             return ParsedLockfile::default();
         };
-        let mut parsed: Vec<(Component, Vec<String>)> = Vec::new();
-        let mut name_to_ref: HashMap<String, String> = HashMap::new();
+        parse_packages(&root, manifest)
+    }
+}
 
-        for key in ["packages", "packages-dev"] {
-            let Some(items) = root.get(key).and_then(Value::as_array) else {
+/// Whether `path` is the list of packages that Composer installed, `<vendor>/composer/installed.json`.
+pub(crate) fn is_installed_list(path: &str) -> bool {
+    path.ends_with("/composer/installed.json")
+}
+
+/// The packages in the list that Composer installed, or `None` when it is not such a list. Composer 1
+/// wrote a plain array.
+pub(crate) fn parse_installed_list(content: &str) -> Option<Vec<Component>> {
+    let packages = match serde_json::from_str(content).ok()? {
+        Value::Object(mut root) => root.remove("packages")?,
+        packages => packages,
+    };
+    if !packages.is_array() {
+        return None;
+    }
+    let root = Map::from_iter([("packages".to_string(), packages)]);
+    let mut components = parse_packages(&root, None).components;
+    for component in &mut components {
+        mark_installed(component);
+    }
+    Some(components)
+}
+
+fn parse_packages(root: &Map<String, Value>, manifest: Option<&str>) -> ParsedLockfile {
+    let mut parsed: Vec<(Component, Vec<String>)> = Vec::new();
+    let mut name_to_ref: HashMap<String, String> = HashMap::new();
+
+    for key in ["packages", "packages-dev"] {
+        let Some(items) = root.get(key).and_then(Value::as_array) else {
+            continue;
+        };
+        for item in items {
+            let Some(obj) = item.as_object() else {
                 continue;
             };
-            for item in items {
-                let Some(obj) = item.as_object() else {
-                    continue;
-                };
-                let (Some(name), Some(version)) = (
-                    obj.get("name").and_then(Value::as_str),
-                    obj.get("version").and_then(Value::as_str),
-                ) else {
-                    continue;
-                };
-                let clean_ver = version.trim_start_matches(['v', 'V']);
-                let purl = normalize_purl(Some(&format!("pkg:composer/{name}@{clean_ver}")));
-                let mut hashes = BTreeMap::new();
-                if let Some(shasum) = obj
-                    .get("dist")
-                    .and_then(|d| d.get("shasum"))
-                    .and_then(Value::as_str)
-                    && !shasum.is_empty()
-                {
-                    hashes.insert("SHA-1".to_string(), shasum.to_string());
-                }
-                let licenses: Vec<String> = obj
-                    .get("license")
-                    .and_then(Value::as_array)
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(Value::as_str)
-                            .map(ToString::to_string)
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let requires: Vec<String> = obj
-                    .get("require")
-                    .and_then(Value::as_object)
-                    .map(|req| {
-                        req.keys()
-                            .filter(|k| is_package(k))
-                            .map(|k| k.to_ascii_lowercase())
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let skipped_reason = if purl.is_some() {
-                    None
-                } else {
-                    Some("invalid or missing PURL".to_string())
-                };
-                if let Some(ref p) = purl {
-                    name_to_ref.insert(name.to_ascii_lowercase(), p.clone());
-                }
-                let supplier = obj
-                    .get("authors")
-                    .and_then(Value::as_array)
-                    .and_then(|arr| arr.first())
-                    .and_then(Value::as_object)
-                    .and_then(|a| {
-                        let a_name = a.get("name").and_then(Value::as_str)?.trim();
-                        if a_name.is_empty() {
-                            return None;
-                        }
-                        Some(SbomEntity {
-                            name: a_name.to_string(),
-                            email: a
-                                .get("email")
-                                .and_then(Value::as_str)
-                                .map(|s| s.trim().to_string())
-                                .filter(|s| !s.is_empty()),
-                            url: a
-                                .get("homepage")
-                                .and_then(Value::as_str)
-                                .map(|s| without_userinfo(s.trim()))
-                                .filter(|s| !s.is_empty()),
-                        })
-                    });
-                let mut properties = BTreeMap::new();
-                if let Some(vcs) = obj
-                    .get("source")
-                    .and_then(|s| s.get("url"))
-                    .and_then(Value::as_str)
-                    .and_then(public_vcs_url)
-                {
-                    properties.insert(VCS_URL_PROP.to_string(), vcs);
-                }
-                let mut comp = Component {
-                    component_type: "library".to_string(),
-                    bom_ref: purl.clone(),
-                    name: name.to_string(),
-                    version: Some(clean_ver.to_string()),
-                    purl,
-                    supplier,
-                    licenses,
-                    hashes,
-                    dependencies: Vec::new(),
-                    properties,
-                    skipped_reason,
-                };
-                // `true`, or the name of the package to use instead.
-                match obj.get("abandoned") {
-                    Some(Value::Bool(true)) => record_lifecycle(&mut comp, "abandoned", ""),
-                    Some(Value::String(other)) if !other.trim().is_empty() => {
-                        let note = format!("suggested replacement: {other}");
-                        record_lifecycle(&mut comp, "abandoned", &note);
-                    }
-                    _ => {}
-                }
-                parsed.push((comp, requires));
-            }
-        }
-
-        let mut incomplete = BTreeSet::new();
-        let mut out = Vec::with_capacity(parsed.len());
-        for (mut comp, requires) in parsed {
-            let self_ref = component_ref(&comp);
-            let mut known = Known::default();
-            for req in requires {
-                match name_to_ref.get(&req) {
-                    Some(target) if *target != self_ref => {
-                        known.push(&mut comp.dependencies, target.clone());
-                    }
-                    Some(_) => {}
-                    // Also a virtual package that another one provides or replaces.
-                    None => {
-                        incomplete.insert(self_ref.clone());
-                    }
-                }
-            }
-            out.push(comp);
-        }
-        let manifest = manifest.and_then(|m| serde_json::from_str::<Value>(m).ok());
-        let roots = manifest.as_ref().and_then(Value::as_object).map(|m| {
-            let mut roots = Roots::default();
-            for name in ["require", "require-dev"]
-                .iter()
-                .filter_map(|key| m.get(*key).and_then(Value::as_object))
-                .flat_map(|deps| deps.keys())
-                .filter(|name| is_package(name))
+            let (Some(name), Some(version)) = (
+                obj.get("name").and_then(Value::as_str),
+                obj.get("version").and_then(Value::as_str),
+            ) else {
+                continue;
+            };
+            let clean_ver = version.trim_start_matches(['v', 'V']);
+            let purl = normalize_purl(Some(&format!("pkg:composer/{name}@{clean_ver}")));
+            let mut hashes = BTreeMap::new();
+            if let Some(shasum) = obj
+                .get("dist")
+                .and_then(|d| d.get("shasum"))
+                .and_then(Value::as_str)
+                && !shasum.is_empty()
             {
-                let target = name_to_ref.get(&name.to_ascii_lowercase());
-                roots.add(target.map(String::as_str));
+                hashes.insert("SHA-1".to_string(), shasum.to_string());
             }
-            roots
-        });
-        ParsedLockfile::new(out, Completeness::Complete, incomplete, roots)
+            let licenses: Vec<String> = obj
+                .get("license")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(ToString::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let requires: Vec<String> = obj
+                .get("require")
+                .and_then(Value::as_object)
+                .map(|req| {
+                    req.keys()
+                        .filter(|k| is_package(k))
+                        .map(|k| k.to_ascii_lowercase())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let skipped_reason = if purl.is_some() {
+                None
+            } else {
+                Some("invalid or missing PURL".to_string())
+            };
+            if let Some(ref p) = purl {
+                name_to_ref.insert(name.to_ascii_lowercase(), p.clone());
+            }
+            let supplier = obj
+                .get("authors")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.first())
+                .and_then(Value::as_object)
+                .and_then(|a| {
+                    let a_name = a.get("name").and_then(Value::as_str)?.trim();
+                    if a_name.is_empty() {
+                        return None;
+                    }
+                    Some(SbomEntity {
+                        name: a_name.to_string(),
+                        email: a
+                            .get("email")
+                            .and_then(Value::as_str)
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty()),
+                        url: a
+                            .get("homepage")
+                            .and_then(Value::as_str)
+                            .map(|s| without_userinfo(s.trim()))
+                            .filter(|s| !s.is_empty()),
+                    })
+                });
+            let mut properties = BTreeMap::new();
+            if let Some(vcs) = obj
+                .get("source")
+                .and_then(|s| s.get("url"))
+                .and_then(Value::as_str)
+                .and_then(public_vcs_url)
+            {
+                properties.insert(VCS_URL_PROP.to_string(), vcs);
+            }
+            let mut comp = Component {
+                component_type: "library".to_string(),
+                bom_ref: purl.clone(),
+                name: name.to_string(),
+                version: Some(clean_ver.to_string()),
+                purl,
+                supplier,
+                licenses,
+                hashes,
+                dependencies: Vec::new(),
+                properties,
+                skipped_reason,
+            };
+            // `true`, or the name of the package to use instead.
+            match obj.get("abandoned") {
+                Some(Value::Bool(true)) => record_lifecycle(&mut comp, "abandoned", ""),
+                Some(Value::String(other)) if !other.trim().is_empty() => {
+                    let note = format!("suggested replacement: {other}");
+                    record_lifecycle(&mut comp, "abandoned", &note);
+                }
+                _ => {}
+            }
+            parsed.push((comp, requires));
+        }
     }
+
+    let mut incomplete = BTreeSet::new();
+    let mut out = Vec::with_capacity(parsed.len());
+    for (mut comp, requires) in parsed {
+        let self_ref = component_ref(&comp);
+        let mut known = Known::default();
+        for req in requires {
+            match name_to_ref.get(&req) {
+                Some(target) if *target != self_ref => {
+                    known.push(&mut comp.dependencies, target.clone());
+                }
+                Some(_) => {}
+                // Also a virtual package that another one provides or replaces.
+                None => {
+                    incomplete.insert(self_ref.clone());
+                }
+            }
+        }
+        out.push(comp);
+    }
+    let manifest = manifest.and_then(|m| serde_json::from_str::<Value>(m).ok());
+    let roots = manifest.as_ref().and_then(Value::as_object).map(|m| {
+        let mut roots = Roots::default();
+        for name in ["require", "require-dev"]
+            .iter()
+            .filter_map(|key| m.get(*key).and_then(Value::as_object))
+            .flat_map(|deps| deps.keys())
+            .filter(|name| is_package(name))
+        {
+            let target = name_to_ref.get(&name.to_ascii_lowercase());
+            roots.add(target.map(String::as_str));
+        }
+        roots
+    });
+    ParsedLockfile::new(out, Completeness::Complete, incomplete, roots)
 }
 
 #[cfg(test)]

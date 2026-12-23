@@ -3,6 +3,7 @@
 pub mod compliance;
 pub mod cyclonedx;
 pub mod diff;
+pub(crate) mod fedora_license;
 pub mod native;
 pub mod purl;
 pub mod signature;

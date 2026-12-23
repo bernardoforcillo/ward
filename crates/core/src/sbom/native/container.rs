@@ -17,9 +17,11 @@
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
+use std::hash::{BuildHasher, RandomState};
 use std::io::{self, BufReader, Read};
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use flate2::read::MultiGzDecoder;
@@ -33,17 +35,22 @@ use crate::http::{self, HTTP_TIMEOUT};
 use crate::models::{
     Component, DISTRIBUTION_PACKAGE_PROP, SbomDocument, SbomMetadata, SbomTool, UnreadInput,
 };
+use crate::sbom::cyclonedx::component_ref;
 use crate::sbom::native::binaries::{
-    go_buildinfo_blob_from_reader, inspect_binary_bytes, is_executable_magic,
+    AuditBudget, MAIN_MODULE_TYPE, inspect_bytes, inspect_reader, is_executable_magic,
 };
+use crate::sbom::native::composer::{is_installed_list, parse_installed_list};
 use crate::sbom::native::coverage::{UNSUPPORTED_LOCKFILES, list_files};
 use crate::sbom::native::debian_copyright;
 use crate::sbom::native::dotnet::is_deps_json;
 use crate::sbom::native::inputs::{check_input, find_undecodable};
-use crate::sbom::native::installed::{InstalledKind, installed_kind, parse_installed};
+use crate::sbom::native::installed::{
+    Identity, InstalledKind, installed_kind, npm_identity, parse_application, parse_installed,
+};
 use crate::sbom::native::jar::{
     ArchiveBudget, JavaArchive, MAX_ARCHIVE_BYTES, is_java_archive, read_archive,
 };
+use crate::sbom::native::locked::{self, Installed, Lockfile};
 use crate::sbom::native::os_packages::{
     detect_os_distro, os_release_value, parse_apk_installed_for_release,
     parse_dpkg_status_for_release,
@@ -71,13 +78,15 @@ const MAX_LAYERS: usize = 4096;
 const MAX_RETAINED_BYTES: u64 = 1024 * 1024 * 1024;
 /// Largest lockfile or text package database in a layer.
 const MAX_TEXT_FILE_BYTES: u64 = 64 * 1024 * 1024;
-/// Binaries above this size are streamed for Go `BuildInfo` only.
+/// Binaries above this size are streamed instead of kept in memory.
 const MAX_BINARY_FILE_BYTES: u64 = 32 * 1024 * 1024;
 /// Most bytes of tar headers (long names, PAX records) allowed between two entries, because the
 /// tar reader keeps those in memory.
 const MAX_ENTRY_HEADER_BYTES: u64 = 4 * 1024 * 1024;
 /// Bookkeeping cost charged for each retained path.
 const RETAINED_ENTRY_OVERHEAD: u64 = 64;
+/// Memory for the hash of a path, in a table that is up to half empty.
+const RETAINED_HASH_BYTES: u64 = 16;
 /// Most links followed from a layer name to the file holding it in a `docker save` archive.
 const MAX_LINK_HOPS: usize = 16;
 
@@ -246,6 +255,7 @@ struct Budget {
     entries: Cell<u64>,
     retained: Cell<u64>,
     archives: ArchiveBudget,
+    audit: AuditBudget,
 }
 
 impl Budget {
@@ -260,6 +270,7 @@ impl Budget {
             entries: Cell::new(MAX_IMAGE_ENTRIES),
             retained: Cell::new(MAX_RETAINED_BYTES),
             archives: ArchiveBudget::new(time),
+            audit: AuditBudget::default(),
         }
     }
 
@@ -276,15 +287,20 @@ impl Budget {
     fn for_second_pass(&self) -> Self {
         Self {
             retained: self.retained.clone(),
+            audit: self.audit.clone(),
             ..Self::within(self.archives.time())
         }
     }
 
     /// Account for a path and `len` bytes that stay in memory until the image is analyzed.
     fn retain(&self, path: &str, len: u64) -> io::Result<()> {
-        let amount = len
-            .saturating_add(path.len() as u64)
-            .saturating_add(RETAINED_ENTRY_OVERHEAD);
+        self.retain_bytes(
+            len.saturating_add(path.len() as u64)
+                .saturating_add(RETAINED_ENTRY_OVERHEAD),
+        )
+    }
+
+    fn retain_bytes(&self, amount: u64) -> io::Result<()> {
         Self::spend(&self.retained, amount, "1 GiB of package metadata")
     }
 }
@@ -496,18 +512,15 @@ fn is_interesting_os_file(path: &str) -> bool {
         || path == "usr/lib/os-release"
         || path == "var/lib/dpkg/status"
         || path.starts_with("var/lib/dpkg/status.d/")
-        || path == "lib/apk/db/installed"
+        || is_apk_database(path)
         || matches!(path, owners::APK_REPOSITORIES | owners::APK_WORLD)
         || owners::md5sums_package(path).is_some()
         || owners::is_installer(path)
 }
 
-fn is_candidate_binary_path(path: &str) -> bool {
-    path.starts_with("usr/local/bin/")
-        || path.starts_with("usr/bin/")
-        || path.starts_with("bin/")
-        || path.starts_with("app/")
-        || path.starts_with("opt/")
+/// Wolfi and Chainguard keep the database in `usr/lib`, and `lib` is a link to it.
+fn is_apk_database(path: &str) -> bool {
+    matches!(path, "lib/apk/db/installed" | "usr/lib/apk/db/installed")
 }
 
 /// Package names that distroless Azure Linux images list next to the complete `container-manifest-2`.
@@ -548,44 +561,218 @@ fn is_in_source_cache(path: &str) -> bool {
             .any(|w| w[..2] == ["registry", "src"] && is_registry(w[2]))
 }
 
-/// Whether installed-package metadata at `path` describes a package the image can load, and not
-/// test data of a project or another package. pnpm, Bun, Deno and Yarn keep packages one level deeper, in
-/// `node_modules/.pnpm/<id>/node_modules/<name>`.
-fn is_installed_package(kind: InstalledKind, path: &str) -> bool {
-    if is_in_source_cache(path) {
-        return false;
-    }
-    let dirs: Vec<&str> = parent_dir(path).split('/').collect();
-    let first = dirs.iter().position(|dir| *dir == "node_modules");
-    let mut rest = match (kind, first) {
-        (InstalledKind::PythonMetadata, first) => return first.is_none(),
-        (InstalledKind::NpmPackageJson, None) => return false,
-        (InstalledKind::NpmPackageJson, Some(first)) => {
-            // nvm, for example, ships an empty `test/.../node_modules/foo/package.json`.
-            let is_test_data = |dir: &&str| {
-                matches!(
-                    *dir,
-                    "test" | "tests" | "__tests__" | "fixtures" | "mocks" | "__mocks__"
-                )
-            };
-            if dirs[..first].iter().any(is_test_data) {
-                return false;
-            }
-            &dirs[first..]
+/// Folders in `node_modules` where pnpm, Bun, Deno, Yarn and npm keep each package, or the package
+/// with its dependencies, in a folder of its own.
+const NPM_STORES: [&str; 4] = [".pnpm", ".bun", ".deno", ".store"];
+
+/// Where a path lies among the npm packages of an image.
+struct NpmPlace<'a> {
+    /// Folder that holds the outermost `node_modules`.
+    root: &'a str,
+    /// Folder of the innermost package around the path, or of the package that the path is. Empty
+    /// for what is in no package.
+    folder: &'a str,
+    /// How many packages the path is in. One in another is a dependency of its own or bundled.
+    depth: usize,
+    /// What follows `folder`, or `root` without one.
+    rest: &'a str,
+}
+
+/// Follow `path` through the `node_modules` folders that Node.js loads packages from. `None` when it
+/// is in none, or in test data of a project or in a source cache.
+///
+/// Packages are in `node_modules/<name>`, `node_modules/.pnpm/<id>/node_modules/<name>` and the like,
+/// or in `node_modules/.store/<slug>/package`.
+fn npm_place(path: &str) -> Option<NpmPlace<'_>> {
+    let mut at = 0;
+    for dir in path.split('/') {
+        if dir == "node_modules" {
+            break;
         }
-    };
-    while let ["node_modules", name, tail @ ..] = rest {
-        rest = match tail {
-            [_, tail @ ..]
-                if name.starts_with('@')
-                    || matches!(*name, ".pnpm" | ".bun" | ".deno" | ".store") =>
-            {
-                tail
-            }
-            tail => tail,
-        };
+        // nvm, for example, ships an empty `test/.../node_modules/foo/package.json`.
+        if is_test_data(&dir) {
+            return None;
+        }
+        at += dir.len() + 1;
     }
-    rest.is_empty()
+    if at >= path.len() || is_in_source_cache(path) {
+        return None;
+    }
+    let mut place = NpmPlace {
+        root: path[..at].trim_end_matches('/'),
+        folder: "",
+        depth: 0,
+        rest: &path[at..],
+    };
+    while let Some(tail) = place.rest.strip_prefix("node_modules/") {
+        let mut parts = tail.split('/');
+        let first = parts.next().unwrap_or_default();
+        let (count, is_package) = match (first, parts.next(), parts.next()) {
+            (".store", Some(_), Some("package")) => (3, true),
+            // The packages all others may load.
+            (store, Some("node_modules"), _) if NPM_STORES.contains(&store) => (1, false),
+            (store, _, _) if NPM_STORES.contains(&store) => (2, false),
+            (scope, _, _) if scope.starts_with('@') => (2, true),
+            (other, _, _) if other.starts_with('.') => break,
+            _ => (1, true),
+        };
+        let Some(len) = tail
+            .split('/')
+            .take(count)
+            .map(|part| part.len() + 1)
+            .reduce(|a, b| a + b)
+        else {
+            break;
+        };
+        let is_whole = tail.split('/').take(count).count() == count;
+        let end = path.len() - tail.len() + len - 1;
+        if !is_whole || end == path.len() && !is_package {
+            break;
+        }
+        if is_package {
+            place.folder = &path[..end];
+            place.depth += 1;
+        }
+        place.rest = path[end..].trim_start_matches('/');
+    }
+    Some(place)
+}
+
+impl NpmPlace<'_> {
+    /// Whether a symbolic link here stands for a package, its `package.json` or several packages.
+    /// Links to commands and within packages do not matter.
+    fn holds_packages(&self) -> bool {
+        match self.rest.strip_prefix("node_modules/") {
+            Some(tail) => {
+                let first = tail.split('/').next().unwrap_or_default();
+                NPM_STORES.contains(&first)
+                    || !tail.contains('/') && !matches!(tail, ".bin" | ".cache")
+            }
+            None => match self.rest {
+                "" | "package.json" => !self.folder.is_empty(),
+                rest => rest == "node_modules",
+            },
+        }
+    }
+}
+
+/// The folder of the package that the file at `path` is in, with `/` at the end.
+fn npm_package_folder(path: &str) -> Option<&str> {
+    let place = npm_place(path)?;
+    let has_file = !place.rest.is_empty() && !place.rest.starts_with("node_modules/");
+    let is_inside = !place.folder.is_empty() && has_file;
+    is_inside.then(|| &path[..=place.folder.len()])
+}
+
+/// Whether installed-package metadata at `path` describes a package the image can load, and not
+/// test data of a project or another package.
+fn is_installed_package(kind: InstalledKind, path: &str) -> bool {
+    match kind {
+        InstalledKind::PythonMetadata => {
+            !is_in_source_cache(path) && !path.split('/').any(|dir| dir == "node_modules")
+        }
+        InstalledKind::NpmPackageJson => npm_place(path)
+            .is_some_and(|place| !place.folder.is_empty() && place.rest == "package.json"),
+    }
+}
+
+fn is_test_data(dir: &&str) -> bool {
+    matches!(
+        *dir,
+        "test" | "tests" | "__tests__" | "fixtures" | "mocks" | "__mocks__"
+    )
+}
+
+/// Whether `path` can be the `package.json` of an application, which is not installed as a package.
+fn is_application_manifest(path: &str) -> bool {
+    file_name(path) == "package.json"
+        && !is_in_third_party_package(path)
+        && !parent_dir(path).split('/').any(|dir| is_test_data(&dir))
+}
+
+/// Whether the packages an image has of `ecosystem` are visible around the lockfile at `path`,
+/// because it belongs to one of them.
+fn is_in_installed_package(path: &str, ecosystem: &str) -> bool {
+    parent_dir(path).split('/').any(|dir| match dir {
+        "node_modules" => ecosystem == "npm",
+        "site-packages" | "dist-packages" => ecosystem == "pypi",
+        _ => false,
+    })
+}
+
+/// Whether npm packages are installed in the `node_modules` next to the file at `path`.
+fn has_installed_npm(files: &BTreeMap<&str, &LayerFile>, path: &str) -> bool {
+    let modules = beside(path, "node_modules/");
+    files
+        .range::<str, _>((Bound::Included(modules.as_str()), Bound::Unbounded))
+        .map(|(path, _)| *path)
+        .take_while(|path| path.starts_with(&modules))
+        .any(|path| installed_kind(path) == Some(InstalledKind::NpmPackageJson))
+}
+
+/// Whether the lockfile at `path` came with a package that Composer installed.
+fn is_in_composer_package(files: &BTreeMap<&str, &LayerFile>, path: &str) -> bool {
+    file_name(path) == "composer.lock"
+        && std::iter::successors(Some(path), |path| {
+            path.contains('/').then(|| parent_dir(path))
+        })
+        .any(|dir| files.contains_key(format!("{dir}/composer/installed.json").as_str()))
+}
+
+/// Whether the symbolic link at `path` to `target` stands for a package that is in the image and says
+/// what it is. Links to several packages at once are not followed. `read` keeps what was found out
+/// about each file, which many links can share.
+fn leads_to_package(
+    files: &BTreeMap<&str, &LayerFile>,
+    read: &mut HashMap<String, bool>,
+    path: &str,
+    target: &str,
+) -> bool {
+    let is_package = |place: NpmPlace<'_>| match place.rest {
+        PACKAGE_JSON => Some(true),
+        "" => Some(false),
+        _ => None,
+    };
+    let Some(is_file) = npm_place(path).and_then(is_package) else {
+        return false;
+    };
+    let mut target = target.to_string();
+    for _ in 0..MAX_LINK_HOPS {
+        let file = match is_file {
+            true => target.clone(),
+            false => format!("{target}/{PACKAGE_JSON}"),
+        };
+        // Others are not read as one.
+        if file_name(&file) != PACKAGE_JSON {
+            return false;
+        }
+        let next = files.get(file.as_str()).or(files.get(target.as_str()));
+        match next {
+            Some(LayerFile::Manifest(identity)) => return *identity != Identity::Damaged,
+            Some(LayerFile::Text(bytes)) => {
+                return *read.entry(file).or_insert_with(|| {
+                    npm_identity(&check_input(PACKAGE_JSON, bytes).text) != Identity::Damaged
+                });
+            }
+            Some(LayerFile::Symlink(next)) => target.clone_from(next),
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Name of the npm package in the folder `dir`, or what else follows its `node_modules`.
+fn npm_folder(dir: &str) -> &str {
+    let name = |dir: &str| dir.rfind("node_modules/").map(|at| at + 13);
+    &dir[name(dir).unwrap_or(0)..]
+}
+
+/// The path of `name` in the folder of the file at `path`.
+fn beside(path: &str, name: &str) -> String {
+    match parent_dir(path) {
+        "" => name.to_string(),
+        dir => format!("{dir}/{name}"),
+    }
 }
 
 fn file_name(path: &str) -> &str {
@@ -596,8 +783,8 @@ fn parent_dir(path: &str) -> &str {
     path.rsplit_once('/').map_or("", |(dir, _)| dir)
 }
 
-/// Parsers for a lockfile in an image. The `npm-shrinkwrap.json` a package was published with is
-/// not one: its `node_modules` directory shows what is installed.
+/// Parsers for a lockfile in an image. One that a package was published with is none, such as the
+/// `yarn.lock` in `node_modules/a`: the `node_modules` directories show what is installed.
 fn image_parsers<'a>(
     parsers: &'a [Box<dyn LockfileParser>],
     path: &str,
@@ -605,7 +792,9 @@ fn image_parsers<'a>(
     if file_name(path) == "npm-shrinkwrap.json" && is_in_third_party_package(path) {
         return Vec::new();
     }
-    matching_parsers(parsers, Path::new(path))
+    let mut matching = matching_parsers(parsers, Path::new(path));
+    matching.retain(|parser| !is_in_installed_package(path, parser.ecosystem()));
+    matching
 }
 
 /// How a relevant file of a layer is read.
@@ -616,29 +805,74 @@ enum FileKind {
     /// JAR, WAR or EAR.
     Archive,
     Unsupported,
+    /// Only its presence matters.
+    Marker,
+    /// A `package.json` that is not where packages are installed. A lockfile entry can be there.
+    Manifest,
 }
 
-fn file_kind(path: &str, parsers: &[Box<dyn LockfileParser>]) -> Option<FileKind> {
+/// How to read the file at `path`. One whose name says nothing may be an executable.
+fn file_kind(path: &str, parsers: &[Box<dyn LockfileParser>]) -> FileKind {
     if is_interesting_os_file(path)
         || rpm::is_write_ahead_log(path)
         || installed_kind(path).is_some()
         || debian_copyright::package_of(path).is_some()
         || !image_parsers(parsers, path).is_empty()
+        || is_application_manifest(path)
+        || is_installed_list(path)
     {
-        return Some(FileKind::Text);
+        return FileKind::Text;
     }
     if is_java_archive(path) {
-        return Some(FileKind::Archive);
+        return FileKind::Archive;
     }
     let name = file_name(path);
+    let is_record = NPM_RECORDS.contains(&name) && file_name(parent_dir(path)) == "node_modules";
+    if PNP_FILES.contains(&name) || is_record {
+        return FileKind::Marker;
+    }
+    if name == "package.json" {
+        return FileKind::Manifest;
+    }
     let unsupported = UNSUPPORTED_LOCKFILES
         .iter()
         .any(|(known, _)| *known == name);
-    if path == RPM_NAMES_ONLY || unsupported || name == "npm-shrinkwrap.json" {
-        return Some(FileKind::Unsupported);
+    if path == RPM_NAMES_ONLY
+        || unsupported
+        || name == "npm-shrinkwrap.json"
+        || !matching_parsers(parsers, Path::new(path)).is_empty()
+    {
+        return FileKind::Unsupported;
     }
-    is_candidate_binary_path(path).then_some(FileKind::Binary)
+    FileKind::Binary
 }
+
+const PACKAGE_JSON: &str = "package.json";
+
+/// With one of these next to `yarn.lock`, Yarn runs packages from archives, without `node_modules`.
+const PNP_FILES: [&str; 2] = [".pnp.cjs", ".pnp.js"];
+
+/// What npm 7, pnpm, Yarn Classic and the `node-modules` linker of Yarn 2 write into `node_modules`
+/// when they install a lockfile. Bun, npm 6 and the `pnpm` linker of Yarn leave no such record. It is
+/// also missing when only some packages were copied into the image, next to a bundle.
+const NPM_RECORDS: [&str; 4] = [
+    ".modules.yaml",
+    ".package-lock.json",
+    ".yarn-integrity",
+    ".yarn-state.yml",
+];
+
+/// Property with the paths of the executables that a Go main module was found in.
+const BINARY_PATH_PROP: &str = "ward:binary_path";
+
+/// Lockfiles whose packages are installed in the `node_modules` next to them. Deno has its own cache.
+const NPM_LOCKFILES: [&str; 5] = [
+    "bun.lock",
+    "npm-shrinkwrap.json",
+    "package-lock.json",
+    "pnpm-lock.yaml",
+    "yarn.lock",
+];
 
 /// A path removed from the lower layers.
 struct Whiteout {
@@ -696,21 +930,57 @@ impl<R: Read> Read for HashingReader<R> {
 enum LayerFile {
     /// Lockfile, package database or installed package metadata.
     Text(Vec<u8>),
-    /// Components found in an executable, which is not kept itself.
-    Binary(Vec<Component>),
+    /// Components found in an executable, which is not kept itself, and why it was not read in full.
+    Binary(Vec<Component>, Option<&'static str>),
+    /// Whose `package.json` it is, at a place where no packages are installed.
+    Manifest(Identity),
+    /// Symbolic link that stands for npm packages, with its target.
+    Symlink(String),
     /// What a Java archive holds, which is not kept itself.
     Archive(JavaArchive),
     /// Package data Ward does not read, because of its format or its place.
     Unsupported,
+    /// A file whose presence matters, not its content. With `/` at the end of the path: a folder of
+    /// an npm package that has files.
+    Marker,
     /// Hard link to a file whose content was not kept when the link was read.
     Link { target: String, kind: FileKind },
+}
+
+/// A set of paths that keeps only a hash of each: an image can have millions. Nobody can choose
+/// paths with the same hash, because the hash is seeded at random.
+#[derive(Default)]
+struct PathSet(HashSet<u64>);
+
+impl PathSet {
+    /// Hash of `path`, the same in every set.
+    fn hash(path: &str) -> u64 {
+        static SEED: LazyLock<RandomState> = LazyLock::new(RandomState::new);
+        SEED.hash_one(path)
+    }
+
+    fn insert(&mut self, path: &str) {
+        self.0.insert(Self::hash(path));
+    }
+
+    fn remove(&mut self, path: &str) {
+        if !self.0.is_empty() {
+            self.0.remove(&Self::hash(path));
+        }
+    }
+
+    fn contains(&self, path: &str) -> bool {
+        !self.0.is_empty() && self.0.contains(&Self::hash(path))
+    }
 }
 
 /// Changes one layer makes to the image filesystem.
 #[derive(Default)]
 struct LayerDelta {
     whiteouts: Vec<Whiteout>,
-    /// `None` marks a path that replaces a file of a lower layer with irrelevant content.
+    /// Files without content that matters. They replace those of the lower layers.
+    irrelevant: PathSet,
+    /// `None` marks a hard link to irrelevant content, which replaces a file of a lower layer too.
     files: BTreeMap<String, Option<LayerFile>>,
 }
 
@@ -737,7 +1007,7 @@ impl LayerDelta {
         }
         // `None` marks a symbolic link, device or pipe.
         let mut targets: HashMap<String, Option<Option<LayerFile>>> = HashMap::new();
-        let mut inspected = Inspected::default();
+        let mut inspected = InspectedText::default();
         for_each_tar_entry(reader, budget, false, |path, entry| {
             if let Some(linked) = hard_link_target(entry) {
                 let Some(slot) = self.files.get_mut(path) else {
@@ -755,7 +1025,11 @@ impl LayerDelta {
                             *slot = content;
                         }
                     }
-                    // Ignored like the first name of the same symbolic link, device or pipe.
+                    // A second name of a symbolic link, device or pipe.
+                    Some(None) if npm_place(path).is_some_and(|p| p.holds_packages()) => {
+                        *slot = Some(LayerFile::Symlink(String::new()));
+                    }
+                    // Ignored like the first one.
                     Some(None) => {
                         self.files.remove(path);
                     }
@@ -785,6 +1059,16 @@ fn is_regular_file(kind: tar::EntryType) -> bool {
     kind.is_file() || kind.is_contiguous() || kind.is_gnu_sparse()
 }
 
+/// Path that the symbolic link at `path` points to.
+fn symlink_target(path: &str, entry: &tar::Entry<'_, TarStream<'_>>) -> String {
+    let target = entry.link_name_bytes().unwrap_or_default();
+    let target = String::from_utf8_lossy(&target);
+    match target.starts_with('/') {
+        true => normalize_tar_path(&target),
+        false => normalize_tar_path(&format!("{}/{target}", parent_dir(path))),
+    }
+}
+
 fn hard_link_target(entry: &tar::Entry<'_, TarStream<'_>>) -> Option<String> {
     if !entry.header().entry_type().is_hard_link() {
         return None;
@@ -794,7 +1078,7 @@ fn hard_link_target(entry: &tar::Entry<'_, TarStream<'_>>) -> Option<String> {
 }
 
 /// Components of text files that executables are linked to, by path; `None` for no executable.
-type Inspected = HashMap<String, Option<Vec<Component>>>;
+type InspectedText = HashMap<String, Option<(Vec<Component>, Option<&'static str>)>>;
 
 /// What a hard link of `kind` to `target` with `content` holds; `None` when `content` was not read
 /// in a way that answers it.
@@ -802,7 +1086,7 @@ fn linked_content(
     target: &str,
     content: &Option<LayerFile>,
     kind: FileKind,
-    inspected: &mut Inspected,
+    inspected: &mut InspectedText,
     budget: &Budget,
 ) -> io::Result<Option<Option<LayerFile>>> {
     Ok(match (content, kind) {
@@ -810,28 +1094,51 @@ fn linked_content(
             budget.retain("", bytes.len() as u64)?;
             Some(Some(LayerFile::Text(bytes.clone())))
         }
+        (Some(LayerFile::Text(bytes)), FileKind::Manifest) => {
+            // It is read again for each link.
+            budget.retain("", bytes.len() as u64)?;
+            Some(Some(read_manifest(bytes, budget)?))
+        }
+        (Some(LayerFile::Manifest(identity)), FileKind::Manifest) => {
+            budget.retain("", identity.size())?;
+            Some(Some(LayerFile::Manifest(identity.clone())))
+        }
         (Some(LayerFile::Text(bytes)), FileKind::Binary) => {
             if !inspected.contains_key(target) {
-                let found = is_executable_magic(bytes).then(|| inspect_binary_bytes(bytes));
-                budget.retain(
-                    target,
-                    components_size(found.as_deref().unwrap_or_default()),
-                )?;
+                let found = is_executable_magic(bytes).then(|| inspect_bytes(bytes, &budget.audit));
+                let found = found
+                    .map(|found| (found.components, found.problem))
+                    .filter(|(found, problem)| !found.is_empty() || problem.is_some());
+                let size = found
+                    .as_ref()
+                    .map_or(0, |(found, _)| components_size(found));
+                budget.retain(target, size)?;
                 inspected.insert(target.to_string(), found);
             }
-            let components = inspected.get(target).and_then(Option::as_ref);
-            budget.retain("", components.map_or(0, |c| components_size(c)))?;
-            Some(components.cloned().map(LayerFile::Binary))
+            let found = inspected.get(target).and_then(Option::as_ref);
+            budget.retain("", found.map_or(0, |(found, _)| components_size(found)))?;
+            Some(found.map(|(found, problem)| LayerFile::Binary(found.clone(), *problem)))
         }
-        (Some(LayerFile::Binary(components)), FileKind::Binary) => {
+        (Some(LayerFile::Binary(components, problem)), FileKind::Binary) => {
             budget.retain("", components_size(components))?;
-            Some(Some(LayerFile::Binary(components.clone())))
+            Some(Some(LayerFile::Binary(components.clone(), *problem)))
         }
         (Some(LayerFile::Archive(archive)), FileKind::Archive) => {
             budget.retain("", archive_size(archive))?;
             Some(Some(LayerFile::Archive(archive.clone())))
         }
-        (None, FileKind::Binary) => Some(None),
+        // None of these is an executable.
+        (
+            None
+            | Some(
+                LayerFile::Archive(_)
+                | LayerFile::Manifest(_)
+                | LayerFile::Symlink(_)
+                | LayerFile::Unsupported
+                | LayerFile::Marker,
+            ),
+            FileKind::Binary,
+        ) => Some(None),
         _ => None,
     })
 }
@@ -879,6 +1186,12 @@ fn archive_size(archive: &JavaArchive) -> u64 {
     components_size(&archive.components) + (unread + damaged) as u64
 }
 
+fn read_manifest(bytes: &[u8], budget: &Budget) -> io::Result<LayerFile> {
+    let identity = npm_identity(&check_input(PACKAGE_JSON, bytes).text);
+    budget.retain("", identity.size())?;
+    Ok(LayerFile::Manifest(identity))
+}
+
 /// Read a Java archive in a layer. One that is damaged or too large is noted, like a damaged
 /// lockfile, and does not stop the scan.
 fn read_layer_archive(
@@ -912,7 +1225,7 @@ fn read_layer(
     hash: bool,
 ) -> Result<(LayerDelta, Option<String>)> {
     let mut layer = LayerDelta::default();
-    let mut inspected = Inspected::default();
+    let mut inspected = InspectedText::default();
     let diff_id = for_each_tar_entry(reader, budget, hash, |path, entry| {
         if let Some(whiteout) = parse_whiteout(path) {
             budget.retain(path, 0)?;
@@ -921,19 +1234,43 @@ fn read_layer(
         }
         let link = hard_link_target(entry);
         if link.is_none() && !is_regular_file(entry.header().entry_type()) {
+            if entry.header().entry_type().is_symlink()
+                && npm_place(path).is_some_and(|place| place.holds_packages())
+            {
+                let target = symlink_target(path, entry);
+                budget.retain(path, target.len() as u64)?;
+                layer.irrelevant.remove(path);
+                let link = Some(LayerFile::Symlink(target));
+                layer.files.insert(path.to_string(), link);
+            }
             return Ok(());
         }
-        let Some(kind) = file_kind(path, parsers) else {
-            return Ok(());
-        };
-        let content = if kind == FileKind::Unsupported {
+        if let Some(folder) = npm_package_folder(path)
+            && !layer.files.contains_key(folder)
+        {
+            budget.retain(folder, 0)?;
+            let marker = Some(LayerFile::Marker);
+            layer.files.insert(folder.to_string(), marker);
+        }
+        let kind = file_kind(path, parsers);
+        let content = if kind == FileKind::Marker {
+            Some(LayerFile::Marker)
+        } else if kind == FileKind::Unsupported {
             (link.is_some() || entry.size() > 0).then_some(LayerFile::Unsupported)
         } else if let Some(target) = link {
             let known = match layer.files.get(&target) {
                 Some(content) => linked_content(&target, content, kind, &mut inspected, budget)?,
+                None if kind == FileKind::Binary && layer.irrelevant.contains(&target) => {
+                    Some(None)
+                }
                 None => None,
             };
             known.unwrap_or(Some(LayerFile::Link { target, kind }))
+        } else if kind == FileKind::Manifest {
+            let mut bytes = Vec::new();
+            entry.take(MAX_TEXT_FILE_BYTES).read_to_end(&mut bytes)?;
+            // Cut off, it is damaged.
+            Some(read_manifest(&bytes, budget)?)
         } else if kind == FileKind::Archive {
             let archive = read_layer_archive(path, entry, budget);
             Some(archive.map_err(|e| WardError::Config(format!("cannot read {path}: {e}")))?)
@@ -943,9 +1280,16 @@ fn read_layer(
                 other => other,
             })?
         };
-        budget.retain(path, 0)?;
         inspected.remove(path);
-        layer.files.insert(path.to_string(), content);
+        if content.is_some() {
+            budget.retain(path, 0)?;
+            layer.irrelevant.remove(path);
+            layer.files.insert(path.to_string(), content);
+        } else {
+            budget.retain_bytes(RETAINED_HASH_BYTES)?;
+            layer.files.remove(path);
+            layer.irrelevant.insert(path);
+        }
         Ok(())
     })?;
     Ok((layer, diff_id))
@@ -953,7 +1297,7 @@ fn read_layer(
 
 /// Most bytes of the text or package database at `path`; `None` for an executable.
 fn text_limit(path: &str, kind: FileKind) -> Option<u64> {
-    (kind == FileKind::Text).then(|| match rpm::database_root(path) {
+    matches!(kind, FileKind::Text | FileKind::Manifest).then(|| match rpm::database_root(path) {
         Some(_) => rpm::MAX_RPM_DATABASE_BYTES,
         None => MAX_TEXT_FILE_BYTES,
     })
@@ -982,46 +1326,67 @@ fn read_layer_file(
     if len < head.len() || !is_executable_magic(&head) {
         return Ok(None);
     }
+    // Java classes start like Mach-O files for several architectures, of which there are few.
+    let (next, _) = read_magic(entry)?;
+    if head == [0xCA, 0xFE, 0xBA, 0xBE] && u32::from_be_bytes(next) >= 45 {
+        return Ok(None);
+    }
     if size > MAX_IMAGE_BYTES {
         return Err(WardError::Config(format!(
             "{path} is larger than {MAX_IMAGE_BYTES} bytes"
         )));
     }
-    let mut reader = head.as_slice().chain(entry);
-    let mut components;
+    let mut reader = head.as_slice().chain(next.as_slice()).chain(entry);
+    let mut found;
     if size <= MAX_BINARY_FILE_BYTES {
         let mut bytes = Vec::new();
         reader.read_to_end(&mut bytes)?;
-        components = inspect_binary_bytes(&bytes);
-        if !components.is_empty() {
-            record_file_digest(&mut components, Sha256::digest(&bytes));
+        found = inspect_bytes(&bytes, &budget.audit);
+        if !found.components.is_empty() {
+            record_file_digest(&mut found.components, Sha256::digest(&bytes));
         }
     } else {
-        // Large (typically Go) binaries are streamed for a compact BuildInfo summary.
         let mut reader = HashingReader {
             inner: reader,
             hasher: Sha256::new(),
         };
-        let summary = go_buildinfo_blob_from_reader(&mut reader)?;
-        components = summary.map_or_else(Vec::new, |b| inspect_binary_bytes(&b));
-        if !components.is_empty() {
+        found = inspect_reader(&mut reader, &budget.audit)?;
+        if !found.components.is_empty() {
             io::copy(&mut reader, &mut io::sink())?;
-            record_file_digest(&mut components, reader.hasher.finalize());
+            record_file_digest(&mut found.components, reader.hasher.finalize());
         }
     }
-    budget.retain("", components_size(&components))?;
-    Ok(Some(LayerFile::Binary(components)))
+    if found.components.is_empty() && found.problem.is_none() {
+        return Ok(None);
+    }
+    budget.retain("", components_size(&found.components))?;
+    Ok(Some(LayerFile::Binary(found.components, found.problem)))
 }
 
 /// Stack layers from the lowest to the highest and return the visible files.
 ///
 /// The content of a lower file is analyzed again for each link to it, so each one counts against
 /// `budget`.
+///
+/// An image can have thousands of layers, also the same one several times, so the work for each one
+/// must not grow with what the others hold.
 fn merge_layers<'a>(
-    layers: impl IntoIterator<Item = &'a LayerDelta>,
+    layers: impl IntoIterator<Item = &'a LayerDelta> + Clone,
     budget: &Budget,
 ) -> io::Result<BTreeMap<&'a str, &'a LayerFile>> {
     let mut files: BTreeMap<&str, &LayerFile> = BTreeMap::new();
+    // The path of every file so far.
+    let mut paths: HashMap<u64, &str> = HashMap::new();
+    // Targets of the links to executables, and those that were irrelevant in a layer so far.
+    let mut targets = HashSet::new();
+    for file in layers.clone().into_iter().flat_map(|l| l.files.values()) {
+        if let Some(LayerFile::Link { target, kind }) = file
+            && *kind == FileKind::Binary
+        {
+            targets.insert(PathSet::hash(target));
+        }
+    }
+    let mut irrelevant_targets: HashSet<u64> = HashSet::new();
     for layer in layers {
         for whiteout in &layer.whiteouts {
             let prefix = if whiteout.path.is_empty() {
@@ -1041,6 +1406,13 @@ fn merge_layers<'a>(
                 files.remove(whiteout.path.as_str());
             }
         }
+        if layer.irrelevant.0.len() <= files.len() {
+            for path in layer.irrelevant.0.iter().filter_map(|h| paths.get(h)) {
+                files.remove(path);
+            }
+        } else {
+            files.retain(|path, _| !layer.irrelevant.contains(path));
+        }
         for (path, file) in &layer.files {
             let file = match file {
                 Some(LayerFile::Link { target, kind }) => {
@@ -1050,7 +1422,8 @@ fn merge_layers<'a>(
                             budget.retain("", bytes.len() as u64)?;
                             Some(lower)
                         }
-                        (Some(lower @ LayerFile::Binary(components)), FileKind::Binary) => {
+                        (Some(lower @ LayerFile::Manifest(_)), FileKind::Manifest) => Some(lower),
+                        (Some(lower @ LayerFile::Binary(components, _)), FileKind::Binary) => {
                             budget.retain("", components_size(components))?;
                             Some(lower)
                         }
@@ -1058,16 +1431,33 @@ fn merge_layers<'a>(
                             budget.retain("", archive_size(archive))?;
                             Some(lower)
                         }
+                        // The target is there, but no executable with something to list.
+                        (Some(lower), FileKind::Binary)
+                            if !matches!(lower, LayerFile::Link { .. }) =>
+                        {
+                            None
+                        }
+                        (None, FileKind::Binary)
+                            if irrelevant_targets.contains(&PathSet::hash(target)) =>
+                        {
+                            None
+                        }
                         _ => file.as_ref(),
                     }
                 }
                 other => other.as_ref(),
             };
             match file {
-                Some(file) => files.insert(path, file),
-                None => files.remove(path.as_str()),
-            };
+                Some(file) => {
+                    paths.insert(PathSet::hash(path), path);
+                    files.insert(path, file);
+                }
+                None => {
+                    files.remove(path.as_str());
+                }
+            }
         }
+        irrelevant_targets.extend(targets.intersection(&layer.irrelevant.0));
     }
     Ok(files)
 }
@@ -1117,9 +1507,9 @@ impl<'a> Ownership<'a> {
         for (path, file) in files {
             let holds_packages = match file {
                 LayerFile::Text(_) => installed_kind(path).is_some() || owners::is_installer(path),
-                LayerFile::Binary(components) => !components.is_empty(),
+                LayerFile::Binary(components, _) => !components.is_empty(),
                 LayerFile::Archive(archive) => !archive.components.is_empty(),
-                LayerFile::Unsupported | LayerFile::Link { .. } => false,
+                _ => false,
             };
             if holds_packages {
                 wanted.add(path);
@@ -1174,15 +1564,15 @@ impl<'a> Ownership<'a> {
             if let Some(name) = owners::md5sums_package(path) {
                 self.owners
                     .add_md5sums(name, &text(), &packages, &self.wanted);
-            } else if *path == "lib/apk/db/installed" && self.is_plain_alpine {
+            } else if is_apk_database(path) && self.is_plain_alpine {
                 self.owners.add_apk(&text(), &packages, &self.wanted);
             }
         }
         let owner_of = |path: &str| match files.get(path)? {
             LayerFile::Text(bytes) => self.owners.of(path, Content::Bytes(bytes)),
-            LayerFile::Binary(found) => self.owner_by_digest(path, found),
+            LayerFile::Binary(found, _) => self.owner_by_digest(path, found),
             LayerFile::Archive(archive) => self.owner_by_digest(path, &archive.components),
-            LayerFile::Unsupported | LayerFile::Link { .. } => None,
+            _ => None,
         };
         let mut found = Vec::new();
         for (i, (path, start)) in self.starts.iter().enumerate() {
@@ -1251,11 +1641,32 @@ fn analyze_layer_files(
     // Ecosystems locked by a file directly inside each directory.
     let mut locked: HashSet<(&str, &str)> = HashSet::new();
     let mut ownership = Ownership::of_files(files, release.as_deref());
+    let mut installed = Installed::default();
+    let mut lockfiles: Vec<Lockfile<'_>> = Vec::new();
+    let mut nested_lockfiles: Vec<String> = Vec::new();
+    // Folders with the packages Composer installed.
+    let mut composer_dirs: HashMap<&str, HashSet<String>> = HashMap::new();
+    // Packages that npm and the like installed right in the `node_modules` of each folder.
+    let mut npm_dirs: HashMap<&str, HashSet<String>> = HashMap::new();
+    // Paths, in order, with the names of packages that are there, but not known.
+    let mut unclear: Vec<(&str, &str)> = Vec::new();
+    let mut linked: HashMap<String, bool> = HashMap::new();
+    // Paths of the executables by main module.
+    let mut binaries: HashMap<String, Vec<&str>> = HashMap::new();
 
     for (path, file) in files {
         ownership.start(path, raw_components.len());
         let bytes = match file {
-            LayerFile::Binary(components) => {
+            LayerFile::Binary(components, problem) => {
+                if let Some(reason) = problem {
+                    unread_inputs.push(UnreadInput::new(path, reason));
+                }
+                for main in components
+                    .iter()
+                    .filter(|c| c.component_type == MAIN_MODULE_TYPE)
+                {
+                    binaries.entry(component_ref(main)).or_default().push(path);
+                }
                 raw_components.extend(components.iter().cloned());
                 continue;
             }
@@ -1283,9 +1694,37 @@ fn analyze_layer_files(
                 unsupported.push(path);
                 continue;
             }
+            LayerFile::Marker => {
+                if let Some(folder) = path.strip_suffix('/')
+                    && !files.contains_key(format!("{path}{PACKAGE_JSON}").as_str())
+                {
+                    unclear.push((path, npm_folder(folder)));
+                }
+                continue;
+            }
+            LayerFile::Manifest(identity) => {
+                if let Identity::Purl(purl) = identity {
+                    installed.purls.insert(purl.clone());
+                }
+                continue;
+            }
+            LayerFile::Symlink(target) => {
+                if !leads_to_package(files, &mut linked, path, target) {
+                    let dir = path.strip_suffix("/package.json").unwrap_or(path);
+                    unclear.push((path, npm_folder(dir)));
+                }
+                continue;
+            }
+            LayerFile::Link { kind, .. } if *kind == FileKind::Manifest => {
+                unclear.push((path, npm_folder(parent_dir(path))));
+                continue;
+            }
             LayerFile::Link { target, .. } => {
                 let reason = format!("hard link to {target}, which is missing from its layer");
                 unread_inputs.push(UnreadInput::new(path, &reason));
+                if installed_kind(path) == Some(InstalledKind::NpmPackageJson) {
+                    unclear.push((path, npm_folder(parent_dir(path))));
+                }
                 continue;
             }
             LayerFile::Text(bytes) => bytes,
@@ -1319,9 +1758,9 @@ fn analyze_layer_files(
         // Package metadata is not always valid UTF-8, and one bad byte must not hide it.
         let mut input = check_input(file_name(path), bytes);
         if let Some(kind) = installed_kind(path) {
-            let installed = parse_installed(kind, &input.text);
+            let found = parse_installed(kind, &input.text);
             // Not every such file is a package, so only damaged ones are worth a word.
-            let problem = match &installed {
+            let problem = match &found {
                 Some(component) => find_undecodable(std::slice::from_ref(component)),
                 None => input.problem,
             };
@@ -1332,7 +1771,36 @@ fn analyze_layer_files(
                 Some(_) => damaged_packages.push((*path).to_string()),
                 None => {}
             }
-            raw_components.extend(installed);
+            if kind == InstalledKind::NpmPackageJson {
+                if let Identity::Purl(purl) = npm_identity(&input.text) {
+                    if let Some(place) = npm_place(path).filter(|p| p.depth == 1) {
+                        let own = npm_dirs.entry(place.root).or_default();
+                        own.insert(purl.clone());
+                    }
+                    installed.purls.insert(purl);
+                } else {
+                    let name = npm_folder(parent_dir(path));
+                    installed.unidentified.insert(name.to_string());
+                    if is_installed_package(kind, path) {
+                        unclear.push((path, name));
+                    }
+                }
+            }
+            raw_components.extend(found);
+            continue;
+        }
+        if is_application_manifest(path) {
+            if let Identity::Purl(purl) = npm_identity(&input.text) {
+                installed.purls.insert(purl);
+            }
+            let is_project = has_installed_npm(files, path)
+                || NPM_LOCKFILES
+                    .iter()
+                    .any(|name| files.contains_key(beside(path, name).as_str()));
+            raw_components.extend(parse_application(path, &input.text, is_project));
+            if is_project && let Some(reason) = input.problem {
+                unread_inputs.push(UnreadInput::new(path, &reason));
+            }
             continue;
         }
 
@@ -1343,15 +1811,30 @@ fn analyze_layer_files(
                 distro.as_deref().unwrap_or("debian"),
                 release.as_deref(),
             ));
-        } else if *path == "lib/apk/db/installed" {
+        } else if is_apk_database(path) {
             raw_components.extend(parse_apk_installed_for_release(
                 &input.text,
                 distro.as_deref().unwrap_or("alpine"),
                 release.as_deref(),
             ));
+        } else if is_installed_list(path) {
+            match parse_installed_list(&input.text) {
+                Some(found) => {
+                    let purls: HashSet<String> =
+                        found.iter().filter_map(|c| c.purl.clone()).collect();
+                    installed.purls.extend(purls.iter().cloned());
+                    composer_dirs.insert(parent_dir(parent_dir(path)), purls);
+                    raw_components.extend(found);
+                }
+                None => input.problem = input.problem.or(Some("invalid content".to_string())),
+            }
         } else {
             let matching = image_parsers(parsers, path);
             if matching.is_empty() {
+                continue;
+            }
+            if is_in_composer_package(files, path) {
+                nested_lockfiles.push((*path).to_string());
                 continue;
             }
             if RequirementsTxtParser.matches(Path::new(path)) && is_prose(&input.text) {
@@ -1369,6 +1852,17 @@ fn analyze_layer_files(
             label_stubs(parsed, path);
             let left_out = edges.keep(file_name(path), parsed);
             input.problem = input.problem.or(left_out);
+            let is_npm = NPM_LOCKFILES.contains(&file_name(path));
+            let is_pnp = PNP_FILES
+                .iter()
+                .any(|name| files.contains_key(beside(path, name).as_str()));
+            if is_npm && !is_pnp || file_name(path) == "composer.lock" {
+                lockfiles.push(Lockfile {
+                    path,
+                    components: start..raw_components.len(),
+                    installed: None,
+                });
+            }
         }
         if let Some(reason) = input
             .problem
@@ -1402,6 +1896,7 @@ fn analyze_layer_files(
                 .next()
                 .is_none_or(|(next, _)| !next.starts_with(&modules))
         })
+        .chain(nested_lockfiles)
         .collect();
     let mut warnings = Vec::new();
     for (files, what) in [
@@ -1429,8 +1924,60 @@ fn analyze_layer_files(
     }
 
     ownership.assign(files, &mut raw_components);
+    // What is installed comes behind the lockfile.
+    let names = unclear.iter().map(|(_, name)| name.to_string());
+    installed.unidentified.extend(names);
+    for lockfile in &mut lockfiles {
+        if file_name(lockfile.path) == "composer.lock" {
+            lockfile.installed = composer_dirs.remove(beside(lockfile.path, "vendor").as_str());
+            continue;
+        }
+        let has_record = NPM_RECORDS.iter().any(|name| {
+            let record = beside(lockfile.path, &format!("node_modules/{name}"));
+            files.contains_key(record.as_str())
+        });
+        let own = npm_dirs.get(parent_dir(lockfile.path));
+        let Some(own) = own.filter(|_| has_record) else {
+            continue;
+        };
+        // A package that the lockfile does not know by the name of its folder can be any of its
+        // entries.
+        let entries = &raw_components[lockfile.components.clone()];
+        let known: HashSet<&str> = entries.iter().map(|c| c.name.as_str()).collect();
+        let prefix = beside(lockfile.path, "");
+        let first = unclear.partition_point(|(path, _)| *path < prefix.as_str());
+        let mut below = unclear[first..]
+            .iter()
+            .take_while(|(path, _)| path.starts_with(&prefix));
+        if below.all(|(_, name)| known.contains(name)) {
+            lockfile.installed = Some(own.clone());
+        }
+    }
+    let report = locked::reconcile(&mut raw_components, &lockfiles, &installed);
+    for (lockfiles, what) in [
+        (
+            &report.left_out,
+            "Lockfile entries left out, not among the installed packages. A bundle can still have \
+             parts of them",
+        ),
+        (
+            &report.marked,
+            "Lockfile entries listed, but not found installed. They may be development packages \
+             or part of a bundle",
+        ),
+    ] {
+        if !lockfiles.is_empty() {
+            warnings.push(format!("{what}: {}.", list_files(lockfiles)));
+        }
+    }
     let (mut components, unread_stubs) = resolve_components(raw_components, edges);
     unread_inputs.extend(unread_stubs);
+    for component in &mut components {
+        if let Some(paths) = binaries.get(&component_ref(component)) {
+            let property = BINARY_PATH_PROP.to_string();
+            component.properties.insert(property, paths.join("; "));
+        }
+    }
     let problem = debian_copyright::add_licenses(&mut components, |package| {
         match files.get(format!("usr/share/doc/{package}/copyright").as_str()) {
             Some(LayerFile::Text(bytes)) => Some(bytes.clone()),
@@ -2496,6 +3043,91 @@ mod tests {
             .expect("link");
     }
 
+    #[test]
+    fn a_locked_package_that_cannot_be_read_stays() {
+        let lock = br#"{"lockfileVersion":3,"packages":{"":{"name":"app","version":"1.0.0"},
+            "node_modules/ms":{"version":"2.0.0"},"node_modules/minimist":{"version":"0.0.8"},
+            "node_modules/@s/linked":{"version":"1.0.0"},"node_modules/gone":{"version":"1.0.0"}}}"#;
+        let mut upper = tar::Builder::new(Vec::new());
+        append(&mut upper, "app/package-lock.json", lock);
+        let ms = br#"{"name":"ms","version":"2.0.0"}"#;
+        append(&mut upper, "app/node_modules/ms/package.json", ms);
+        append(&mut upper, "app/node_modules/.package-lock.json", b"{}");
+        for name in ["minimist", "@s/linked"] {
+            let path = format!("app/node_modules/{name}/package.json");
+            append_hard_link(&mut upper, &path, "store/ab");
+        }
+        let lower = tar_of(&[("store/ab", br#"{"name":"minimist","version":"0.0.8"}"#)]);
+        let doc = scan_layers(&[lower, upper.into_inner().expect("tar")]);
+        assert_eq!(doc.unread_inputs.len(), 2);
+        let mut found = purls(&doc);
+        found.sort_unstable();
+        assert_eq!(
+            found,
+            [
+                "pkg:npm/@s/linked@1.0.0",
+                "pkg:npm/minimist@0.0.8",
+                "pkg:npm/ms@2.0.0"
+            ]
+        );
+    }
+
+    #[test]
+    fn many_small_layers_on_many_files_take_no_time() {
+        let mut lower = LayerDelta::default();
+        for i in 0..50_000 {
+            let marker = Some(LayerFile::Marker);
+            lower.files.insert(format!("{i}/package.json"), marker);
+        }
+        let uppers = (0..4000).map(|i| {
+            let mut layer = LayerDelta::default();
+            // Every second one replaces a file.
+            layer.irrelevant.insert(&format!("{}/package.json", i * 25));
+            layer
+        });
+        let mut layers = vec![lower];
+        layers.extend(uppers);
+        let started = std::time::Instant::now();
+        let files = merge_layers(&layers, &Budget::new()).expect("merge");
+        assert_eq!(files.len(), 48_000);
+        assert!(!files.contains_key("25/package.json") && files.contains_key("26/package.json"));
+        // Going through all files for each layer takes far longer, also on a fast machine.
+        let took = started.elapsed();
+        assert!(took < Duration::from_secs(5), "{took:?}");
+    }
+
+    #[test]
+    fn a_file_can_come_back_after_an_irrelevant_one() {
+        let with = |path: &str| {
+            let mut layer = LayerDelta::default();
+            let marker = Some(LayerFile::Marker);
+            layer.files.insert(path.to_string(), marker);
+            layer
+        };
+        let without = |paths: &[&str]| {
+            let mut layer = LayerDelta::default();
+            for path in paths {
+                layer.irrelevant.insert(path);
+            }
+            layer
+        };
+        // Fewer and more irrelevant files than there are others.
+        for paths in [&["a"][..], &["a", "x", "y", "z"]] {
+            let layers = [with("a"), with("b"), without(paths), with("c")];
+            let names = |order: &[usize]| {
+                let order = order.iter().map(|&at| &layers[at]);
+                let files = merge_layers(order, &Budget::new()).expect("merge");
+                files
+                    .into_keys()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(names(&[0, 1, 2, 3]), ["b", "c"]);
+            assert_eq!(names(&[0, 1, 2, 0]), ["a", "b"]);
+            assert_eq!(names(&[0, 1, 2, 0, 2]), ["b"]);
+        }
+    }
+
     /// Docker archive with one layer.
     fn docker_archive_of(layer: &[u8]) -> Vec<u8> {
         tar_of(&[
@@ -2958,6 +3590,481 @@ mod tests {
         {"version":"4.17.20"}}}"#;
     const LODASH: &str = "pkg:npm/lodash@4.17.20";
 
+    fn named<'a>(doc: &'a SbomDocument, name: &str) -> &'a Component {
+        let mut found = doc.components.iter().filter(|c| c.name == name);
+        let component = found.next().unwrap_or_else(|| panic!("no {name}"));
+        assert!(found.next().is_none(), "{name} twice");
+        component
+    }
+
+    fn scan_layers(layers: &[Vec<u8>]) -> SbomDocument {
+        let names: Vec<String> = (0..layers.len()).map(|i| format!("{i}.tar")).collect();
+        let manifest = json!([{ "Layers": names }]).to_string();
+        let mut archive = tar::Builder::new(Vec::new());
+        for (name, layer) in names.iter().zip(layers) {
+            append(&mut archive, name, layer);
+        }
+        append(&mut archive, "manifest.json", manifest.as_bytes());
+        scan_docker(&archive.into_inner().expect("tar")).expect("scan")
+    }
+
+    const GO_BINARY: &[u8] = b"\x7fELFmod\tgithub.com/tianon/gosu\t(devel)\n\
+        dep\tgithub.com/moby/sys/user\tv0.1.0\n";
+    const SYS_USER: &str = "pkg:golang/github.com/moby/sys/user@v0.1.0";
+
+    #[test]
+    fn executables_are_found_by_content_in_every_folder() {
+        for path in ["coredns", "opt/tool/libexec/run.exe", "srv/data.json"] {
+            let doc = scan_docker(&tar_of(&[(path, GO_BINARY)])).expect("scan");
+            assert_eq!(purls(&doc), [SYS_USER], "{path}");
+        }
+        // A Java class starts like a Mach-O file for several architectures.
+        let class = [b"\xCA\xFE\xBA\xBE\0\0\0\x34", GO_BINARY].concat();
+        let mach_o = [b"\xCA\xFE\xBA\xBE\0\0\0\x02", GO_BINARY].concat();
+        let doc = scan_docker(&tar_of(&[("a/A.class", &class), ("b/b", &mach_o)])).expect("scan");
+        assert_eq!(purls(&doc), [SYS_USER]);
+    }
+
+    #[test]
+    fn a_later_file_replaces_an_executable_whatever_it_holds() {
+        let lower = tar_of(&[("srv/a", GO_BINARY), ("srv/text", b"text")]);
+        for content in [b"#!/bin/sh\n".as_slice(), b"", b"\x7fELF without data"] {
+            let doc = scan_layers(&[lower.clone(), tar_of(&[("srv/a", content)])]);
+            assert!(purls(&doc).is_empty(), "{:?}", purls(&doc));
+        }
+        let twice = tar_of(&[("srv/a", GO_BINARY), ("srv/a", b"text")]);
+        assert!(purls(&scan_layers(&[twice])).is_empty());
+        let back = [lower.clone(), tar_of(&[("srv/a", b"")]), lower.clone()];
+        assert_eq!(purls(&scan_layers(&back)), [SYS_USER]);
+
+        // Links to a file that is no executable, in the same layer or a lower one, say nothing.
+        let mut links = tar::Builder::new(Vec::new());
+        append(&mut links, "opt/other", b"text");
+        append_hard_link(&mut links, "opt/x", "opt/other");
+        append_hard_link(&mut links, "opt/y", "srv/text");
+        append_hard_link(&mut links, "opt/z", "srv/a");
+        let doc = scan_layers(&[lower, links.into_inner().expect("tar")]);
+        assert_eq!(purls(&doc), [SYS_USER]);
+        assert!(doc.unread_inputs.is_empty(), "{:?}", doc.unread_inputs);
+    }
+
+    #[test]
+    fn the_main_module_names_every_executable_it_is_in() {
+        // Module info between the marks of Go.
+        let binary = [
+            b"\x7fELF\x30\x77\xaf\x0c\x92\x74\x08\x02\x41\xe1\xc1\x07\xe6\xd6\x18\xe6".as_slice(),
+            &GO_BINARY[4..],
+            b"\xf9\x32\x43\x31\x86\x18\x20\x72\x00\x82\x42\x10\x41\x16\xd8\xf2",
+        ]
+        .concat();
+        let doc = scan_docker(&tar_of(&[("b/gosu", &binary), ("a/gosu", &binary)]));
+        let doc = doc.expect("scan");
+        let main = named(&doc, "github.com/tianon/gosu");
+        assert!(main.purl.is_none() && main.skipped_reason.is_some());
+        assert_eq!(main.properties[BINARY_PATH_PROP], "a/gosu; b/gosu");
+        assert_eq!(main.dependencies, [SYS_USER]);
+    }
+
+    #[test]
+    fn wolfi_and_chainguard_packages_keep_their_distribution() {
+        // From cgr.dev/chainguard/wolfi-base, with a package that has another source.
+        let database = b"P:busybox\nV:1.38.0-r4\nA:x86_64\nL:GPL-2.0-only\no:busybox\nm:wolfi\n\n\
+            P:ca-certificates-bundle\nV:20261118-r0\nA:x86_64\nL:MPL-2.0 AND MIT\n\
+            o:ca-certificates\nm:wolfi\n\n";
+        for id in ["wolfi", "chainguard"] {
+            let release = format!("ID={id}\nNAME=\"Wolfi\"\nVERSION_ID=\"20230201\"\n");
+            let doc = scan_docker(&tar_of(&[
+                ("etc/os-release", release.as_bytes()),
+                ("usr/lib/apk/db/installed", database),
+            ]))
+            .expect("scan");
+            assert_eq!(
+                purls(&doc),
+                [
+                    format!("pkg:apk/{id}/busybox@1.38.0-r4?arch=x86_64&distro={id}-20230201"),
+                    format!(
+                        "pkg:apk/{id}/ca-certificates-bundle@20261118-r0\
+                         ?arch=x86_64&distro={id}-20230201&upstream=ca-certificates"
+                    ),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn the_application_itself_is_listed_with_a_purl_only_when_it_is_known() {
+        // Excerpts of the files in the images of Ghost and phpMyAdmin.
+        let ghost = br#"{"name":"ghost","version":"6.85.0","license":"MIT",
+            "repository":{"type":"git","url":"git://github.com/TryGhost/Ghost.git"}}"#;
+        let phpmyadmin = br#"{"name":"phpmyadmin","version":"5.2.3","private":true,
+            "repository":"https://github.com/phpmyadmin/phpmyadmin.git"}"#;
+        let doc = scan_docker(&tar_of(&[
+            ("var/lib/ghost/versions/6.85.0/package.json", ghost),
+            ("var/www/html/package.json", phpmyadmin),
+            ("var/www/html/yarn.lock", b"# yarn lockfile v1\n"),
+            (
+                "srv/lodash/package.json",
+                br#"{"name":"lodash","version":"1.0.0"}"#,
+            ),
+            (
+                "srv/lodash/node_modules/a/package.json",
+                br#"{"name":"a","version":"1.0.0"}"#,
+            ),
+            // Neither packages nor a lockfile next to it, and test data.
+            (
+                "srv/theme/package.json",
+                br#"{"name":"theme","version":"1.0.0"}"#,
+            ),
+            (
+                "srv/test/x/package.json",
+                br#"{"name":"x","version":"1.0.0"}"#,
+            ),
+            ("srv/test/x/node_modules/b/package.json", b"{}"),
+        ]))
+        .expect("scan");
+        assert_eq!(purls(&doc), ["pkg:npm/a@1.0.0", "pkg:npm/ghost@6.85.0"]);
+        let reason = |name: &str| named(&doc, name).skipped_reason.clone().expect("reason");
+        assert_eq!(
+            reason("phpmyadmin"),
+            "application that is not published to npm"
+        );
+        assert!(reason("lodash").contains("not known"));
+        assert_eq!(doc.components.len(), 4);
+
+        // The same file in a checkout of the source.
+        let layer = tar_of(&[
+            ("app/package.json", ghost.as_slice()),
+            ("app/node_modules/a/package.json", b"{}"),
+        ]);
+        let doc = scan_docker(&layer).expect("scan");
+        assert!(named(&doc, "ghost").purl.is_none());
+    }
+
+    #[test]
+    fn locked_packages_that_are_not_installed_are_left_out_and_named() {
+        let lock = br#"{"lockfileVersion":3,"packages":{
+            "":{"name":"app","version":"1.0.0"},
+            "node_modules/lodash":{"version":"4.17.20","dependencies":{"mocha":"1","moved":"1"}},
+            "node_modules/moved":{"version":"1.0.0"},
+            "node_modules/broken":{"version":"1.0.0"},
+            "node_modules/@s/broken":{"version":"1.0.0"},
+            "node_modules/forked":{"version":"1.0.0","resolved":"git+ssh://git@github.com/a/b.git#0"},
+            "node_modules/mocha":{"version":"10.0.0","dev":true}}}"#;
+        let lodash = br#"{"name":"lodash","version":"4.17.20"}"#.as_slice();
+        let files = [
+            ("app/package-lock.json", lock.as_slice()),
+            ("app/node_modules/lodash/package.json", lodash),
+            // Installed elsewhere in the image.
+            (
+                "opt/node_modules/moved/package.json",
+                br#"{"name":"moved","version":"1.0.0"}"#,
+            ),
+            // Whatever these are, they are installed.
+            ("app/node_modules/.package-lock.json", b"{}"),
+            ("app/node_modules/broken/package.json", b"{"),
+            ("app/node_modules/@s/broken/package.json", b"{}"),
+        ];
+        let doc = scan_docker(&tar_of(&files)).expect("scan");
+        let mut found = purls(&doc);
+        found.sort_unstable();
+        assert_eq!(
+            found,
+            [
+                "pkg:npm/@s/broken@1.0.0",
+                "pkg:npm/broken@1.0.0",
+                LODASH,
+                "pkg:npm/moved@1.0.0"
+            ]
+        );
+        assert!(named(&doc, "forked").purl.is_none());
+        assert_eq!(named(&doc, "lodash").dependencies, ["pkg:npm/moved@1.0.0"]);
+        let left_out = |doc: &SbomDocument| {
+            let is_named = |w: &&String| w.starts_with("Lockfile entries left out");
+            doc.warnings.iter().find(is_named).cloned()
+        };
+        let warning = left_out(&doc).expect("warning");
+        assert!(
+            warning.ends_with(": app/package-lock.json (1)."),
+            "{warning}"
+        );
+
+        // Without `node_modules` next to it, nothing is certain.
+        let doc = scan_docker(&tar_of(&files[..1])).expect("scan");
+        assert_eq!(purls(&doc).len(), 5);
+        assert!(left_out(&doc).is_none());
+        let marked = |name: &str| {
+            named(&doc, name)
+                .properties
+                .contains_key(locked::INSTALLED_PROP)
+        };
+        assert!(marked("mocha") && marked("lodash") && !marked("forked"));
+
+        // Yarn runs these packages from its cache.
+        let yarn = b"# yarn lockfile v1\n\nlodash@^4:\n  version \"4.17.20\"\n";
+        let doc = scan_docker(&tar_of(&[("app/yarn.lock", yarn), ("app/.pnp.cjs", b"x")]));
+        let doc = doc.expect("scan");
+        assert_eq!(purls(&doc), [LODASH]);
+        assert!(doc.warnings.is_empty(), "{:?}", doc.warnings);
+    }
+
+    const RECORD: (&str, &[u8]) = ("app/node_modules/.modules.yaml", b"x");
+
+    /// The packages of a `yarn.lock` that has `ms` 2.0.0, `semver` 7.6.3, `minimist` 0.0.8 and
+    /// `gone` 1.0.0, in an image with `files` and symbolic `links`.
+    fn locked_in(files: &[(&str, &[u8])], links: &[(&str, &str)]) -> Vec<String> {
+        let entry = |(name, version)| format!("{name}@^1:\n  version \"{version}\"\n\n");
+        let entries = [
+            ("ms", "2.0.0"),
+            ("semver", "7.6.3"),
+            ("minimist", "0.0.8"),
+            ("gone", "1.0.0"),
+        ];
+        let lock = format!("# yarn lockfile v1\n\n{}", entries.map(entry).concat());
+        let mut builder = tar::Builder::new(Vec::new());
+        append(&mut builder, "app/yarn.lock", lock.as_bytes());
+        for (path, data) in files {
+            append(&mut builder, path, data);
+        }
+        for (path, target) in links {
+            append_symlink(&mut builder, path, target);
+        }
+        let doc = scan_docker(&builder.into_inner().expect("tar")).expect("scan");
+        let mut found: Vec<String> = purls(&doc).iter().map(ToString::to_string).collect();
+        found.retain(|purl| {
+            entries
+                .iter()
+                .any(|(n, v)| *purl == format!("pkg:npm/{n}@{v}"))
+        });
+        found.sort();
+        found
+    }
+
+    const MS: &[u8] = br#"{"name":"ms","version":"2.0.0"}"#;
+    const SEMVER: &[u8] = br#"{"name":"semver","version":"7.6.3"}"#;
+    const MINIMIST: &[u8] = br#"{"name":"minimist","version":"0.0.8"}"#;
+    const ALL: [&str; 4] = [
+        "pkg:npm/gone@1.0.0",
+        "pkg:npm/minimist@0.0.8",
+        "pkg:npm/ms@2.0.0",
+        "pkg:npm/semver@7.6.3",
+    ];
+
+    #[test]
+    fn packages_bundled_in_others_do_not_prove_an_installation() {
+        // The `pnpm` linker of Yarn 4.6. `aws-cdk-lib`, for example, bundles `semver`.
+        let ms = "app/node_modules/.store/ms-npm-2.0.0-9e1101a471/package/package.json";
+        let bundled = "app/node_modules/.store/ms-npm-2.0.0-9e1101a471/package/node_modules/semver/package.json";
+        let link = [(
+            "app/node_modules/ms",
+            ".store/ms-npm-2.0.0-9e1101a471/package",
+        )];
+        assert_eq!(locked_in(&[(ms, MS)], &link), ALL);
+        assert_eq!(locked_in(&[(ms, MS), (bundled, SEMVER)], &link), ALL);
+
+        // The same with a record of pnpm.
+        let pnpm = "app/node_modules/.pnpm/x@1/node_modules/x/package.json";
+        let nested = "app/node_modules/.pnpm/x@1/node_modules/x/node_modules/semver/package.json";
+        let x = br#"{"name":"x","version":"1.0.0"}"#;
+        assert_eq!(locked_in(&[RECORD, (pnpm, x), (nested, SEMVER)], &[]), ALL);
+
+        // Without a lockfile, the packages of this linker are listed too.
+        let doc = scan_docker(&tar_of(&[(ms, MS), (bundled, SEMVER)])).expect("scan");
+        assert_eq!(purls(&doc), ["pkg:npm/semver@7.6.3", "pkg:npm/ms@2.0.0"]);
+    }
+
+    #[test]
+    fn deep_folders_and_many_links_to_a_large_file_take_no_time() {
+        let start = std::time::Instant::now();
+        let deep = format!("{}package.json", "node_modules/a/".repeat(100_000));
+        assert_eq!(npm_place(&deep).map(|place| place.depth), Some(100_000));
+
+        let large = format!(r#"{{"name":"a","x":[{}1]}}"#, "1,".repeat(2_000_000));
+        let links: Vec<String> = (0..3000)
+            .map(|n| format!("app/node_modules/x{n}"))
+            .collect();
+        let links: Vec<(&str, &str)> = links.iter().map(|l| (l.as_str(), "../a")).collect();
+        let ms = ("app/node_modules/ms/package.json", MS);
+        let files = [ms, RECORD, ("app/a/package.json", large.as_bytes())];
+        assert_eq!(locked_in(&files, &links), ["pkg:npm/ms@2.0.0"]);
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "{:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn only_a_record_of_the_package_manager_proves_an_installation() {
+        let ms = ("app/node_modules/ms/package.json", MS);
+        assert_eq!(locked_in(&[ms], &[]), ALL);
+        for name in NPM_RECORDS {
+            let record = format!("app/node_modules/{name}");
+            assert_eq!(locked_in(&[ms, (&record, b"")], &[]), ["pkg:npm/ms@2.0.0"]);
+        }
+        // Only another project was installed.
+        let other = (
+            "app/node_modules/x/package.json",
+            b"{\"name\":\"x\",\"version\":\"1.0.0\"}",
+        );
+        let global = ("usr/lib/node_modules/ms/package.json", MS);
+        assert_eq!(locked_in(&[RECORD, (other.0, other.1), global], &[]), ALL);
+    }
+
+    #[test]
+    fn an_entry_stays_when_a_copy_is_anywhere_or_a_folder_is_not_understood() {
+        let ms = ("app/node_modules/ms/package.json", MS);
+        let kept = ["pkg:npm/minimist@0.0.8", "pkg:npm/ms@2.0.0"];
+        // In a folder no package manager uses, also inside another package.
+        for path in [
+            "store/minimist/package.json",
+            "store/test/minimist/package.json",
+            "app/node_modules/.new/minimist@0/package.json",
+            "app/node_modules/ms/dist/compiled/minimist/package.json",
+        ] {
+            assert_eq!(
+                locked_in(&[ms, RECORD, (path, MINIMIST)], &[]),
+                kept,
+                "{path}"
+            );
+        }
+        // Folders of a package without a `package.json`, or with one that says nothing.
+        let bare = ("app/node_modules/minimist/index.js", b"x".as_slice());
+        assert_eq!(locked_in(&[ms, RECORD, bare], &[]), kept);
+        for path in [
+            "app/node_modules/alias/index.js",
+            "app/packages/a/node_modules/alias/index.js",
+            "app/node_modules/ms/node_modules/@s/alias/lib/index.js",
+            "app/node_modules/alias/package.json",
+        ] {
+            assert_eq!(locked_in(&[ms, RECORD, (path, b"x")], &[]), ALL, "{path}");
+        }
+        // These are no packages.
+        for path in [
+            "app/node_modules/.cache/x/index.js",
+            "app/node_modules/ms/test/node_modules/alias/index.js",
+            "app/node_modules/ms/test/node_modules/alias/package.json",
+        ] {
+            let found = locked_in(&[ms, RECORD, (path, b"x")], &[]);
+            assert_eq!(found, ["pkg:npm/ms@2.0.0"], "{path}");
+        }
+    }
+
+    #[test]
+    fn links_to_packages_are_followed_or_nothing_is_left_out() {
+        let ms = ("app/node_modules/ms/package.json", MS);
+        let store = ("store/minimist/package.json", MINIMIST);
+        let member = ("app/packages/a/package.json", br#"{"name":"a"}"#.as_slice());
+        let files = [ms, RECORD, store, member];
+        let kept = ["pkg:npm/minimist@0.0.8", "pkg:npm/ms@2.0.0"];
+        for (path, target) in [
+            ("app/node_modules/minimist", "../../store/minimist"),
+            ("app/node_modules/minimist", "/store/minimist"),
+            (
+                "app/node_modules/minimist/package.json",
+                "../../../store/minimist/package.json",
+            ),
+            // By another name, a member of the workspace, and a command.
+            ("app/node_modules/alias", "../../store/minimist"),
+            ("app/node_modules/a", "../packages/a"),
+            ("app/node_modules/.bin/ms", "../ms/bin.js"),
+            ("app/node_modules/ms/lib", "/nowhere"),
+        ] {
+            assert_eq!(locked_in(&files, &[(path, target)]), kept, "{path}");
+        }
+        // The entry with the name of the link stays, the others are known.
+        let gone = [("app/node_modules/gone", "/volume/gone")];
+        assert_eq!(locked_in(&files, &gone), ALL[..3]);
+        for (path, target) in [
+            ("app/node_modules/alias", "/volume/x"),
+            ("app/node_modules/alias", "alias"),
+            ("app/node_modules/ms/package.json", "/store/ab/cdef"),
+            ("app/node_modules/@s", "/store"),
+            ("app/node_modules/.pnpm", "/store"),
+            ("app/node_modules/.pnpm/x@1", "/store"),
+            ("app/packages/a/node_modules", "/store"),
+        ] {
+            assert_eq!(locked_in(&files, &[(path, target)]), ALL, "{path}");
+        }
+        // Chains, as pnpm makes them.
+        let id = "app/node_modules/.pnpm/minimist@0/node_modules/minimist";
+        let manifest = format!("{id}/package.json");
+        let links = [
+            ("app/node_modules/minimist", ".pnpm/node_modules/minimist"),
+            (
+                "app/node_modules/.pnpm/node_modules/minimist",
+                "../minimist@0/node_modules/minimist",
+            ),
+        ];
+        let found = locked_in(&[ms, RECORD, (&manifest, MINIMIST)], &links);
+        assert_eq!(found, kept);
+    }
+
+    #[test]
+    fn an_executable_that_is_not_read_in_full_is_reported() {
+        let mut binary = b"\x7fELF".to_vec();
+        binary.extend(b"\x78\x9c0123456789ab".repeat(1000));
+        for size in [binary.len(), MAX_BINARY_FILE_BYTES as usize + 1] {
+            binary.resize(size, 0);
+            let budget = Budget {
+                audit: AuditBudget::new(-50_000, 0),
+                ..Budget::new()
+            };
+            let tar = tar_of(&[("x/a", &binary)]);
+            let (layer, _) = read_layer(&mut &tar[..], &[], &budget, false).expect("layer");
+            let files = merge_layers([&layer], &budget).expect("merge");
+            let doc = analyze_layer_files("x", None, &files, &[], &EdgeBudget::default());
+            assert_eq!(unread(&doc), ["x/a"]);
+        }
+    }
+
+    #[test]
+    fn a_lockfile_of_which_nothing_is_installed_keeps_its_entries() {
+        let doc = scan_docker(&tar_of(&[
+            ("app/package-lock.json", NPM_LOCK),
+            (
+                "app/node_modules/x/package.json",
+                br#"{"name":"x","version":"1.0.0"}"#,
+            ),
+        ]))
+        .expect("scan");
+        let mut found = purls(&doc);
+        found.sort_unstable();
+        assert_eq!(found, [LODASH, "pkg:npm/x@1.0.0"]);
+        assert!(
+            named(&doc, "lodash")
+                .properties
+                .contains_key(locked::INSTALLED_PROP)
+        );
+    }
+
+    #[test]
+    fn composer_packages_are_those_in_the_list_of_installed_ones() {
+        // Excerpts of the files in the image of phpMyAdmin.
+        let lock = br#"{"packages":[{"name":"beberlei/assert","version":"v3.3.3"}],
+            "packages-dev":[{"name":"phpunit/phpunit","version":"8.5.48"}]}"#
+            .as_slice();
+        let packages = r#"[{"name":"beberlei/assert","version":"v3.3.3"}]"#;
+        let current = format!(r#"{{"packages":{packages},"dev":false,"dev-package-names":[]}}"#);
+        for list in [packages, &current] {
+            let doc = scan_docker(&tar_of(&[
+                ("app/composer.lock", lock),
+                ("app/vendor/composer/installed.json", list.as_bytes()),
+                // The lockfile of a package says nothing about the image.
+                ("app/vendor/beberlei/assert/composer.lock", lock),
+            ]))
+            .expect("scan");
+            let expected = ["pkg:composer/beberlei/assert@3.3.3"];
+            assert_eq!(purls(&doc), expected, "{:?}", doc.warnings);
+        }
+        for list in [b"{".as_slice(), b"{}", b"{\"packages\":1}", b"[1"] {
+            let path = "app/vendor/composer/installed.json";
+            let doc = scan_docker(&tar_of(&[("app/composer.lock", lock), (path, list)]));
+            let doc = doc.expect("scan");
+            assert_eq!(purls(&doc).len(), 2);
+            assert_eq!(unread(&doc), [path]);
+        }
+    }
+
     #[test]
     fn damaged_lockfiles_in_layers_are_unread() {
         let doc = scan_docker(&tar_of(&[
@@ -3013,10 +4120,10 @@ mod tests {
         assert_eq!(
             doc.warnings,
             [
-                "Lockfiles inside third-party packages not read: app/node_modules/e/bun.lockb.",
+                "Lockfiles inside third-party packages not read: \
+                 app/node_modules/c/test/package-lock.json, app/node_modules/e/bun.lockb.",
                 "Damaged files inside third-party packages not read: \
-                 app/node_modules/a/test/node_modules/x/package.json, \
-                 app/node_modules/c/test/package-lock.json.",
+                 app/node_modules/a/test/node_modules/x/package.json.",
             ]
         );
     }
@@ -3103,7 +4210,8 @@ mod tests {
             read(&tar_of(&[("app/a.bin", binary.as_slice())])).expect("lower"),
             read(&upper).expect("upper"),
         ];
-        let needed = 20 * components_size(&inspect_binary_bytes(&binary));
+        let needed =
+            20 * components_size(&inspect_bytes(&binary, &AuditBudget::default()).components);
         let merge = |limit: u64| {
             let budget = Budget::new();
             budget.retained.set(limit);
@@ -3129,8 +4237,12 @@ mod tests {
             .expect("scan");
             assert_eq!(purls(&doc), [LODASH], "{dir}");
             assert_eq!(unread(&doc), [path("package-lock.json")], "{dir}");
-            assert_eq!(doc.warnings.len(), 1, "{:?}", doc.warnings);
-            assert!(doc.warnings[0].contains(&path("a/bun.lockb")));
+            assert_eq!(doc.warnings.len(), 2, "{:?}", doc.warnings);
+            assert!(
+                doc.warnings
+                    .iter()
+                    .any(|w| w.contains(&path("a/bun.lockb")))
+            );
         }
         for path in [
             "root/.cargo/registry/src/index.crates.io-6f17d22bba15001f/a-1.0.0/x/package-lock.json",
@@ -3316,7 +4428,7 @@ mod tests {
             deps.as_bytes(),
         ]
         .concat();
-        let found = inspect_binary_bytes(&binary);
+        let found = inspect_bytes(&binary, &AuditBudget::default()).components;
         assert!(found.len() >= 200, "{}", found.len());
         // Strings count too, not only the structs that hold them.
         assert!(components_size(&found) > size_of_val(found.as_slice()) as u64 + 200 * 100);
@@ -3343,7 +4455,7 @@ mod tests {
             let err = scan(needed).map(|_| ()).expect_err(target).to_string();
             assert!(err.contains("package metadata"), "{err}");
             let delta = scan(2 * needed).expect(target);
-            let read = |file: &Option<LayerFile>| matches!(file, Some(LayerFile::Binary(c)) if c.len() == found.len());
+            let read = |file: &Option<LayerFile>| matches!(file, Some(LayerFile::Binary(c, _)) if c.len() == found.len());
             assert!(delta.files.get("app/x19").is_some_and(read), "{target}");
         }
     }

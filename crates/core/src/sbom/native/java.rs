@@ -2,10 +2,13 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 use std::path::Path;
 
 use crate::models::{Completeness, Component};
 use crate::sbom::cyclonedx::component_ref;
+use crate::sbom::native::pom::{Model, PomFiles, dependency_kind, in_project};
+use crate::sbom::native::util::make_skipped_component;
 use crate::sbom::native::{LockfileParser, ParsedLockfile, Roots};
 use crate::sbom::purl::normalize_purl;
 
@@ -31,7 +34,7 @@ pub(super) fn make_maven_component(group: &str, artifact: &str, version: &str) -
     }
 }
 
-/// A declared dependency whose version cannot be determined from this file alone.
+/// A declared dependency whose version cannot be determined from the scanned files.
 ///
 /// It stays in the SBOM (so the gap is visible) but is skipped for vulnerability lookup.
 fn unresolved_maven_component(group: &str, artifact: &str, reason: &str) -> Component {
@@ -50,7 +53,7 @@ fn unresolved_maven_component(group: &str, artifact: &str, reason: &str) -> Comp
     }
 }
 
-fn extract_xml_tag(block: &str, tag: &str) -> Option<String> {
+pub(super) fn extract_xml_tag(block: &str, tag: &str) -> Option<String> {
     let open = format!("<{tag}>");
     let close = format!("</{tag}>");
     let start = block.find(&open)? + open.len();
@@ -63,21 +66,33 @@ fn extract_xml_tag(block: &str, tag: &str) -> Option<String> {
     }
 }
 
-/// Remove every `open`...`close` span, such as comments or `<exclusions>`.
-fn strip_spans<'a>(xml: &'a str, open: &str, close: &str) -> Cow<'a, str> {
-    let mut out = String::new();
-    let mut rest = xml;
-    while let Some(start) = rest.find(open) {
-        let Some(len) = rest[start..].find(close) else {
+/// Every `open`...`close` span of `xml`, in order.
+fn spans(xml: &str, open: &str, close: &str) -> Vec<Range<usize>> {
+    let mut found = Vec::new();
+    let mut at = 0;
+    while let Some(start) = xml[at..].find(open).map(|offset| at + offset) {
+        let Some(len) = xml[start..].find(close) else {
             break;
         };
-        out.push_str(&rest[..start]);
-        rest = &rest[start + len + close.len()..];
+        at = start + len + close.len();
+        found.push(start..at);
     }
-    if out.is_empty() && rest.len() == xml.len() {
+    found
+}
+
+/// Remove every `open`...`close` span, such as comments or `<exclusions>`.
+pub(super) fn strip_spans<'a>(xml: &'a str, open: &str, close: &str) -> Cow<'a, str> {
+    let spans = spans(xml, open, close);
+    if spans.is_empty() {
         return Cow::Borrowed(xml);
     }
-    out.push_str(rest);
+    let mut out = String::new();
+    let mut at = 0;
+    for span in spans {
+        out.push_str(&xml[at..span.start]);
+        at = span.end;
+    }
+    out.push_str(&xml[at..]);
     Cow::Owned(out)
 }
 
@@ -94,119 +109,70 @@ fn pinned_maven_version(raw: &str) -> Option<&str> {
     (!floating).then_some(version)
 }
 
-/// The project's own `<groupId>`, inherited from `<parent>` when it declares none.
-fn project_group_id(content: &str) -> Option<String> {
-    let mut head = strip_spans(content, "<parent>", "</parent>").into_owned();
-    for block in ["dependencies", "dependencyManagement", "build", "profiles"] {
-        if let Some(at) = head.find(&format!("<{block}>")) {
-            head.truncate(at);
-        }
-    }
-    extract_xml_tag(&head, "groupId").or_else(|| {
-        let start = content.find("<parent>")?;
-        let end = start + content[start..].find("</parent>")?;
-        extract_xml_tag(&content[start..end], "groupId")
-    })
-}
-
-/// Collect `<properties>` entries plus the project's own version (`project.version`)
-/// and group (`project.groupId`).
-fn collect_pom_properties(content: &str) -> BTreeMap<String, String> {
+/// The entries of a `<properties>` with the content `rest`.
+pub(super) fn pom_properties(mut rest: &str) -> BTreeMap<String, String> {
     let mut props = BTreeMap::new();
-    if let Some(start) = content.find("<properties>")
-        && let Some(len) = content[start..].find("</properties>")
-    {
-        let mut rest = &content[start + "<properties>".len()..start + len];
-        while let Some(open) = rest.find('<') {
-            let Some(close) = rest[open..].find('>') else {
-                break;
-            };
-            let tag = &rest[open + 1..open + close];
-            if tag.starts_with('/') || tag.ends_with('/') || tag.contains(' ') || tag.is_empty() {
-                rest = &rest[open + close + 1..];
-                continue;
-            }
-            let after = &rest[open + close + 1..];
-            let Some(end) = after.find(&format!("</{tag}>")) else {
-                break;
-            };
-            props.insert(tag.to_string(), after[..end].trim().to_string());
-            rest = &after[end..];
+    while let Some(open) = rest.find('<') {
+        let Some(close) = rest[open..].find('>') else {
+            break;
+        };
+        let tag = &rest[open + 1..open + close];
+        if tag.starts_with('/') || tag.ends_with('/') || tag.contains(' ') || tag.is_empty() {
+            rest = &rest[open + close + 1..];
+            continue;
         }
-    }
-    // The project version is the first <version> outside <parent>/<dependencies>.
-    let head_end = content
-        .find("<dependencies>")
-        .or_else(|| content.find("<dependency>"))
-        .unwrap_or(content.len());
-    let mut head = content[..head_end].to_string();
-    if let (Some(a), Some(b)) = (head.find("<parent>"), head.find("</parent>"))
-        && b > a
-    {
-        head.replace_range(a..b + "</parent>".len(), "");
-    }
-    if let Some(version) = extract_xml_tag(&head, "version") {
-        props.insert("project.version".to_string(), version.clone());
-        props.insert("pom.version".to_string(), version);
-    }
-    if let Some(group) = project_group_id(content) {
-        props.insert("project.groupId".to_string(), group);
+        let after = &rest[open + close + 1..];
+        let Some(end) = after.find(&format!("</{tag}>")) else {
+            break;
+        };
+        props.insert(tag.to_string(), after[..end].trim().to_string());
+        rest = &after[end..];
     }
     props
 }
 
-/// Expand `${name}` references using `props`; returns `Err(name)` for the first unresolved one.
-fn resolve_pom_value(raw: &str, props: &BTreeMap<String, String>) -> Result<String, String> {
-    let mut value = raw.to_string();
-    for _ in 0..8 {
-        let Some(start) = value.find("${") else {
-            return Ok(value);
-        };
-        let Some(len) = value[start..].find('}') else {
-            return Err(raw.to_string());
-        };
-        let name = value[start + 2..start + len].to_string();
-        let Some(replacement) = props.get(&name) else {
-            return Err(name);
-        };
-        value.replace_range(start..start + len + 1, replacement);
-    }
-    Err(raw.to_string())
-}
-
-fn maven_dependency(
-    raw_group: &str,
-    raw_artifact: &str,
-    raw_version: Option<String>,
-    props: &BTreeMap<String, String>,
-) -> Component {
-    let resolved = resolve_pom_value(raw_group, props)
-        .and_then(|group| Ok((group, resolve_pom_value(raw_artifact, props)?)));
+/// The component for a `<dependency>`. `is_managed` says whether `<dependencyManagement>` applies to
+/// it, which it does not for its own entries and for those of plugins.
+fn maven_dependency(block: &str, model: &Model, is_managed: bool) -> Option<Component> {
+    let raw_group = extract_xml_tag(block, "groupId")?;
+    let raw_artifact = extract_xml_tag(block, "artifactId")?;
+    let resolved = model
+        .resolve(&raw_group)
+        .and_then(|group| Ok((group, model.resolve(&raw_artifact)?)));
     let (group, artifact) = match resolved {
         Ok(coordinates) => coordinates,
         Err(name) => {
             let reason = format!("unresolved coordinate property `{name}`");
-            return unresolved_maven_component(raw_group, raw_artifact, &reason);
+            return Some(unresolved_maven_component(
+                &raw_group,
+                &raw_artifact,
+                &reason,
+            ));
         }
     };
-    // Versions managed by a parent POM or BOM cannot be resolved from this file.
-    let Some(raw) = raw_version else {
-        let reason = "version managed by a parent POM or BOM";
-        return unresolved_maven_component(&group, &artifact, reason);
+    let unresolved = |reason: &str| unresolved_maven_component(&group, &artifact, reason);
+    let managed = || {
+        let kind = is_managed.then(|| dependency_kind(block))?;
+        let version = model.managed_version(&group, &artifact, &kind)?;
+        Some(version.to_string())
     };
-    match resolve_pom_value(&raw, props) {
-        Ok(version) => match pinned_maven_version(&version) {
-            Some(pinned) => make_maven_component(&group, &artifact, pinned),
-            None => {
-                let reason = format!("version not pinned (`{version}`)");
-                unresolved_maven_component(&group, &artifact, &reason)
-            }
-        },
-        Err(name) => {
-            let reason = format!("unresolved version property `{name}`");
-            unresolved_maven_component(&group, &artifact, &reason)
-        }
+    let Some(raw) = extract_xml_tag(block, "version").or_else(managed) else {
+        // The parent is not in the scanned directory, or the version comes from an imported BOM.
+        return Some(unresolved("version managed by a parent POM or BOM"));
+    };
+    let version = match model.resolve(&raw) {
+        Ok(version) => version,
+        Err(name) => return Some(unresolved(&format!("unresolved version property `{name}`"))),
+    };
+    let Some(pinned) = pinned_maven_version(&version) else {
+        return Some(unresolved(&format!("version not pinned (`{version}`)")));
+    };
+    if model.is_module(&group, &artifact, pinned) {
+        let reason = "local package, a module of the same Maven project";
+        let name = format!("{group}:{artifact}");
+        return Some(make_skipped_component("maven", &name, Some(pinned), reason));
     }
+    Some(make_maven_component(&group, &artifact, pinned))
 }
 
 /// Parses `<dependency>` entries from Maven `pom.xml` files.
@@ -223,64 +189,68 @@ impl LockfileParser for MavenPomParser {
     }
 
     fn parse(&self, content: &str) -> Vec<Component> {
-        let content = strip_spans(content, "<!--", "-->");
-        pom_dependencies(&content, &collect_pom_properties(&content))
+        self.parse_graph(content, None).components
     }
 
     fn parse_graph(&self, content: &str, _manifest: Option<&str>) -> ParsedLockfile {
         let content = strip_spans(content, "<!--", "-->");
-        let props = collect_pom_properties(&content);
-        // Managed, plugin and profile dependencies are listed, but the project may not use them.
-        let mut own = content.clone();
-        for block in ["dependencyManagement", "build", "profiles"] {
-            let stripped = strip_spans(&own, &format!("<{block}>"), &format!("</{block}>"));
-            own = Cow::Owned(stripped.into_owned());
-        }
-        let mut roots = Roots::default();
-        for comp in pom_dependencies(&own, &props) {
-            roots.add(Some(&component_ref(&comp)));
-        }
-        // A parent, a module or a profile can add dependencies this file does not show.
-        if ["<parent>", "<modules>", "<profiles>"]
-            .iter()
-            .any(|tag| content.contains(tag))
-        {
-            roots.add(None);
-        }
-        ParsedLockfile::new(
-            pom_dependencies(&content, &props),
-            Completeness::Unknown,
-            BTreeSet::new(),
-            Some(roots),
-        )
+        parse_pom(&content, &Model::alone(&content))
     }
 }
 
-/// Every `<dependency>` in `content`, wherever it is.
-fn pom_dependencies(content: &str, props: &BTreeMap<String, String>) -> Vec<Component> {
-    let mut out = Vec::new();
-    let mut rest = content;
-    while let Some(start) = rest.find("<dependency>") {
-        let after_open = &rest[start + "<dependency>".len()..];
-        let Some(end) = after_open.find("</dependency>") else {
-            break;
-        };
+/// Parse the POM at `path`, with what it inherits from parents in the scanned `target`.
+pub(crate) fn parse_pom_file(
+    content: &str,
+    target: &Path,
+    path: &Path,
+    files: &PomFiles,
+) -> ParsedLockfile {
+    let content = strip_spans(content, "<!--", "-->");
+    parse_pom(&content, &files.model(target, path, &content))
+}
+
+/// Every `<dependency>` in `content`, a POM without comments, wherever it is.
+fn parse_pom(content: &str, model: &Model) -> ParsedLockfile {
+    // Of the project and of its profiles, in the order of the file.
+    let [managed, plugins] = ["dependencyManagement", "build"].map(|block| {
+        let mut spans = in_project(content, &[block]);
+        spans.extend(in_project(content, &["profiles", "profile", block]));
+        spans.sort_by_key(|span| span.start);
+        spans
+    });
+    let profiles = in_project(content, &["profiles"]);
+    let is_in = |spans: &[Range<usize>], at: usize| {
+        let next = spans.partition_point(|span| span.end <= at);
+        spans.get(next).is_some_and(|span| span.contains(&at))
+    };
+    let mut roots = Roots::default();
+    let mut components = Vec::new();
+    for span in spans(content, "<dependency>", "</dependency>") {
+        let is_managed = !is_in(&managed, span.start) && !is_in(&plugins, span.start);
         // An exclusion has its own <groupId> and <artifactId>.
-        let block = strip_spans(&after_open[..end], "<exclusions>", "</exclusions>");
-        if let (Some(group), Some(artifact)) = (
-            extract_xml_tag(&block, "groupId"),
-            extract_xml_tag(&block, "artifactId"),
-        ) {
-            out.push(maven_dependency(
-                &group,
-                &artifact,
-                extract_xml_tag(&block, "version"),
-                props,
-            ));
+        let block = strip_spans(&content[span.clone()], "<exclusions>", "</exclusions>");
+        let Some(comp) = maven_dependency(&block, model, is_managed) else {
+            continue;
+        };
+        // Managed, plugin and profile dependencies are listed, but the project may not use them.
+        if is_managed && !is_in(&profiles, span.start) {
+            roots.add(Some(&component_ref(&comp)));
         }
-        rest = &after_open[end + "</dependency>".len()..];
+        components.push(comp);
     }
-    out
+    // A parent, a module or a profile can add dependencies this file does not show.
+    if ["<parent>", "<modules>", "<profiles>"]
+        .iter()
+        .any(|tag| content.contains(tag))
+    {
+        roots.add(None);
+    }
+    ParsedLockfile::new(
+        components,
+        Completeness::Unknown,
+        BTreeSet::new(),
+        Some(roots),
+    )
 }
 
 /// Parses Gradle `gradle.lockfile` (`group:artifact:version=configs`).
@@ -346,7 +316,7 @@ mod tests {
 
     #[test]
     fn self_closing_properties_do_not_hide_later_ones() {
-        let props = collect_pom_properties("<properties><args/><v>1.0</v></properties>");
+        let props = pom_properties("<args/><v>1.0</v>");
         assert_eq!(props.get("v").map(String::as_str), Some("1.0"));
     }
 

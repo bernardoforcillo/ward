@@ -106,7 +106,7 @@ enum Fact {
 }
 
 /// Value of the attribute `name` in the text of a tag after the element name.
-fn attribute<'a>(attributes: &'a str, name: &str) -> Option<&'a str> {
+pub(super) fn attribute<'a>(attributes: &'a str, name: &str) -> Option<&'a str> {
     let mut rest = attributes;
     loop {
         let (key, after) = rest.split_once('=')?;
@@ -334,7 +334,7 @@ fn find_above(dir: &Path, name: &str) -> Option<PathBuf> {
 
 /// The version NuGet writes for `raw`, when it is exact: `[1.0]` and `1.0` are both `1.0.0`.
 /// `None` for ranges, floating versions and anything that is no version.
-fn exact_version(raw: &str) -> Option<String> {
+pub(super) fn exact_version(raw: &str) -> Option<String> {
     let raw = raw.trim();
     let version = match raw.strip_prefix('[') {
         Some(inner) => inner.strip_suffix(']')?.trim(),
@@ -373,7 +373,7 @@ fn exact_version(raw: &str) -> Option<String> {
     valid.then(|| format!("{numbers}-{label}"))
 }
 
-fn is_package_id(id: &str) -> bool {
+pub(super) fn is_package_id(id: &str) -> bool {
     (1..=MAX_ID_LEN).contains(&id.len())
         && id
             .bytes()

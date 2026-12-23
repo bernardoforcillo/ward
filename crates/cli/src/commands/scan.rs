@@ -1,5 +1,6 @@
 //! Handler for `ward scan` (unified single-target and monorepo workspace flows).
 
+use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -222,6 +223,38 @@ impl ScanOutcome {
                 .flat_map(|p| find_violations(&p.result.sbom.components, deny))
                 .collect(),
         }
+    }
+
+    /// Warning about licenses that `--license-deny` cannot be compared with, if there are any.
+    fn unreadable_licenses(&self) -> Option<String> {
+        let components: Box<dyn Iterator<Item = _>> = match self {
+            Self::Single(res) => Box::new(std::iter::once(&res.sbom.components)),
+            Self::Workspace(ws) => Box::new(ws.projects.iter().map(|p| &p.result.sbom.components)),
+        };
+        let mut found: BTreeMap<String, usize> = BTreeMap::new();
+        for list in components {
+            for (license, count) in ward_core::licenses::unreadable_licenses(list) {
+                *found.entry(license).or_default() += count;
+            }
+        }
+        let mut licenses: Vec<(String, usize)> = found.into_iter().collect();
+        licenses.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
+        let named = |(license, count): &(String, usize)| {
+            let start: String = license.chars().take(60).collect();
+            format!("{} ({count})", terminal(&start))
+        };
+        let shown: Vec<String> = licenses.iter().take(5).map(named).collect();
+        let more = match licenses.len().saturating_sub(shown.len()) {
+            0 => String::new(),
+            more => format!(" and {more} more"),
+        };
+        let total: usize = licenses.iter().map(|(_, count)| count).sum();
+        (total > 0).then(|| {
+            format!(
+                "--license-deny may miss {total} declared license(s) that are not SPDX expressions: {}{more}.",
+                shown.join(", ")
+            )
+        })
     }
 
     fn label(&self) -> &'static str {
@@ -912,6 +945,12 @@ pub fn run(args: ScanArgs, log: LogArgs) -> ExitCode {
         return exit_with(2, Some(&error));
     }
 
+    if !args.policy.license_deny.is_empty()
+        && !log.quiet
+        && let Some(warning) = outcome.unreadable_licenses()
+    {
+        eprintln!("warn: {warning}");
+    }
     let violations = outcome.license_violations(&args.policy.license_deny);
     if !violations.is_empty() {
         for v in violations.iter().take(20) {

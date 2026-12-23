@@ -122,10 +122,11 @@ pub(crate) fn os_package_qualifiers(
     (name, version): (&str, &str),
     source: Option<(&str, Option<&str>)>,
 ) -> Vec<String> {
-    let Some(release) = release.filter(|r| release_ecosystem(distro, r).is_some()) else {
+    let is_known = |r: &&str| release_ecosystem(distro, r).is_some() || is_rolling_apk(distro);
+    let Some(release) = release.filter(is_known) else {
         return Vec::new();
     };
-    let mut out = vec![format!("distro={distro}-{release}")];
+    let mut out = vec![format!("distro={distro}-{}", percent_encode(release))];
     if let Some((source_name, source_version)) = source {
         let source_version = source_version.filter(|v| *v != version);
         if source_name != name || source_version.is_some() {
@@ -183,11 +184,28 @@ pub fn os_source_package(purl: &str) -> Option<OsSourcePackage> {
     })
 }
 
+/// Whether `distro` is Wolfi or Chainguard, whose advisories OSV files without a release.
+fn is_rolling_apk(distro: &str) -> bool {
+    matches!(distro, "wolfi" | "chainguard")
+}
+
+/// For a package of Wolfi or Chainguard, the PURL of the package it was built with, if that has
+/// another name.
+///
+/// OSV has some advisories of these distributions under the name of the installed package and many
+/// only under this one: in December 2026, 3 CVEs for `libssl3` 3.3.0-r0 and 52 for `openssl`.
+pub(crate) fn rolling_source(purl: &str) -> Option<String> {
+    let (distro, rest) = os_purl_parts(purl).filter(|(distro, _)| is_rolling_apk(distro))?;
+    let (name, version) = rest.split(['?', '#']).next()?.split_once('@')?;
+    let source = percent_encode(&qualifier(purl, "upstream")?);
+    (!source.is_empty() && source != name).then(|| format!("pkg:apk/{distro}/{source}@{version}"))
+}
+
 /// Whether advisories for this OS package may be missed because its release is not known.
 ///
 /// Wolfi and Chainguard are rolling and OSV files their advisories by package name.
 pub(crate) fn is_os_package_without_release(purl: &str) -> bool {
-    os_purl_parts(purl).is_some_and(|(distro, _)| !matches!(distro, "wolfi" | "chainguard"))
+    os_purl_parts(purl).is_some_and(|(distro, _)| !is_rolling_apk(distro))
         && os_source_package(purl).is_none()
 }
 

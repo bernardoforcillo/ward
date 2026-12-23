@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use crate::models::{
     Component, LIFECYCLE_NOTE_PROP, LIFECYCLE_STATUS_PROP, SbomEntity, UnreadInput,
 };
+use crate::sbom::native::dotnet::DEVELOPMENT_PROP;
 use crate::sbom::native::jar::ARCHIVE_PATH_PROP;
 use crate::sbom::purl::normalize_purl;
 
@@ -153,6 +154,14 @@ pub(crate) fn public_vcs_url(raw: &str) -> Option<String> {
     (!host.is_empty() && !path.is_empty()).then(|| format!("{scheme}://{host}/{path}"))
 }
 
+/// `comp` with the repository `raw_url` it comes from, when that is a URL to browse.
+pub(crate) fn with_repository(mut comp: Component, raw_url: &str) -> Component {
+    if let Some(url) = public_vcs_url(raw_url) {
+        comp.properties.insert(VCS_URL_PROP.to_string(), url);
+    }
+    comp
+}
+
 /// Remember that a lockfile marks `comp` with `status`, `deprecated` or `abandoned`, and the `note`
 /// it gives.
 pub(crate) fn record_lifecycle(comp: &mut Component, status: &str, note: &str) {
@@ -179,6 +188,11 @@ pub(crate) fn merge_lifecycle(known: &mut Component, other: &Component) {
             known.properties.insert(key.to_string(), value.clone());
         }
     }
+}
+
+/// Whether the files read so far list `comp` only for development.
+fn is_development(comp: &Component) -> bool {
+    comp.properties.contains_key(DEVELOPMENT_PROP)
 }
 
 /// Parse an author/maintainer string such as `"Name <email> (url)"`, `"Name <email>"`, or `"Name"`.
@@ -274,6 +288,10 @@ impl Known {
         }
     }
 }
+
+/// Longest reference that edges of a file with short names for its packages may point to. Each edge is
+/// a copy, so a long one would take far more memory than the file.
+pub(crate) const MAX_REF_LEN: usize = 1024;
 
 /// Most memory for the edges that the files of a scan imply without writing them down, such as one
 /// from each library to each platform. Real files have a few hundred.
@@ -457,6 +475,7 @@ pub(crate) fn resolve_components(
         if let Some(&idx) = index_by_key.get(&key) {
             let existing = &mut merged[idx];
             keep_one_archive(existing, &mut comp);
+            let is_development = is_development(existing) && is_development(&comp);
             let known = known_dependencies.entry(idx).or_default();
             for dep in comp.dependencies {
                 known.push(&mut existing.dependencies, dep);
@@ -473,6 +492,9 @@ pub(crate) fn resolve_components(
             }
             for (k, v) in comp.properties {
                 existing.properties.entry(k).or_insert(v);
+            }
+            if !is_development {
+                existing.properties.remove(DEVELOPMENT_PROP);
             }
         } else {
             index_by_key.insert(key, merged.len());
@@ -828,6 +850,22 @@ mod tests {
         let mut git = make_skipped_component("npm", "from-git", None, "from Git");
         git.dependencies.push("pkg:npm/ms@2.1.3".to_string());
         assert_eq!(resolve_and_deduplicate_components(vec![git]).len(), 1);
+    }
+
+    #[test]
+    fn a_package_that_one_file_needs_at_runtime_is_not_for_development() {
+        let mut dev = make_library_component("a", "1", "pkg:nuget/a@1");
+        let runtime = dev.clone();
+        let marker = (DEVELOPMENT_PROP.to_string(), "true".to_string());
+        dev.properties.extend([marker]);
+        for (files, expected) in [
+            (vec![dev.clone(), dev.clone()], true),
+            (vec![dev.clone(), runtime.clone()], false),
+            (vec![runtime, dev], false),
+        ] {
+            let merged = resolve_and_deduplicate_components(files);
+            assert_eq!(is_development(&merged[0]), expected);
+        }
     }
 
     #[test]

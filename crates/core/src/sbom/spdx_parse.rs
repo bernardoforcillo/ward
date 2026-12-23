@@ -11,7 +11,9 @@ use serde_json::{Map, Value};
 
 use crate::models::{Completeness, Component, SbomDocument, SbomEntity, SbomTool};
 use crate::sbom::cyclonedx::{BSI_INFERRED_PROP, is_unknown_license, is_valid_hash, valid_hash};
+use crate::sbom::native::rpm::LICENSE_PROP;
 use crate::sbom::native::util::FILENAME_PROP;
+use crate::sbom::spdx::RPM_LICENSE_COMMENT;
 use crate::sbom::spdx3::{INFERRED_COMMENT, NO_ASSERTION_ELEMENT, NONE_ELEMENT, UNSTATED_COMMENT};
 
 /// Parse an SPDX 2.3 or 3.0.1 JSON document; `None` when `payload` is neither.
@@ -124,6 +126,32 @@ fn entity_v2(raw: &str) -> Option<SbomEntity> {
 
 /// What Ward writes when a declared license is no SPDX expression.
 const LICENSE_COMMENT: &str = "Declared license is not an SPDX expression: ";
+
+/// Take the [`RPM_LICENSE_COMMENT`] out of the comment on a package.
+fn split_rpm_license(comment: Option<&str>) -> (Option<&str>, Option<&str>) {
+    let Some(comment) = comment else {
+        return (None, None);
+    };
+    let (text, line) = match comment.rsplit_once('\n') {
+        Some((text, line)) => (Some(text), line),
+        None => (None, comment),
+    };
+    match line.strip_prefix(RPM_LICENSE_COMMENT) {
+        Some(license) => (text, Some(license)),
+        None => (Some(comment), None),
+    }
+}
+
+/// Read what Ward keeps in the comment on a package: licenses that are no SPDX expression, which it
+/// adds, and the one an RPM package states.
+fn read_comment(item: &mut Component, comment: Option<&str>) {
+    let (text, stated) = split_rpm_license(comment);
+    item.licenses.extend(commented_licenses(text));
+    if let Some(license) = stated {
+        let property = LICENSE_PROP.to_string();
+        item.properties.insert(property, license.to_string());
+    }
+}
 
 /// The declared licenses kept in a [`LICENSE_COMMENT`].
 fn commented_licenses(comment: Option<&str>) -> Vec<String> {
@@ -356,7 +384,8 @@ fn parse_v2(payload: &Map<String, Value>) -> (SbomDocument, Option<Component>) {
             .filter_map(|key| text(package, key))
             .find(|l| !matches!(*l, "NOASSERTION" | "NONE"))
             .map(|l| vec![l.to_string()])
-            .unwrap_or_else(|| commented_licenses(text(package, "licenseComments")));
+            .unwrap_or_default();
+        read_comment(&mut item, text(package, "licenseComments"));
         if let Some(filename) = text(package, "packageFileName") {
             item.properties
                 .insert(FILENAME_PROP.to_string(), filename.to_string());
@@ -602,8 +631,7 @@ fn parse_v3(graph: &[Value]) -> (SbomDocument, Option<Component>) {
                 .find_map(|i| filled(text(i, "identifier")))
         });
         item.licenses = licenses.remove(id).unwrap_or_default();
-        item.licenses
-            .extend(commented_licenses(text(package, "comment")));
+        read_comment(&mut item, text(package, "comment"));
         // BSI TR-03183-2 accepts either list, if its completeness is stated.
         let is_stated = |lists: &HashMap<&str, (Vec<String>, Option<Completeness>)>| {
             lists.get(id).is_some_and(|(_, stated)| stated.is_some())
@@ -693,6 +721,36 @@ mod tests {
         doc.components[0].dependencies = vec!["pkg:cargo/b@1.0.0".into()];
         doc.root_dependencies = vec!["pkg:cargo/a@1.0.0".into()];
         doc
+    }
+
+    #[test]
+    fn the_license_an_rpm_package_states_survives_both_spdx_versions() {
+        let mut doc = source();
+        let stated = ["ASL 2.0", "BSD and\nGPLv3+"];
+        for (component, stated) in doc.components.iter_mut().zip(stated) {
+            let property = LICENSE_PROP.to_string();
+            component.properties.insert(property, stated.to_string());
+        }
+        doc.components[0].licenses = vec!["Apache-2.0".into()];
+        doc.components[1].licenses = vec!["no expression".into()];
+        for written in [cyclonedx_to_spdx(&doc), serialize_spdx3(&doc)] {
+            let read = parse_spdx(written.as_object().expect("object")).expect("SPDX");
+            let licenses: Vec<_> = read.components.iter().map(|c| c.licenses.clone()).collect();
+            assert_eq!(licenses, [["Apache-2.0"], ["no expression"]]);
+            let kept: Vec<_> = read
+                .components
+                .iter()
+                .map(|c| c.properties[LICENSE_PROP].as_str())
+                .collect();
+            assert_eq!(kept, ["ASL 2.0", "BSD and GPLv3+"]);
+            let denied = |name: &str| {
+                crate::licenses::find_violations(&read.components, &[name.to_string()]).len()
+            };
+            assert_eq!(
+                [denied("ASL*"), denied("GPLv3"), denied("GPLv2")],
+                [1, 1, 0]
+            );
+        }
     }
 
     #[test]

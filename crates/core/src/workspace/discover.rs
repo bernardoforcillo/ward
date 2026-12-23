@@ -79,7 +79,10 @@ pub fn detect_ecosystems(dir: &Path) -> Vec<String> {
     if dir.join("Gemfile.lock").is_file() {
         set.insert("gem".to_string());
     }
-    if dir.join("packages.lock.json").is_file() || has_file(dir, msbuild::is_project_file) {
+    if dir.join("packages.lock.json").is_file()
+        || dir.join("packages.config").is_file()
+        || has_file(dir, msbuild::is_project_file)
+    {
         set.insert("nuget".to_string());
     }
     if dir.join("pubspec.lock").is_file() {
@@ -158,6 +161,7 @@ fn is_lockfile_name(name: &str) -> bool {
             | "gradle.lockfile"
             | "Gemfile.lock"
             | "packages.lock.json"
+            | "packages.config"
             | "pubspec.lock"
             | "Package.resolved"
             | "mix.lock"

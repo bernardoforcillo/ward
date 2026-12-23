@@ -11,7 +11,8 @@ use std::collections::BTreeSet;
 use serde_json::Value;
 
 use crate::sbom::purl::{
-    comparable_purl, os_source_package, percent_decode, rpm_lookups, rpm_package, without_epoch,
+    comparable_purl, os_source_package, percent_decode, rolling_source, rpm_lookups, rpm_package,
+    without_epoch,
 };
 
 /// Part of a range: from `start` to before `fixed`, or to `last` or without an end.
@@ -120,7 +121,9 @@ pub(crate) fn fixed_versions(advisory: &Value, purl: &str) -> Vec<String> {
     let fixes = if is_os && !is_rolling {
         of_distribution(advisory, purl)
     } else {
-        of_package(advisory, purl)
+        // The packages of one source have the same version, so its fix is also theirs.
+        let own = of_package(advisory, purl).filter(|fixes| !fixes.is_empty());
+        own.or_else(|| of_package(advisory, &rolling_source(purl)?))
     };
     fixes.unwrap_or_default().into_iter().collect()
 }
@@ -134,9 +137,14 @@ fn split_purl(purl: &str) -> (String, Option<String>) {
         _ => (path, None),
     };
     let name = comparable_purl(name);
-    let folds_case = ["pkg:golang/", "pkg:nuget/", "pkg:composer/"]
-        .iter()
-        .any(|kind| name.starts_with(kind));
+    let folds_case = [
+        "pkg:golang/",
+        "pkg:nuget/",
+        "pkg:composer/",
+        "pkg:swift/github.com/",
+    ]
+    .iter()
+    .any(|kind| name.starts_with(kind));
     let name = if folds_case {
         name.to_lowercase()
     } else {
@@ -167,8 +175,20 @@ fn of_package(advisory: &Value, purl: &str) -> Option<BTreeSet<String>> {
     let is_go = package.starts_with("pkg:golang/");
     let mut fixes = applicable(&intervals, &version);
     let semver = intervals.iter().any(|interval| interval.semver);
-    fixes.retain(|fix| !is_prerelease(fix, semver) || (is_go && is_pseudo_version(fix)));
+    if !package.starts_with("pkg:apk/") {
+        // There, `-r3` counts the builds.
+        fixes.retain(|fix| !is_prerelease(fix, semver) || (is_go && is_pseudo_version(fix)));
+    }
+    prefer_releases(&mut fixes);
     Some(fixes)
+}
+
+/// Leave out the versions Go gives commits when there is a release with the fix. Advisories about the
+/// same problem differ: GHSA-m5vv-6r4h-3vj9 names the commit, GO-2024-2918 the release after it.
+pub(crate) fn prefer_releases(fixes: &mut BTreeSet<String>) {
+    if fixes.iter().any(|fix| !is_pseudo_version(fix)) {
+        fixes.retain(|fix| !is_pseudo_version(fix));
+    }
 }
 
 /// The version of the binary package `name` in the list that Ubuntu, openSUSE and SUSE give, and
@@ -435,6 +455,15 @@ mod tests {
     }
 
     #[test]
+    fn github_repositories_of_swift_packages_are_compared_without_case() {
+        let name = |purl| split_purl(purl).0;
+        let lower = "pkg:swift/github.com/vapor/vapor";
+        assert_eq!(name("pkg:swift/github.com/Vapor/Vapor@4.84.1"), lower);
+        let other = "pkg:swift/git.example/A/B";
+        assert_eq!(name(&format!("{other}@1")), other);
+    }
+
+    #[test]
     fn the_fix_of_the_installed_branch_is_shown_for_every_ecosystem() {
         for (id, purl, expected) in [
             // The `@` of the scope is escaped in the record, but not in all lockfiles.
@@ -515,6 +544,21 @@ mod tests {
             {"type": kind, "events": events},
             {"type": "GIT", "events": [{"introduced": "0"}, {"fixed": "4.0.0"}]},
         ]}]})
+    }
+
+    #[test]
+    fn a_wolfi_package_gets_the_fix_of_its_source() {
+        // Excerpt of CGA-6r9r-wppq-f3vf.
+        let advisory = json!({"id": "CGA-6r9r-wppq-f3vf", "affected": [{
+            "package": {"name": "openssl", "ecosystem": "Wolfi",
+                        "purl": "pkg:apk/wolfi/openssl?arch=aarch64"},
+            "ranges": [{"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": "3.3.1-r3"}]}]
+        }]});
+        let fixes = |purl: &str| fixed_versions(&advisory, purl);
+        let libssl = "pkg:apk/wolfi/libssl3@3.3.0-r0?distro=wolfi-20230201&upstream=openssl";
+        assert_eq!(fixes(libssl), ["3.3.1-r3"]);
+        assert_eq!(fixes("pkg:apk/wolfi/openssl@3.3.0-r0"), ["3.3.1-r3"]);
+        assert!(fixes("pkg:apk/wolfi/curl@3.3.0-r0?upstream=curl").is_empty());
     }
 
     #[test]
