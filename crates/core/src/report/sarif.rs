@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use serde_json::{Value, json};
 
 use crate::models::{ScanResult, VulnMatch};
+use crate::report::fixed_in;
 use crate::sanitize;
 use crate::workspace::WorkspaceScanResult;
 
@@ -144,8 +145,9 @@ fn build_sarif_document(entries: &[(String, &VulnMatch)]) -> Value {
             ""
         };
         let message = format!(
-            "{rule} in {pkg}@{ver} ({}) — {summary}{kev_note}",
-            message_text(&m.purl)
+            "{rule} in {pkg}@{ver} ({}) — {summary}{kev_note} ({})",
+            message_text(&m.purl),
+            message_text(&fixed_in(m))
         );
 
         let clean_uri = artifact_uri.replace('\\', "/");
@@ -168,6 +170,7 @@ fn build_sarif_document(entries: &[(String, &VulnMatch)]) -> Value {
                 "euvd_id": m.euvd_id,
                 "in_euvd_kev": m.in_euvd_kev,
                 "in_kev": m.in_kev,
+                "fixed_versions": m.fixed_versions,
             }
         }));
     }
@@ -228,6 +231,23 @@ pub fn render_workspace_sarif(result: &WorkspaceScanResult) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn message_names_the_fixed_version() {
+        let result: ScanResult = serde_json::from_value(json!({
+            "target": ".", "scanned_at": "2026-01-01T00:00:00Z", "sbom": {},
+            "matches": [
+                {"purl": "pkg:npm/a@1.2.0", "osv_id": "OSV-1", "fixed_versions": ["1.2.6"]},
+                {"purl": "pkg:npm/b@1.2.0", "osv_id": "OSV-2"},
+            ],
+        }))
+        .unwrap();
+        let results = &render_sarif(&result)["runs"][0]["results"];
+        let message = |i: usize| results[i]["message"]["text"].as_str().unwrap().to_string();
+        assert!(message(0).ends_with("(fixed in 1.2.6)"), "{}", message(0));
+        assert!(message(1).ends_with("(fix unknown)"), "{}", message(1));
+        assert_eq!(results[0]["properties"]["fixed_versions"][0], "1.2.6");
+    }
 
     #[test]
     fn malware_is_critical_even_without_a_stored_severity() {

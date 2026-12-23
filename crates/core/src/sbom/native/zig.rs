@@ -4,9 +4,10 @@ use std::path::Path;
 
 use crate::models::Component;
 use crate::sbom::native::LockfileParser;
-use crate::sbom::native::util::make_library_component;
+use crate::sbom::native::util::{make_library_component, without_userinfo};
 
 fn extract_version_from_url(url: &str) -> Option<String> {
+    let url = without_userinfo(url);
     let file = url.rsplit('/').next()?;
     let stem = file
         .strip_suffix(".tar.gz")

@@ -40,7 +40,8 @@ as a value, not a new flag. Document the change in `readme.md` (CLI reference) a
 ## Validating generated documents
 
 The CI `schemas` job exports the SBOM and VEX formats from a fixed scan result and validates them
-against the official CycloneDX, SPDX 3 (JSON schema and SHACL) and CSAF schemas. To run it locally:
+against the official CycloneDX, SPDX 2.3, SPDX 3 (JSON schema and SHACL), CSAF and OpenVEX schemas.
+It does the same for a scan without components or findings. To run it locally:
 
 ```sh
 WARD_SCHEMA_EXPORT_DIR=/tmp/ward-export cargo test -p ward-core --test schema_export

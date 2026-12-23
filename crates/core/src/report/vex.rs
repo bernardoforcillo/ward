@@ -99,6 +99,12 @@ fn vulnerability(m: &VulnMatch, sbom: &SbomDocument) -> Value {
     if let Some(summary) = &m.summary {
         v["description"] = json!(summary);
     }
+    if !m.fixed_versions.is_empty() {
+        v["recommendation"] = json!(format!(
+            "The advisory lists these releases as fixed: {}. Check compatibility before upgrading.",
+            m.fixed_versions.join(", ")
+        ));
+    }
     let mut properties = Vec::new();
     if m.is_exploited() {
         properties.push(json!({ "name": "ward:exploited", "value": "true" }));
@@ -135,7 +141,15 @@ fn build(sbom: &SbomDocument, matches: &[VulnMatch]) -> Value {
         .unwrap_or(&sbom.serial_number);
     let mut vulns: Vec<Value> = matches.iter().map(|m| vulnerability(m, sbom)).collect();
     vulns.sort_by_key(|v| v["id"].as_str().unwrap_or_default().to_string());
-    json!({
+    let mut product = json!({
+        "type": sbom.metadata.component_type,
+        // The schema requires a name.
+        "name": sbom.metadata.name.as_deref().unwrap_or("unknown"),
+    });
+    if let Some(version) = &sbom.metadata.version {
+        product["version"] = json!(version);
+    }
+    let mut vex = json!({
         "bomFormat": "CycloneDX",
         "specVersion": "1.6",
         "serialNumber": format!("urn:uuid:{}", Uuid::new_v4()),
@@ -143,19 +157,19 @@ fn build(sbom: &SbomDocument, matches: &[VulnMatch]) -> Value {
         "metadata": {
             "timestamp": jiff::Timestamp::now().to_string(),
             "tools": { "components": [{ "type": "application", "name": "ward" }] },
-            "component": {
-                "type": sbom.metadata.component_type,
-                "name": sbom.metadata.name.clone().unwrap_or_else(|| "unknown".into()),
-                "version": sbom.metadata.version.clone().unwrap_or_default(),
-            },
+            "component": product,
         },
-        "externalReferences": [{
+        "vulnerabilities": vulns,
+    });
+    // A signed SBOM without a serial number is written without one, so there is nothing to link to.
+    if !sbom.raw.contains_key("signature") || sbom.raw.contains_key("serialNumber") {
+        vex["externalReferences"] = json!([{
             "type": "bom",
             "url": format!("urn:cdx:{sbom_uuid}/{}", sbom.version),
             "comment": "SBOM this VEX document refers to",
-        }],
-        "vulnerabilities": vulns,
-    })
+        }]);
+    }
+    vex
 }
 
 /// Render a CycloneDX VEX document for one scan.
@@ -209,12 +223,29 @@ mod tests {
     }
 
     #[test]
+    fn vex_has_no_link_to_a_signed_sbom_without_serial_number() {
+        let mut sbom = SbomDocument::default();
+        sbom.raw.insert("signature".into(), json!({}));
+        assert!(build(&sbom, &[]).get("externalReferences").is_none());
+        sbom.raw.insert("serialNumber".into(), json!("urn:uuid:1"));
+        assert!(build(&sbom, &[]).get("externalReferences").is_some());
+    }
+
+    #[test]
     fn vex_links_sbom_and_keeps_inventory_out() {
         let sbom = SbomDocument {
             serial_number: "urn:uuid:1111-2222".into(),
             ..SbomDocument::default()
         };
-        let doc = build(&sbom, &[vuln(Some("CVE-2025-1"), "open", None)]);
+        let mut fixable = vuln(Some("CVE-2025-1"), "open", None);
+        let unknown = build(&sbom, std::slice::from_ref(&fixable));
+        assert!(
+            unknown["vulnerabilities"][0]
+                .get("recommendation")
+                .is_none()
+        );
+        fixable.fixed_versions = vec!["1.0.1".to_string()];
+        let doc = build(&sbom, &[fixable]);
         assert_eq!(doc["externalReferences"][0]["url"], "urn:cdx:1111-2222/1");
         assert!(doc.get("components").is_none());
         let v = &doc["vulnerabilities"][0];
@@ -222,5 +253,10 @@ mod tests {
         assert_eq!(v["ratings"][0]["score"], 7.5);
         assert_eq!(v["affects"][0]["ref"], "pkg:cargo/a@1.0.0");
         assert_eq!(v["analysis"]["state"], "in_triage");
+        assert!(
+            v["recommendation"]
+                .as_str()
+                .is_some_and(|r| r.contains("1.0.1"))
+        );
     }
 }

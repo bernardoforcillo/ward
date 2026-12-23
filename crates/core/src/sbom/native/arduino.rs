@@ -4,7 +4,9 @@ use std::path::Path;
 
 use crate::models::{Component, SbomEntity};
 use crate::sbom::native::LockfileParser;
-use crate::sbom::native::util::{dep_placeholder, make_library_component, push_unique};
+use crate::sbom::native::util::{
+    dep_placeholder, make_library_component, push_unique, without_userinfo,
+};
 
 fn parse_arduino_name_ver(raw: &str) -> Option<(String, String)> {
     let cleaned = raw
@@ -146,7 +148,7 @@ impl LockfileParser for ArduinoLibraryParser {
             } else if let Some(v) = line.strip_prefix("url=") {
                 let val = v.trim();
                 if !val.is_empty() {
-                    url = Some(val.to_string());
+                    url = Some(without_userinfo(val));
                 }
             } else if let Some(v) = line.strip_prefix("license=") {
                 let val = v.trim();

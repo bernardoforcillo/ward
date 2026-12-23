@@ -1,18 +1,20 @@
 //! Pure-Rust parsers for JavaScript / TypeScript (`package-lock.json`, `yarn.lock`,
 //! `pnpm-lock.yaml`, `bun.lock`) with SRI hex hashes and dependency graph extraction.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::path::Path;
 
 use serde_json::{Map, Value};
 
-use crate::models::{Component, SbomEntity};
-use crate::sbom::native::LockfileParser;
+use crate::models::{Completeness, Component, SbomEntity};
+use crate::sbom::cyclonedx::component_ref;
 use crate::sbom::native::util::{
     VCS_URL_PROP, decode_sri_to_hex, make_library_component, make_skipped_component,
-    normalize_vcs_url, parse_author_entity, public_vcs_url, push_unique,
+    mark_private_registry, normalize_vcs_url, parse_author_entity, public_vcs_url, push_unique,
+    record_archive, without_userinfo,
 };
+use crate::sbom::native::{LockfileParser, ParsedLockfile, Roots};
 
 fn extract_name_from_package_key(key: &str) -> Option<&str> {
     if key.is_empty() {
@@ -64,6 +66,10 @@ fn build_npm_component_with_hash(name: &str, version: &str, integrity: Option<&s
 fn split_npm_spec(raw: &str) -> Option<(&str, &str)> {
     let search_from = usize::from(raw.starts_with('@'));
     let at = raw[search_from..].find('@')? + search_from;
+    if raw[..at].contains("://") {
+        // A URL without a name: the `@` follows its credentials.
+        return Some((raw, raw));
+    }
     (at > 0).then(|| (&raw[..at], &raw[at + 1..]))
 }
 
@@ -176,10 +182,16 @@ fn collect_v1_deps(deps: &Map<String, Value>, out: &mut Vec<Component>) {
                         .strip_prefix("npm:")
                         .and_then(split_npm_spec)
                         .map_or(version, |(_, v)| v);
-                    out.push(build_npm_component_with_hash(real, version, integrity));
+                    let mut comp = build_npm_component_with_hash(real, version, integrity);
+                    if let Some(resolved) = obj.get("resolved").and_then(Value::as_str) {
+                        record_archive(&mut comp, resolved);
+                    }
+                    out.push(comp);
                 }
-                NpmOrigin::RegistryTarball(version) => {
-                    out.push(build_npm_component_with_hash(name, version, integrity));
+                NpmOrigin::RegistryTarball(published) => {
+                    let mut comp = build_npm_component_with_hash(name, published, integrity);
+                    record_archive(&mut comp, version);
+                    out.push(comp);
                 }
                 NpmOrigin::Workspace => {}
                 // `version` holds the whole URL here, which is not a version.
@@ -192,6 +204,154 @@ fn collect_v1_deps(deps: &Map<String, Value>, out: &mut Vec<Component>) {
             collect_v1_deps(nested, out);
         }
     }
+}
+
+/// Names in the dependency maps `keys` of a manifest or lockfile entry.
+fn dependency_names<'a>(
+    entry: &'a Map<String, Value>,
+    keys: &'a [&str],
+) -> impl Iterator<Item = (&'a str, &'a Value)> {
+    keys.iter()
+        .filter_map(|key| entry.get(*key).and_then(Value::as_object))
+        .flatten()
+        .map(|(name, range)| (name.as_str(), range))
+}
+
+/// Dependencies a package needs at run time.
+const RUNTIME_DEPS: [&str; 2] = ["dependencies", "optionalDependencies"];
+/// Everything installed for a project itself, apart from peer dependencies.
+const PROJECT_DEPS: [&str; 3] = ["dependencies", "devDependencies", "optionalDependencies"];
+/// npm and Bun install these as well, except those that are optional or that the user overrules,
+/// so one that is not locked is not missing.
+const PEER_DEPS: [&str; 1] = ["peerDependencies"];
+
+/// Component the package at `key` of a `package-lock.json` loads as `name`: Node looks in its own
+/// `node_modules`, then in that of every parent folder.
+fn resolve_npm_dependency<'a>(
+    refs: &'a HashMap<&str, String>,
+    key: &str,
+    name: &str,
+) -> Option<&'a str> {
+    let mut folder = key;
+    // Far deeper than real trees nest; bounds the work on a hostile key.
+    for _ in 0..64 {
+        if folder.is_empty() {
+            break;
+        }
+        if let Some(found) = refs.get(format!("{folder}/node_modules/{name}").as_str()) {
+            return Some(found);
+        }
+        folder = folder.rsplit_once('/').map_or("", |(parent, _)| parent);
+    }
+    refs.get(format!("node_modules/{name}").as_str())
+        .map(String::as_str)
+}
+
+fn parse_npm_packages(packages: &Map<String, Value>) -> ParsedLockfile {
+    let mut entries: Vec<(&str, &Map<String, Value>, Component)> = Vec::new();
+    // Installed folder -> component ref.
+    let mut refs: HashMap<&str, String> = HashMap::new();
+    let mut links: Vec<(&str, &str)> = Vec::new();
+
+    for (key, value) in packages {
+        if key.is_empty() {
+            continue;
+        }
+        let Some(obj) = value.as_object() else {
+            continue;
+        };
+        let resolved = obj.get("resolved").and_then(Value::as_str).unwrap_or("");
+        if obj.get("link").and_then(Value::as_bool) == Some(true) {
+            links.push((key, resolved));
+        }
+        let Some(name) = obj
+            .get("name")
+            .and_then(Value::as_str)
+            .or_else(|| extract_name_from_package_key(key))
+            // npm leaves out the name of a workspace member that its folder repeats.
+            .or_else(|| key.rsplit('/').next())
+        else {
+            continue;
+        };
+        let is_local = !key.contains("node_modules/") || resolved.starts_with("file:");
+        let version = obj.get("version").and_then(Value::as_str);
+        if version.is_none() && (!is_local || obj.contains_key("link")) {
+            continue;
+        }
+        let version_text = version.unwrap_or("");
+        let integrity = obj.get("integrity").and_then(Value::as_str);
+        let mut comp = if is_local {
+            non_registry_component(name, version, local_reason(resolved), "")
+        } else if resolved.starts_with("git") {
+            non_registry_component(name, version, REMOTE_REASON, resolved)
+        } else {
+            let mut comp = build_npm_component_with_hash(name, version_text, integrity);
+            record_archive(&mut comp, resolved);
+            comp
+        };
+        if let Some(lic) = obj.get("license").and_then(Value::as_str)
+            && !lic.is_empty()
+        {
+            comp.licenses.push(lic.to_string());
+        }
+        refs.insert(key, component_ref(&comp));
+        entries.push((key, obj, comp));
+    }
+    // `node_modules/a` of a workspace member is a link to its folder.
+    for (key, target) in links {
+        if let Some(id) = refs.get(target).cloned() {
+            refs.insert(key, id);
+        }
+    }
+
+    let mut roots = Roots::default();
+    let project = packages.get("").and_then(Value::as_object);
+    if let Some(project) = project {
+        for (name, _) in dependency_names(project, &PROJECT_DEPS) {
+            roots.add(resolve_npm_dependency(&refs, "", name));
+        }
+        for (name, _) in dependency_names(project, &PEER_DEPS) {
+            if let Some(peer) = resolve_npm_dependency(&refs, "", name) {
+                roots.add(Some(peer));
+            }
+        }
+    }
+    let mut incomplete = BTreeSet::new();
+    let mut components = Vec::with_capacity(entries.len());
+    for (key, obj, mut comp) in entries {
+        let id = component_ref(&comp);
+        for (name, _) in dependency_names(obj, &RUNTIME_DEPS) {
+            match resolve_npm_dependency(&refs, key, name) {
+                Some(dep) => push_unique(&mut comp.dependencies, dep.to_string()),
+                None => {
+                    incomplete.insert(id.clone());
+                }
+            }
+        }
+        // The direct dependencies of a workspace member are direct dependencies of the project.
+        let is_member = !key.contains("node_modules/");
+        for (name, _) in dependency_names(obj, &PEER_DEPS) {
+            if let Some(dep) = resolve_npm_dependency(&refs, key, name) {
+                push_unique(&mut comp.dependencies, dep.to_string());
+                if is_member {
+                    roots.add(Some(dep));
+                }
+            }
+        }
+        if is_member {
+            roots.add(Some(&id));
+            for (name, _) in dependency_names(obj, &PROJECT_DEPS) {
+                roots.add(resolve_npm_dependency(&refs, key, name));
+            }
+        }
+        components.push(comp);
+    }
+    ParsedLockfile::new(
+        components,
+        Completeness::Complete,
+        incomplete,
+        project.is_some().then_some(roots),
+    )
 }
 
 /// Parses npm `package-lock.json` (v1, v2, and v3) with hex hashes and dependency links.
@@ -208,115 +368,173 @@ impl LockfileParser for NpmLockParser {
     }
 
     fn parse(&self, content: &str) -> Vec<Component> {
+        self.parse_graph(content, None).components
+    }
+
+    fn parse_graph(&self, content: &str, _manifest: Option<&str>) -> ParsedLockfile {
         let Ok(Value::Object(root)) = serde_json::from_str::<Value>(content) else {
-            return Vec::new();
+            return ParsedLockfile::default();
         };
-        let mut out = Vec::new();
-
+        let mut parsed = ParsedLockfile::default();
         if let Some(packages) = root.get("packages").and_then(Value::as_object) {
-            // First pass: index installed name -> component ref for dependency resolution.
-            let mut name_to_ref: HashMap<String, String> = HashMap::new();
-            let mut raw_entries: Vec<(Component, Vec<String>)> = Vec::new();
+            parsed = parse_npm_packages(packages);
+        } else if let Some(deps) = root.get("dependencies").and_then(Value::as_object) {
+            // Lockfile v1 does not tell direct from hoisted transitive packages.
+            collect_v1_deps(deps, &mut parsed.components);
+        }
+        let text = |key: &str| {
+            let value = root.get(key).and_then(Value::as_str)?.trim();
+            (!value.is_empty()).then(|| value.to_string())
+        };
+        parsed.project = text("name").map(|name| (name, text("version")));
+        parsed
+    }
+}
 
-            for (key, value) in packages {
-                if key.is_empty() {
-                    continue;
-                }
-                let Some(obj) = value.as_object() else {
-                    continue;
-                };
-                let Some(name) = obj
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .or_else(|| extract_name_from_package_key(key))
-                else {
-                    continue;
-                };
-                let Some(version) = obj.get("version").and_then(Value::as_str) else {
-                    continue;
-                };
-                let integrity = obj.get("integrity").and_then(Value::as_str);
-                let resolved = obj.get("resolved").and_then(Value::as_str).unwrap_or("");
-                let mut comp = if !key.contains("node_modules/") || resolved.starts_with("file:") {
-                    non_registry_component(name, Some(version), local_reason(resolved), "")
-                } else if resolved.starts_with("git") {
-                    non_registry_component(name, Some(version), REMOTE_REASON, resolved)
-                } else {
-                    build_npm_component_with_hash(name, version, integrity)
-                };
-                if let Some(lic) = obj.get("license").and_then(Value::as_str)
-                    && !lic.is_empty()
+/// The `name@range` descriptors of a yarn entry header.
+fn yarn_descriptors(header: &str) -> Vec<String> {
+    header
+        .trim_end_matches(':')
+        .split(',')
+        .map(|d| d.trim().trim_matches(['"', '\'']))
+        .filter(|d| split_npm_spec(d).is_some())
+        .map(ToString::to_string)
+        .collect()
+}
+
+/// One entry of a `yarn.lock`.
+#[derive(Default)]
+struct YarnEntry {
+    descriptors: Vec<String>,
+    /// Descriptor of the package itself: the first one, or Berry's `resolution`.
+    package: Option<String>,
+    version: Option<String>,
+    integrity: Option<String>,
+    resolved: Option<String>,
+    checksum: Option<String>,
+    dependencies: Vec<(String, String)>,
+    has_peers: bool,
+}
+
+impl YarnEntry {
+    /// The component, or `None` for a member of the project itself.
+    fn component(&self) -> Option<Component> {
+        let (name, spec) = split_npm_spec(self.package.as_deref()?)?;
+        let version = self.version.as_deref();
+        let registry_component = |name: &str, version: &str, archive: Option<&str>| {
+            let mut comp = build_npm_component_with_hash(name, version, self.integrity.as_deref());
+            if let Some(archive) = archive {
+                record_archive(&mut comp, archive);
+                // Classic appends the SHA-1 of the archive to its URL.
+                if comp.hashes.is_empty()
+                    && let Some((_, sha1)) = archive.split_once('#')
+                    && sha1.len() == 40
+                    && sha1.bytes().all(|b| b.is_ascii_hexdigit())
                 {
-                    comp.licenses.push(lic.to_string());
+                    comp.hashes
+                        .insert("SHA-1".to_string(), sha1.to_ascii_lowercase());
                 }
-                if let Some(ref id) = comp.bom_ref {
-                    // Dependents name an aliased package by the folder it is installed in.
-                    let installed = extract_name_from_package_key(key).unwrap_or(name);
-                    name_to_ref
-                        .entry(installed.to_string())
-                        .or_insert_with(|| id.clone());
-                }
-
-                let mut dep_names = Vec::new();
-                for dep_key in ["dependencies", "optionalDependencies"] {
-                    if let Some(d_map) = obj.get(dep_key).and_then(Value::as_object) {
-                        for dep_name in d_map.keys() {
-                            dep_names.push(dep_name.clone());
-                        }
-                    }
-                }
-                raw_entries.push((comp, dep_names));
             }
-
-            for (mut comp, dep_names) in raw_entries {
-                for dep_name in dep_names {
-                    if let Some(dep_ref) = name_to_ref.get(&dep_name) {
-                        push_unique(&mut comp.dependencies, dep_ref.clone());
-                    }
-                }
-                out.push(comp);
+            comp
+        };
+        let resolved = self.resolved.as_deref();
+        let mut comp = match npm_origin(name, spec) {
+            NpmOrigin::Registry(real) => registry_component(real, version?, resolved),
+            NpmOrigin::RegistryTarball(published) if version == Some(published) => {
+                registry_component(name, published, resolved.or(Some(spec)))
             }
-            return out;
+            NpmOrigin::RegistryTarball(_) => {
+                non_registry_component(name, version, REMOTE_REASON, spec)
+            }
+            NpmOrigin::Workspace => return None,
+            NpmOrigin::Other(reason) => {
+                let version = version.filter(|v| *v != "0.0.0-use.local");
+                non_registry_component(name, version, reason, spec)
+            }
+        };
+        if let Some(checksum) = &self.checksum {
+            // It covers the archive in Yarn's own cache, not the one the registry distributes.
+            comp.properties
+                .insert("yarn:checksum".to_string(), checksum.clone());
         }
+        Some(comp)
+    }
 
-        if let Some(deps) = root.get("dependencies").and_then(Value::as_object) {
-            collect_v1_deps(deps, &mut out);
-        }
-        out
+    fn is_workspace(&self) -> bool {
+        self.package
+            .as_deref()
+            .and_then(split_npm_spec)
+            .is_some_and(|(name, spec)| matches!(npm_origin(name, spec), NpmOrigin::Workspace))
     }
 }
 
-/// First `name@range` descriptor of a yarn entry header.
-fn yarn_descriptor(header: &str) -> Option<String> {
-    let first = header.split(',').next()?.trim().trim_end_matches(':');
-    let unquoted = first.trim_matches(['"', '\'']);
-    split_npm_spec(unquoted)?;
-    Some(unquoted.to_string())
-}
-
-fn yarn_component(
-    descriptor: &str,
-    version: Option<&str>,
-    integrity: Option<&str>,
-) -> Option<Component> {
-    let (name, spec) = split_npm_spec(descriptor)?;
-    match npm_origin(name, spec) {
-        NpmOrigin::Registry(real) => Some(build_npm_component_with_hash(real, version?, integrity)),
-        NpmOrigin::RegistryTarball(published) if version == Some(published) => {
-            Some(build_npm_component_with_hash(name, published, integrity))
+fn parse_yarn_entries(content: &str) -> Vec<YarnEntry> {
+    let mut entries: Vec<YarnEntry> = Vec::new();
+    let mut in_entry = false;
+    let mut block = "";
+    for raw_line in content.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
         }
-        NpmOrigin::RegistryTarball(_) => {
-            Some(non_registry_component(name, version, REMOTE_REASON, spec))
+        let indent = raw_line.len() - raw_line.trim_start().len();
+        if indent == 0 && trimmed.ends_with(':') {
+            let descriptors = yarn_descriptors(trimmed);
+            in_entry = !descriptors.is_empty();
+            block = "";
+            if in_entry {
+                entries.push(YarnEntry {
+                    package: descriptors.first().cloned(),
+                    descriptors,
+                    ..YarnEntry::default()
+                });
+            }
+            continue;
         }
-        NpmOrigin::Workspace => None,
-        NpmOrigin::Other(reason) => {
-            let version = version.filter(|v| *v != "0.0.0-use.local");
-            Some(non_registry_component(name, version, reason, spec))
+        let Some(entry) = entries.last_mut().filter(|_| in_entry) else {
+            continue;
+        };
+        let unquoted = |v: &str| v.trim().trim_matches(['"', '\'']).to_string();
+        if indent > 2 {
+            // The entry's own dependencies, which may be called `version`.
+            if matches!(block, "dependencies" | "optionalDependencies")
+                && let Some((name, range)) = trimmed.split_once(' ')
+            {
+                let name = unquoted(name.trim_end_matches(':'));
+                entry.dependencies.push((name, unquoted(range)));
+            }
+            continue;
+        }
+        if let Some(name) = trimmed.strip_suffix(':') {
+            block = name;
+            entry.has_peers |= name == "peerDependencies";
+            continue;
+        }
+        block = "";
+        let Some((key, value)) = trimmed.split_once([' ', ':']) else {
+            continue;
+        };
+        let value = unquoted(value.trim_start_matches(':'));
+        if value.is_empty() {
+            continue;
+        }
+        match key {
+            "version" => entry.version = Some(value),
+            "integrity" => entry.integrity = Some(value),
+            "resolved" => entry.resolved = Some(value),
+            "checksum" => entry.checksum = Some(value),
+            // Berry names the resolved package here; the header may only hold an alias.
+            "resolution" => entry.package = Some(value),
+            _ => {}
         }
     }
+    entries
 }
 
-/// Parses `yarn.lock` (Classic v1 and Berry v2+) including SRI integrity hashes.
+/// Parses `yarn.lock` (Classic v1 and Berry v2+) with integrity hashes and dependency edges.
+///
+/// Direct dependencies come from Berry's workspace entries, or from the `package.json` next to a
+/// Classic lockfile.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct YarnLockParser;
 
@@ -330,52 +548,95 @@ impl LockfileParser for YarnLockParser {
     }
 
     fn parse(&self, content: &str) -> Vec<Component> {
-        let mut out = Vec::new();
-        let mut descriptor: Option<String> = None;
-        let mut version: Option<String> = None;
-        let mut integrity: Option<String> = None;
+        self.parse_graph(content, None).components
+    }
 
-        let mut flush = |descriptor: &mut Option<String>,
-                         version: &mut Option<String>,
-                         integrity: &mut Option<String>| {
-            let (version, integrity) = (version.take(), integrity.take());
-            if let Some(d) = descriptor.take() {
-                out.extend(yarn_component(&d, version.as_deref(), integrity.as_deref()));
-            }
-        };
+    fn manifest(&self) -> Option<&'static str> {
+        Some("package.json")
+    }
 
-        for raw_line in content.lines() {
-            let trimmed = raw_line.trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') {
-                continue;
-            }
-            if !raw_line.starts_with(' ') && !raw_line.starts_with('\t') && trimmed.ends_with(':') {
-                flush(&mut descriptor, &mut version, &mut integrity);
-                descriptor = yarn_descriptor(trimmed);
-                continue;
-            }
-            // Deeper lines are the entry's own dependencies, which may be called `version`.
-            let indent = raw_line.len() - raw_line.trim_start().len();
-            if descriptor.is_none() || indent > 2 {
-                continue;
-            }
-            let field = |key: &str| {
-                let rest = trimmed.strip_prefix(key)?;
-                let value = rest.strip_prefix(':').or_else(|| rest.strip_prefix(' '))?;
-                let value = value.trim().trim_matches(['"', '\'']);
-                (!value.is_empty()).then(|| value.to_string())
-            };
-            if let Some(v) = field("version") {
-                version = Some(v);
-            } else if let Some(v) = field("integrity") {
-                integrity = Some(v);
-            } else if let Some(v) = field("resolution") {
-                // Berry names the resolved package here; the header may only hold an alias.
-                descriptor = Some(v);
+    fn parse_graph(&self, content: &str, manifest: Option<&str>) -> ParsedLockfile {
+        let entries = parse_yarn_entries(content);
+        let parsed: Vec<Option<Component>> = entries.iter().map(YarnEntry::component).collect();
+        // Descriptor -> component ref, `None` for a workspace member.
+        let mut refs: HashMap<&str, Option<String>> = HashMap::new();
+        for (entry, comp) in entries.iter().zip(&parsed) {
+            if comp.is_some() || entry.is_workspace() {
+                for descriptor in &entry.descriptors {
+                    refs.insert(descriptor, comp.as_ref().map(component_ref));
+                }
             }
         }
-        flush(&mut descriptor, &mut version, &mut integrity);
-        out
+        let resolve = |name: &str, range: &str| {
+            refs.get(format!("{name}@{range}").as_str())
+                .or_else(|| refs.get(format!("{name}@npm:{range}").as_str()))
+        };
+
+        let is_berry = content.contains("__metadata:");
+        let mut roots = Roots::default();
+        let mut has_roots = false;
+        let mut incomplete = BTreeSet::new();
+        let mut components = Vec::with_capacity(parsed.len());
+        for (entry, comp) in entries.iter().zip(parsed) {
+            let Some(mut comp) = comp else {
+                if entry.is_workspace() {
+                    has_roots = true;
+                    for (name, range) in &entry.dependencies {
+                        match resolve(name, range) {
+                            Some(Some(id)) => roots.add(Some(id)),
+                            Some(None) => {}
+                            None => roots.add(None),
+                        }
+                    }
+                }
+                continue;
+            };
+            let id = component_ref(&comp);
+            // Peer dependencies are named without the package that satisfies them.
+            if entry.has_peers {
+                incomplete.insert(id.clone());
+            }
+            for (name, range) in &entry.dependencies {
+                match resolve(name, range) {
+                    Some(Some(dep)) if *dep != id => {
+                        push_unique(&mut comp.dependencies, dep.clone());
+                    }
+                    Some(_) => {}
+                    None => {
+                        incomplete.insert(id.clone());
+                    }
+                }
+            }
+            components.push(comp);
+        }
+        if !is_berry
+            && let Some(Value::Object(manifest)) =
+                manifest.and_then(|m| serde_json::from_str(m).ok())
+        {
+            has_roots = true;
+            for (name, range) in dependency_names(&manifest, &PROJECT_DEPS) {
+                match resolve(name, range.as_str().unwrap_or("")) {
+                    Some(Some(id)) => roots.add(Some(id)),
+                    Some(None) => {}
+                    None => roots.add(None),
+                }
+            }
+            // The members have direct dependencies of their own.
+            if manifest.contains_key("workspaces") {
+                roots.add(None);
+            }
+        }
+        // Classic records no peer dependencies at all.
+        let completeness = match is_berry {
+            true => Completeness::Complete,
+            false => Completeness::Incomplete,
+        };
+        ParsedLockfile::new(
+            components,
+            completeness,
+            incomplete,
+            has_roots.then_some(roots),
+        )
     }
 }
 
@@ -408,7 +669,9 @@ fn pnpm_component(
         return match npm_origin(name, spec) {
             NpmOrigin::Registry(real) => Some(build_npm_component_with_hash(real, spec, None)),
             NpmOrigin::RegistryTarball(version) if declared.is_none_or(|d| d == version) => {
-                Some(build_npm_component_with_hash(name, version, None))
+                let mut comp = build_npm_component_with_hash(name, version, None);
+                record_archive(&mut comp, spec);
+                Some(comp)
             }
             NpmOrigin::RegistryTarball(_) => {
                 Some(non_registry_component(name, None, REMOTE_REASON, spec))
@@ -431,7 +694,11 @@ fn pnpm_component(
         && is_npm_version(version)
         && version.contains('.')
     {
-        return Some(build_npm_component_with_hash(name, version, None));
+        let mut comp = build_npm_component_with_hash(name, version, None);
+        if !matches!(host, "registry.npmjs.org" | "registry.yarnpkg.com") {
+            mark_private_registry(&mut comp);
+        }
+        return Some(comp);
     }
     let reason = match without_peers.starts_with("file:") {
         true => local_reason(without_peers),
@@ -440,34 +707,326 @@ fn pnpm_component(
     Some(non_registry_component(without_peers, None, reason, ""))
 }
 
-/// Key of a `packages:` or `snapshots:` entry; YAML writes very long keys as `? key`.
-fn pnpm_key(line: &str) -> Option<&str> {
-    let key = line.strip_prefix("? ").or_else(|| line.strip_suffix(':'))?;
-    Some(key.trim().trim_matches(['"', '\'']))
+/// `key: value` of a pnpm lockfile line; the key may be quoted and contain `:`.
+fn split_yaml_entry(line: &str) -> Option<(&str, &str)> {
+    let quote = line.chars().next().filter(|c| matches!(c, '"' | '\''));
+    let (key, rest) = match quote {
+        Some(quote) => {
+            let end = line[1..].find(quote)? + 1;
+            (&line[1..end], &line[end + 1..])
+        }
+        None => match line.split_once(": ") {
+            Some((key, value)) => return Some((key, value.trim())),
+            None => return Some((line.strip_suffix(':')?, "")),
+        },
+    };
+    Some((key, rest.trim_start().strip_prefix(':')?.trim()))
 }
 
-/// The `version:` fields of `pnpm-lock.yaml` entries by key. A `snapshots:` entry has none, so
-/// it takes the one of its `packages:` entry.
-fn pnpm_declared_versions(content: &str) -> HashMap<&str, &str> {
-    let mut declared = HashMap::new();
-    let mut key = None;
-    for line in content.lines() {
-        let trimmed = line.trim();
-        match line.len() - line.trim_start().len() {
-            0 => key = None,
-            2 => key = pnpm_key(trimmed).or(key.filter(|_| trimmed.starts_with(':'))),
-            4 => {
-                if let (Some(key), Some(version)) = (key, trimmed.strip_prefix("version:")) {
-                    declared.insert(key, version.trim().trim_matches(['"', '\'']));
+/// Value of `key` in an inline YAML map such as `{integrity: sha512-..., tarball: https://...}`.
+fn inline_yaml_value<'a>(map: &'a str, key: &str) -> Option<&'a str> {
+    map.strip_prefix('{')?
+        .trim_end_matches('}')
+        .split(", ")
+        .find_map(|item| item.trim().strip_prefix(key)?.strip_prefix(':'))
+        .map(|value| value.trim().trim_matches(['"', '\'']))
+}
+
+/// A package key without quotes, leading `/` and peer suffix in parentheses.
+fn bare_pnpm_key(key: &str) -> &str {
+    let key = key.strip_prefix('/').unwrap_or(key);
+    key.split('(').next().unwrap_or(key)
+}
+
+/// What the lines of a `pnpm-lock.yaml` state.
+#[derive(Default)]
+struct PnpmLines {
+    major: Option<u32>,
+    /// `packages:` and `snapshots:` entries by key, in file order.
+    packages: Vec<PnpmPackage>,
+    /// `(name, version)` of the direct dependencies of every importer.
+    direct: Vec<(String, String)>,
+    has_importers: bool,
+    /// An importer has fields that were not understood.
+    unclear_importers: bool,
+    has_snapshots: bool,
+}
+
+struct PnpmPackage {
+    key: String,
+    /// The `version:` field, which only packages from a URL have, and only under `packages:`.
+    version: Option<String>,
+    integrity: Option<String>,
+    tarball: Option<String>,
+    dependencies: Vec<(String, String)>,
+    /// The entry says something about its dependencies that was not understood.
+    unclear: bool,
+}
+
+/// What pnpm installs for an importer: also itself and the plugins of its configuration, which it
+/// locks in a document of their own.
+const PNPM_DIRECT_DEPS: [&str; 5] = [
+    "dependencies",
+    "devDependencies",
+    "optionalDependencies",
+    "configDependencies",
+    "packageManagerDependencies",
+];
+
+/// The documents of a YAML file, which lines of `---` separate, without empty ones.
+fn yaml_documents(content: &str) -> Vec<&str> {
+    let mut documents = Vec::new();
+    let (mut start, mut at) = (0, 0);
+    for line in content.split_inclusive('\n') {
+        if line.trim_end() == "---" || line.starts_with("--- ") {
+            documents.push(&content[start..at]);
+            start = at + 3;
+        }
+        at += line.len();
+    }
+    documents.push(&content[start..]);
+    documents.retain(|document| {
+        let mut lines = document.lines().map(str::trim);
+        lines.any(|line| !line.is_empty() && !line.starts_with('#'))
+    });
+    documents
+}
+
+/// Read one document of a `pnpm-lock.yaml`. `Err` says why nothing in it can be used.
+fn read_pnpm_document(document: &str) -> Result<PnpmLines, String> {
+    if document.trim_start().starts_with('{') {
+        return read_pnpm_json(document);
+    }
+    let lines = read_pnpm_lines(document);
+    match lines.major {
+        Some(major) if major > 9 => Err(unsupported_pnpm_version(&major.to_string())),
+        _ => Ok(lines),
+    }
+}
+
+fn unsupported_pnpm_version(version: &str) -> String {
+    format!("pnpm lockfile version {version} is not supported yet")
+}
+
+/// Why a `pnpm-lock.yaml` cannot be trusted to be read completely, if so.
+pub(crate) fn pnpm_problem(content: &str) -> Option<String> {
+    let documents = yaml_documents(content);
+    let unversioned = || Some("no `lockfileVersion`".to_string());
+    if documents.is_empty() {
+        return unversioned();
+    }
+    documents
+        .into_iter()
+        .find_map(|d| match read_pnpm_document(d) {
+            Ok(lines) if lines.major.is_none() => unversioned(),
+            Ok(_) => None,
+            Err(problem) => Some(problem),
+        })
+}
+
+/// Fields of a `packages` entry of lockfile version 13 that pnpm is known to write.
+const PNPM_PACKAGE_FIELDS: [&str; 16] = [
+    "bundledDependencies",
+    "cpu",
+    "dependencies",
+    "deprecated",
+    "engines",
+    "hasBin",
+    "integrity",
+    "libc",
+    "name",
+    "optional",
+    "optionalDependencies",
+    "os",
+    "patched",
+    "peerDependencies",
+    "resolution",
+    "version",
+];
+
+/// Read lockfile version 13, which is JSON with trailing commas: `projects` hold what was asked
+/// for, possibly by reference to a catalog, and `packages` the hashes and resolved edges.
+fn read_pnpm_json(document: &str) -> Result<PnpmLines, String> {
+    let root: Value = serde_json::from_str(&strip_jsonc(document))
+        .map_err(|e| format!("invalid JSON in a pnpm lockfile: {e}"))?;
+    let version = match root.get("lockfileVersion") {
+        Some(Value::String(version)) => version.clone(),
+        Some(Value::Number(version)) => version.to_string(),
+        _ => return Err("no `lockfileVersion`".to_string()),
+    };
+    if version.split('.').next() != Some("13") {
+        return Err(unsupported_pnpm_version(&version));
+    }
+    let section = |name: &str| match root.get(name) {
+        None => Ok(None),
+        Some(Value::Object(entries)) => Ok(Some(entries)),
+        Some(_) => Err(format!("`{name}` of the pnpm lockfile is not a map")),
+    };
+    let (projects, packages) = (section("projects")?, section("packages")?);
+    if projects.is_none() && packages.is_none() {
+        return Err("neither `projects` nor `packages` in the pnpm lockfile".to_string());
+    }
+    let mut out = PnpmLines {
+        major: Some(13),
+        has_importers: projects.is_some(),
+        // The edges are in the package entries themselves.
+        has_snapshots: true,
+        ..PnpmLines::default()
+    };
+
+    let text = |value: Option<&Value>| value.and_then(Value::as_str).map(ToString::to_string);
+    // `"1.0.0"`, or `{"specifier": "^1.0.0", "version": "1.0.0"}` when the two differ.
+    let locked = |value: &Value| {
+        let version = value.as_str().or_else(|| value.get("version")?.as_str())?;
+        Some(version.strip_prefix("npm:").unwrap_or(version).to_string())
+    };
+    for (key, entry) in packages.into_iter().flatten() {
+        let Some(entry) = entry.as_object() else {
+            return Err("a `packages` entry of the pnpm lockfile is not a map".to_string());
+        };
+        let mut dependencies = Vec::new();
+        let mut unclear = entry
+            .keys()
+            .any(|field| !PNPM_PACKAGE_FIELDS.contains(&field.as_str()));
+        for (name, value) in dependency_names(entry, &RUNTIME_DEPS) {
+            match locked(value) {
+                Some(version) => dependencies.push((name.to_string(), version)),
+                None => unclear = true,
+            }
+        }
+        for (name, value) in dependency_names(entry, &PEER_DEPS) {
+            // `below` marks the peer of a package further down the tree.
+            let is_own = value.get("below").and_then(Value::as_bool) != Some(true);
+            if let Some(version) = value.get("version").and_then(Value::as_str)
+                && is_own
+            {
+                dependencies.push((name.to_string(), version.to_string()));
+            }
+        }
+        out.packages.push(PnpmPackage {
+            key: key.clone(),
+            version: text(entry.get("version")),
+            integrity: text(entry.get("integrity")),
+            tarball: text(entry.get("resolution").and_then(|r| r.get("tarball"))),
+            dependencies,
+            unclear,
+        });
+    }
+
+    let catalogs = root.get("settings").and_then(|s| s.get("catalogs"));
+    for project in projects.into_iter().flat_map(Map::values) {
+        let Some(project) = project.as_object() else {
+            return Err("a `projects` entry of the pnpm lockfile is not a map".to_string());
+        };
+        for (name, value) in dependency_names(project, &PNPM_DIRECT_DEPS) {
+            let catalog = value.as_str().and_then(|v| v.strip_prefix("catalog:"));
+            let value = match catalog {
+                Some("") => catalogs.and_then(|c| c.get("default")?.get(name)),
+                Some(catalog) => catalogs.and_then(|c| c.get(catalog)?.get(name)),
+                None => Some(value),
+            };
+            // An empty version matches no package, so the list is not called complete.
+            let version = value.and_then(locked).unwrap_or_default();
+            out.direct.push((name.to_string(), version));
+        }
+        out.unclear_importers |= project
+            .keys()
+            .any(|field| field != "name" && !PNPM_DIRECT_DEPS.contains(&field.as_str()));
+    }
+    Ok(out)
+}
+
+fn read_pnpm_lines(content: &str) -> PnpmLines {
+    let mut out = PnpmLines::default();
+    // Enclosing keys of the current line, with their indentation.
+    let mut path: Vec<(usize, String)> = Vec::new();
+    for raw_line in content.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut indent = raw_line.len() - raw_line.trim_start().len();
+        // YAML writes very long keys as `? key`, and their value after `: ` on the next line.
+        let (key, value) = if let Some(key) = trimmed.strip_prefix("? ") {
+            (key.trim_matches(['"', '\'']), "")
+        } else {
+            let line = match trimmed.strip_prefix(": ") {
+                Some(rest) => {
+                    indent += 2;
+                    rest
+                }
+                None => trimmed,
+            };
+            let Some(entry) = split_yaml_entry(line) else {
+                continue;
+            };
+            entry
+        };
+        while path.last().is_some_and(|(at, _)| *at >= indent) {
+            path.pop();
+        }
+        // Nothing below this depth matters.
+        if path.len() >= 6 {
+            continue;
+        }
+        path.push((indent, key.to_string()));
+        let keys: Vec<&str> = path.iter().map(|(_, k)| k.as_str()).collect();
+        let is_direct = |kind: &str| PNPM_DIRECT_DEPS.contains(&kind);
+        let value = value.trim_matches(['"', '\'']);
+        match keys.as_slice() {
+            ["lockfileVersion"] => {
+                out.major = value.split('.').next().and_then(|v| v.parse().ok());
+            }
+            ["importers"] => out.has_importers = true,
+            ["snapshots"] => out.has_snapshots = true,
+            [kind] if is_direct(kind) => out.has_importers = true,
+            [kind, name]
+            | [kind, name, "version"]
+            | ["importers", _, kind, name]
+            | ["importers", _, kind, name, "version"]
+                if is_direct(kind) && !value.is_empty() =>
+            {
+                out.direct.push((name.to_string(), value.to_string()));
+            }
+            ["packages" | "snapshots", key] => out.packages.push(PnpmPackage {
+                key: key.to_string(),
+                version: None,
+                integrity: None,
+                tarball: None,
+                dependencies: Vec::new(),
+                unclear: false,
+            }),
+            ["packages" | "snapshots", _, rest @ ..] => {
+                let Some(package) = out.packages.last_mut() else {
+                    continue;
+                };
+                match rest {
+                    ["resolution"] => {
+                        let field = |key| inline_yaml_value(value, key).map(ToString::to_string);
+                        package.integrity = field("integrity");
+                        package.tarball = field("tarball");
+                    }
+                    ["version"] => package.version = Some(value.to_string()),
+                    ["resolution", "integrity"] => package.integrity = Some(value.to_string()),
+                    ["resolution", "tarball"] => package.tarball = Some(value.to_string()),
+                    [kind, name] if RUNTIME_DEPS.contains(kind) => {
+                        package
+                            .dependencies
+                            .push((name.to_string(), value.to_string()));
+                    }
+                    _ => {}
                 }
             }
             _ => {}
         }
     }
-    declared
+    out
 }
 
-/// Parses `pnpm-lock.yaml` (`packages:` and `snapshots:` sections).
+/// Parses `pnpm-lock.yaml`: direct dependencies from `importers:`, hashes from `packages:` and
+/// edges from `snapshots:` (lockfile v9) or `packages:` (older ones and v13).
+///
+/// The file can hold several documents, each with its own version: pnpm locks itself in the first.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct PnpmLockParser;
 
@@ -481,39 +1040,132 @@ impl LockfileParser for PnpmLockParser {
     }
 
     fn parse(&self, content: &str) -> Vec<Component> {
-        let mut out = Vec::new();
-        let mut seen = HashSet::new();
-        let mut in_packages = false;
-        let mut lockfile_major = None;
-        let declared = pnpm_declared_versions(content);
+        self.parse_graph(content, None).components
+    }
 
-        for raw_line in content.lines() {
-            let trimmed = raw_line.trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') {
+    fn parse_graph(&self, content: &str, _manifest: Option<&str>) -> ParsedLockfile {
+        let mut out = ParsedLockfile::default();
+        let mut roots = Roots::default();
+        let (mut declared, mut undeclared) = (false, false);
+        let mut completeness = Completeness::Complete;
+        for document in yaml_documents(content) {
+            // `pnpm_problem` reports a document that cannot be used.
+            let Ok(lines) = read_pnpm_document(document) else {
+                undeclared = true;
                 continue;
-            }
-            let indent = raw_line.len() - raw_line.trim_start().len();
-            if indent == 0 {
-                in_packages = trimmed == "packages:" || trimmed == "snapshots:";
-                if let Some(version) = trimmed.strip_prefix("lockfileVersion:") {
-                    let version = version.trim().trim_matches(['"', '\'']);
-                    lockfile_major = version.split('.').next().and_then(|v| v.parse().ok());
+            };
+            declared |= lines.has_importers;
+            undeclared |= !lines.has_importers;
+            completeness = completeness.min(match lines.major {
+                Some(major) if major < 9 || lines.has_snapshots => Completeness::Complete,
+                _ => Completeness::Unknown,
+            });
+            let (components, incomplete) = pnpm_graph(&lines, &mut roots);
+            out.components.extend(components);
+            out.incomplete.extend(incomplete);
+        }
+        if undeclared {
+            roots.add(None);
+        }
+        ParsedLockfile::new(
+            out.components,
+            completeness,
+            out.incomplete,
+            declared.then_some(roots),
+        )
+    }
+}
+
+/// Components of one document, with the refs of those whose edges are not all known. The direct
+/// dependencies are added to `roots`.
+fn pnpm_graph(lines: &PnpmLines, roots: &mut Roots) -> (Vec<Component>, BTreeSet<String>) {
+    // A `snapshots:` entry has no version, so it takes the one of its `packages:` entry.
+    let declared: HashMap<&str, &str> = lines
+        .packages
+        .iter()
+        .filter_map(|p| Some((bare_pnpm_key(&p.key), p.version.as_deref()?)))
+        .collect();
+    let mut components: Vec<Component> = Vec::new();
+    // v9 lists a package under both sections, and once for every set of peers.
+    let mut index: HashMap<String, usize> = HashMap::new();
+    let mut refs: HashMap<&str, String> = HashMap::new();
+    let mut owners: Vec<Option<usize>> = Vec::with_capacity(lines.packages.len());
+    for package in &lines.packages {
+        let version = declared.get(bare_pnpm_key(&package.key)).copied();
+        let Some(mut comp) = pnpm_component(&package.key, lines.major, version) else {
+            owners.push(None);
+            continue;
+        };
+        let integrity = package.integrity.as_deref().and_then(decode_sri_to_hex);
+        comp.hashes.extend(integrity);
+        if comp.purl.is_some()
+            && let Some(tarball) = &package.tarball
+        {
+            record_archive(&mut comp, tarball);
+        }
+        let id = component_ref(&comp);
+        let key = package.key.strip_prefix('/').unwrap_or(&package.key);
+        refs.insert(key, id.clone());
+        refs.entry(bare_pnpm_key(key)).or_insert_with(|| id.clone());
+        let at = *index.entry(id).or_insert(components.len());
+        match components.get_mut(at) {
+            Some(known) => {
+                for (alg, value) in comp.hashes {
+                    known.hashes.entry(alg).or_insert(value);
                 }
-                continue;
             }
-            if !in_packages || indent != 2 {
-                continue;
-            }
-            if let Some(comp) = pnpm_key(trimmed)
-                .and_then(|k| pnpm_component(k, lockfile_major, declared.get(k).copied()))
-                // v9 lists a package under both `packages:` and `snapshots:`.
-                && seen.insert(comp.bom_ref.clone())
-            {
-                out.push(comp);
+            None => components.push(comp),
+        }
+        owners.push(Some(at));
+    }
+
+    // `Some(None)` is a member of the workspace itself.
+    let resolve = |name: &str, version: &str| -> Option<Option<&str>> {
+        if version.starts_with("link:") || version.starts_with("workspace:") {
+            return Some(None);
+        }
+        let target = version.strip_prefix('/').unwrap_or(version);
+        [
+            format!("{name}@{version}"),
+            format!("{name}/{version}"),
+            target.to_string(),
+            format!("{name}@{}", bare_pnpm_key(version)),
+            bare_pnpm_key(target).to_string(),
+        ]
+        .iter()
+        .find_map(|key| refs.get(key.as_str()))
+        .map(|id| Some(id.as_str()))
+    };
+
+    let mut incomplete = BTreeSet::new();
+    for (package, owner) in lines.packages.iter().zip(&owners) {
+        let Some(at) = *owner else { continue };
+        let id = component_ref(&components[at]);
+        if package.unclear {
+            incomplete.insert(id.clone());
+        }
+        for (name, version) in &package.dependencies {
+            match resolve(name, version) {
+                Some(Some(dep)) if dep != id => {
+                    push_unique(&mut components[at].dependencies, dep.to_string());
+                }
+                Some(_) => {}
+                None => {
+                    incomplete.insert(id.clone());
+                }
             }
         }
-        out
     }
+    for (name, version) in &lines.direct {
+        match resolve(name, version) {
+            Some(None) => {}
+            target => roots.add(target.flatten()),
+        }
+    }
+    if lines.unclear_importers {
+        roots.add(None);
+    }
+    (components, incomplete)
 }
 
 /// Reduce JSONC (comments and trailing commas) to plain JSON.
@@ -605,15 +1257,20 @@ impl LockfileParser for BunLockParser {
     }
 
     fn parse(&self, content: &str) -> Vec<Component> {
+        self.parse_graph(content, None).components
+    }
+
+    fn parse_graph(&self, content: &str, _manifest: Option<&str>) -> ParsedLockfile {
         let Ok(root) = serde_json::from_str::<Value>(&strip_jsonc(content)) else {
-            return Vec::new();
+            return ParsedLockfile::default();
         };
         let Some(packages) = root.get("packages").and_then(Value::as_object) else {
-            return Vec::new();
+            return ParsedLockfile::default();
         };
 
-        let mut entries: Vec<(&str, Component, Vec<&String>)> = Vec::new();
+        let mut entries = Vec::new();
         let mut refs: HashMap<&str, String> = HashMap::new();
+        let mut members: BTreeSet<&str> = BTreeSet::new();
         for (key, value) in packages {
             let Some(fields) = value.as_array() else {
                 continue;
@@ -627,36 +1284,88 @@ impl LockfileParser for BunLockParser {
             };
             let integrity = fields.get(3).and_then(Value::as_str);
             let comp = match npm_origin(name, spec) {
-                NpmOrigin::Registry(real) => build_npm_component_with_hash(real, spec, integrity),
                 NpmOrigin::RegistryTarball(version) => {
-                    build_npm_component_with_hash(name, version, integrity)
+                    let mut comp = build_npm_component_with_hash(name, version, integrity);
+                    record_archive(&mut comp, spec);
+                    comp
                 }
-                NpmOrigin::Workspace => continue,
+                NpmOrigin::Registry(real) => {
+                    let mut comp = build_npm_component_with_hash(real, spec, integrity);
+                    // The second field names the registry when it is not the default one.
+                    if fields
+                        .get(1)
+                        .and_then(Value::as_str)
+                        .is_some_and(|r| !r.is_empty())
+                    {
+                        mark_private_registry(&mut comp);
+                    }
+                    comp
+                }
+                NpmOrigin::Workspace => {
+                    members.insert(key);
+                    continue;
+                }
                 NpmOrigin::Other(reason) => non_registry_component(name, None, reason, spec),
             };
-            if let Some(id) = &comp.bom_ref {
-                refs.insert(key, id.clone());
-            }
-            let info = fields.iter().find_map(Value::as_object);
-            let deps = ["dependencies", "optionalDependencies"]
-                .iter()
-                .filter_map(|k| info?.get(*k)?.as_object())
-                .flat_map(Map::keys)
-                .collect();
-            entries.push((key, comp, deps));
+            refs.insert(key, component_ref(&comp));
+            entries.push((key, comp, fields.iter().find_map(Value::as_object)));
         }
 
-        entries
-            .into_iter()
-            .map(|(key, mut comp, deps)| {
-                for dep in deps {
-                    if let Some(id) = resolve_bun_dependency(&refs, key, dep) {
-                        push_unique(&mut comp.dependencies, id.clone());
+        let mut roots = Roots::default();
+        let workspaces = root.get("workspaces").and_then(Value::as_object);
+        for (path, workspace) in workspaces.into_iter().flatten() {
+            let Some(workspace) = workspace.as_object() else {
+                continue;
+            };
+            // Copies a member does not share with the root are listed below its name.
+            let member = match path.is_empty() {
+                true => "",
+                false => workspace.get("name").and_then(Value::as_str).unwrap_or(""),
+            };
+            for (name, _) in dependency_names(workspace, &PROJECT_DEPS) {
+                if !members.contains(name) {
+                    let target = resolve_bun_dependency(&refs, member, name);
+                    roots.add(target.map(String::as_str));
+                }
+            }
+            for (name, _) in dependency_names(workspace, &PEER_DEPS) {
+                if let Some(peer) = resolve_bun_dependency(&refs, member, name) {
+                    roots.add(Some(peer));
+                }
+            }
+        }
+
+        let mut incomplete = BTreeSet::new();
+        let mut components = Vec::with_capacity(entries.len());
+        for (key, mut comp, info) in entries {
+            let id = component_ref(&comp);
+            for (name, _) in info
+                .into_iter()
+                .flat_map(|info| dependency_names(info, &RUNTIME_DEPS))
+            {
+                match resolve_bun_dependency(&refs, key, name) {
+                    Some(dep) => push_unique(&mut comp.dependencies, dep.clone()),
+                    None => {
+                        incomplete.insert(id.clone());
                     }
                 }
-                comp
-            })
-            .collect()
+            }
+            for (name, _) in info
+                .into_iter()
+                .flat_map(|info| dependency_names(info, &PEER_DEPS))
+            {
+                if let Some(dep) = resolve_bun_dependency(&refs, key, name) {
+                    push_unique(&mut comp.dependencies, dep.clone());
+                }
+            }
+            components.push(comp);
+        }
+        ParsedLockfile::new(
+            components,
+            Completeness::Complete,
+            incomplete,
+            workspaces.is_some().then_some(roots),
+        )
     }
 }
 
@@ -679,7 +1388,8 @@ fn parse_npm_author(val: &Value, fallback_url: Option<String>) -> Option<SbomEnt
         .and_then(Value::as_str)
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .or(fallback_url);
+        .or(fallback_url)
+        .map(|url| without_userinfo(&url));
     Some(SbomEntity {
         name: name.to_string(),
         email,
@@ -704,7 +1414,8 @@ fn parse_npm_repository(val: &Value) -> Option<String> {
 }
 
 /// Enrich `pkg:npm/*` components with `licenses`, creator `supplier`, and `vcs` repository URLs
-/// from local `node_modules/<pkg>/package.json` manifests when present.
+/// from local `node_modules/<pkg>/package.json` manifests when present. A manifest of another
+/// version than the locked one, or of another package under an alias, says nothing about it.
 pub(crate) fn enrich_npm_components_from_node_modules(root: &Path, components: &mut [Component]) {
     let base_dir = if root.is_file() {
         root.parent().unwrap_or(root)
@@ -738,6 +1449,10 @@ pub(crate) fn enrich_npm_components_from_node_modules(root: &Path, components: &
         let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(&text) else {
             continue;
         };
+        let field = |key: &str| obj.get(key).and_then(Value::as_str);
+        if field("name") != Some(&comp.name) || field("version") != comp.version.as_deref() {
+            continue;
+        }
 
         if comp.licenses.is_empty() {
             let lic = obj
@@ -775,6 +1490,8 @@ pub(crate) fn enrich_npm_components_from_node_modules(root: &Path, components: &
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sbom::cyclonedx::archive_url;
+    use crate::sbom::native::util::DOWNLOAD_URL_PROP;
 
     fn purls(components: &[Component]) -> Vec<&str> {
         components
@@ -882,12 +1599,64 @@ mod tests {
         for comps in [v1("lodash"), yarn("4.17.4"), pnpm("4.17.4"), bun] {
             assert_eq!(purls(&comps), ["pkg:npm/lodash@4.17.4"]);
             assert_eq!(comps.len(), 1);
+            assert_eq!(archive_url(&comps[0]).as_deref(), Some(LODASH_URL));
         }
         // The lockfile contradicts the URL: no version is guessed.
         for comps in [v1("other"), yarn("4.17.21"), pnpm("4.17.21")] {
             assert_eq!(comps.len(), 1);
             assert_eq!(comps[0].purl, None);
             assert_eq!(comps[0].skipped_reason.as_deref(), Some(REMOTE_REASON));
+            assert_eq!(archive_url(&comps[0]), None);
+        }
+        // The archive that was installed counts, not the URL that was asked for.
+        for (resolved, url) in [
+            (
+                "https://registry.yarnpkg.com/lodash/-/lodash-4.17.4.tgz",
+                true,
+            ),
+            (
+                "https://user:secret@npm.corp.example/lodash-4.17.4.tgz",
+                false,
+            ),
+        ] {
+            let comps = YarnLockParser.parse(&format!(
+                "\"lodash@{LODASH_URL}\":\n  version \"4.17.4\"\n  resolved \"{resolved}#{}\"\n",
+                "a".repeat(40)
+            ));
+            assert_eq!(archive_url(&comps[0]).as_deref(), url.then_some(resolved));
+            assert_eq!(comps[0].hashes["SHA-1"], "a".repeat(40));
+        }
+    }
+
+    #[test]
+    fn pnpm_snapshots_with_peers_are_checked_against_the_declared_version() {
+        for (version, expected) in [("4.17.4", 1), ("4.17.21", 0)] {
+            let parsed = PnpmLockParser.parse_graph(
+                &format!(
+                    "lockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    dependencies:\n      \
+                     lodash:\n        specifier: {LODASH_URL}\n        version: \
+                     {LODASH_URL}(ms@2.0.0)\n\npackages:\n\n  lodash@{LODASH_URL}:\n    \
+                     resolution: {{tarball: {LODASH_URL}}}\n    version: {version}\n\n\
+                     snapshots:\n\n  lodash@{LODASH_URL}(ms@2.0.0): {{}}\n"
+                ),
+                None,
+            );
+            assert_eq!(parsed.components.len(), 1, "{version}");
+            assert_eq!(purls(&parsed.components).len(), expected, "{version}");
+            assert_eq!(
+                parsed.root_dependencies,
+                [component_ref(&parsed.components[0])]
+            );
+            assert_eq!(parsed.root_completeness, Completeness::Complete);
+        }
+    }
+
+    #[test]
+    fn pnpm_packages_of_another_registry_get_no_public_archive() {
+        for (host, private) in [("npm.example.com", true), ("registry.npmjs.org", false)] {
+            let comp = pnpm_component(&format!("{host}/a/1.2.3"), Some(5), None).expect("package");
+            let marked = comp.properties.get(DOWNLOAD_URL_PROP).map(String::as_str);
+            assert_eq!(marked, private.then_some(""), "{host}");
         }
     }
 
@@ -966,5 +1735,275 @@ mod tests {
         };
         assert_eq!(*deps("@s/a"), ["pkg:npm/ms@1.0.0"]);
         assert_eq!(*deps("b"), ["pkg:npm/ms@2.0.0"]);
+    }
+
+    const MS: &str = "sha512-6FlzubTLZG3J2a/NVCAleEhjzq5oxgHyaCU9yYXvcLsvoVaHJq/s5xXI6/XXP6tz7R9xAOtHnSO/tXtF3WRTlA==";
+
+    /// The shape of the lockfile of pnpm itself: a v9 document for pnpm, then v13.
+    fn two_document_pnpm_lock(second: &str) -> String {
+        format!(
+            "---\nlockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    packageManagerDependencies:\n      \
+             pnpm:\n        specifier: 12.30.1\n        version: 12.30.1\n\npackages:\n\n  \
+             pnpm@12.30.1:\n    resolution: {{integrity: {MS}}}\n\nsnapshots:\n\n  \
+             pnpm@12.30.1: {{}}\n\n---\n{second}"
+        )
+    }
+
+    const PNPM_V13: &str = r#"{
+	"lockfileVersion": "13.0",
+
+	"settings": {
+		"catalogs": {
+			"default": {
+				"lodash": {
+					"specifier": "^4.17.0",
+					"version": "4.17.20",
+				},
+			},
+			"old": {
+				"typescript": "npm:@typescript/typescript6@6.0.2",
+			},
+		},
+	},
+
+	"projects": {
+		".": {
+			"dependencies": {
+				"lodash": "catalog:",
+				"mine": "workspace:~",
+				"typescript": "catalog:old",
+			},
+			"devDependencies": {
+				"node": "tool:26.15.1",
+				"debug": {
+					"specifier": "^4.0.0",
+					"version": "4.4.3",
+				},
+			},
+		},
+		"packages/mine": {
+			"name": "mine",
+		},
+	},
+
+	"packages": {
+		"lodash@4.17.20": {
+			"integrity": "INTEGRITY",
+		},
+		"@typescript/typescript6@6.0.2": {
+			"integrity": "INTEGRITY",
+			"hasBin": true,
+		},
+		"debug@4.4.3": {
+			"integrity": "INTEGRITY",
+			"engines": {"node": ">=6.0"},
+			"peerDependencies": {
+				"supports-color": {
+					"specifier": "*",
+					"version": "7.2.0",
+					"optional": true,
+				},
+				"absent": {"specifier": "*", "optional": true},
+				"lodash": {"version": "4.17.20", "below": true},
+			},
+			"dependencies": {
+				"ms": "ms-fork@2.1.3",
+			},
+		},
+		"ms-fork@2.1.3": {},
+		"supports-color@7.2.0": {},
+		"node@tool:26.15.1": {
+			"version": "26.15.1",
+			"resolution": {"type": "variations", "variants": []},
+		},
+	},
+}
+"#;
+
+    #[test]
+    fn every_document_of_a_pnpm_lockfile_is_read_on_its_own() {
+        let v13 = PNPM_V13.replace("INTEGRITY", MS);
+        let content = two_document_pnpm_lock(&v13);
+        assert_eq!(pnpm_problem(&content), None);
+        let parsed = PnpmLockParser.parse_graph(&content, None);
+        let refs: Vec<String> = parsed.components.iter().map(component_ref).collect();
+        assert_eq!(
+            refs,
+            [
+                "pkg:npm/pnpm@12.30.1",
+                "pkg:npm/@typescript/typescript6@6.0.2",
+                "pkg:npm/debug@4.4.3",
+                "pkg:npm/lodash@4.17.20",
+                "pkg:npm/ms-fork@2.1.3",
+                "npm:node",
+                "pkg:npm/supports-color@7.2.0",
+            ]
+        );
+        assert_eq!(
+            parsed.components[2].dependencies,
+            ["pkg:npm/ms-fork@2.1.3", "pkg:npm/supports-color@7.2.0"]
+        );
+        assert_eq!(parsed.components[3].hashes.len(), 1);
+        let mut roots = parsed.root_dependencies;
+        roots.sort();
+        assert_eq!(
+            roots,
+            [
+                "npm:node",
+                "pkg:npm/@typescript/typescript6@6.0.2",
+                "pkg:npm/debug@4.4.3",
+                "pkg:npm/lodash@4.17.20",
+                "pkg:npm/pnpm@12.30.1",
+            ]
+        );
+        assert_eq!(parsed.root_completeness, Completeness::Complete);
+        assert_eq!(parsed.completeness, Completeness::Complete);
+        assert!(parsed.incomplete.is_empty());
+    }
+
+    #[test]
+    fn pnpm_v13_does_not_call_complete_what_it_does_not_know() {
+        for (known, unknown) in [
+            // A catalog entry that is gone, a range, and a field nobody has seen yet.
+            ("\"catalog:\"", "\"catalog:gone\""),
+            ("\"catalog:\"", "\"^4.17.0\""),
+            ("\"name\": \"mine\"", "\"futureDependencies\": {}"),
+        ] {
+            let parsed = PnpmLockParser.parse_graph(&PNPM_V13.replace(known, unknown), None);
+            assert_eq!(parsed.components.len(), 6, "{unknown}");
+            let expected = Completeness::Incomplete;
+            assert_eq!(parsed.root_completeness, expected, "{unknown}");
+        }
+        for (known, unknown) in [
+            ("\"hasBin\": true", "\"futureEdges\": []"),
+            ("\"ms-fork@2.1.3\",", "[\"ms-fork@2.1.3\"],"),
+        ] {
+            let parsed = PnpmLockParser.parse_graph(&PNPM_V13.replace(known, unknown), None);
+            assert_eq!(parsed.incomplete.len(), 1, "{unknown}");
+        }
+    }
+
+    #[test]
+    fn unsupported_pnpm_documents_are_reported_and_yield_no_components() {
+        for second in [
+            PNPM_V13.replace("13.0", "14.0"),
+            PNPM_V13.replace("\"projects\": {", "\"projects\": "),
+            "{\"lockfileVersion\": \"13.0\"}".to_string(),
+            "lockfileVersion: '13.0'\n\npackages:\n\n  lodash@4.17.20: {}\n".to_string(),
+        ] {
+            let content = two_document_pnpm_lock(&second);
+            assert!(pnpm_problem(&content).is_some(), "{second}");
+            let parsed = PnpmLockParser.parse_graph(&content, None);
+            assert_eq!(purls(&parsed.components), ["pkg:npm/pnpm@12.30.1"]);
+            assert_eq!(parsed.root_completeness, Completeness::Incomplete);
+        }
+        assert!(pnpm_problem("").is_some());
+        assert!(pnpm_problem("packages:\n\n  a@1.0.0: {}\n").is_some());
+        for version in ["5.4-inlineSpecifiers", "'6.0'", "'9.0'"] {
+            assert_eq!(pnpm_problem(&format!("lockfileVersion: {version}\n")), None);
+        }
+    }
+
+    #[test]
+    fn locked_peer_dependencies_of_the_project_are_direct() {
+        let npm = NpmLockParser.parse_graph(
+            r#"{"lockfileVersion": 3, "packages": {
+                "": {
+                    "devDependencies": {"ms": "^2"},
+                    "peerDependencies": {"react": "^18", "absent": "*"}
+                },
+                "packages/m": {"peerDependencies": {"vue": "^3"}},
+                "node_modules/m": {"resolved": "packages/m", "link": true},
+                "node_modules/ms": {"version": "2.1.3"},
+                "node_modules/react": {"version": "18.3.1", "peer": true},
+                "node_modules/vue": {"version": "3.0.0", "peer": true}
+            }}"#,
+            None,
+        );
+        let bun = BunLockParser.parse_graph(
+            r#"{"lockfileVersion": 1, "workspaces": {
+                "": {
+                    "devDependencies": {"ms": "^2"},
+                    "peerDependencies": {"react": "^18", "absent": "*"},
+                },
+                "packages/m": {"name": "m", "peerDependencies": {"vue": "^3"}},
+            }, "packages": {
+                "m": ["m@workspace:packages/m"],
+                "ms": ["ms@2.1.3", "", {}, ""],
+                "react": ["react@18.3.1", "", {}, ""],
+                "vue": ["vue@3.0.0", "", {}, ""],
+            }}"#,
+            None,
+        );
+        for parsed in [npm, bun] {
+            let mut roots = parsed.root_dependencies;
+            roots.retain(|id| id.starts_with("pkg:"));
+            roots.sort();
+            assert_eq!(
+                roots,
+                [
+                    "pkg:npm/ms@2.1.3",
+                    "pkg:npm/react@18.3.1",
+                    "pkg:npm/vue@3.0.0"
+                ]
+            );
+            assert_eq!(parsed.root_completeness, Completeness::Complete);
+        }
+    }
+
+    #[test]
+    fn an_installed_manifest_describes_only_its_own_version() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let install = |folder: &str, manifest: &str| {
+            let folder = dir.path().join("node_modules").join(folder);
+            fs::create_dir_all(&folder).expect("mkdir");
+            fs::write(folder.join("package.json"), manifest).expect("write");
+        };
+        install(
+            "a",
+            r#"{"name": "a", "version": "1.0.0", "license": "MIT",
+                "author": {"name": "Old", "url": "https://u:SECRET@old.example"},
+                "repository": "https://u:SECRET@git.example/a.git"}"#,
+        );
+        install(
+            "alias",
+            r#"{"name": "b", "version": "1.0.0", "license": "ISC"}"#,
+        );
+        let mut comps = [("a", "1.0.0"), ("a", "2.0.0"), ("alias", "1.0.0")]
+            .map(|(name, version)| build_npm_component_with_hash(name, version, None));
+        enrich_npm_components_from_node_modules(dir.path(), &mut comps);
+        assert_eq!(comps[0].licenses, ["MIT"]);
+        assert_eq!(comps[0].properties[VCS_URL_PROP], "https://git.example/a");
+        assert!(comps[0].supplier.is_some());
+        for other in &comps[1..] {
+            assert!(other.licenses.is_empty() && other.supplier.is_none());
+            assert!(other.properties.is_empty());
+        }
+        assert!(!format!("{comps:?}").contains("SECRET"));
+    }
+
+    #[test]
+    fn credentials_in_a_source_are_written_nowhere() {
+        const URL: &str = "https://u:SECRET@git.corp/a.tgz";
+        let v1 = serde_json::json!({"dependencies": {"a": {"version": URL}}});
+        let v3 = serde_json::json!({"packages": {
+            "node_modules/a": {"version": "1.0.0", "resolved": format!("git+{URL}#abc")},
+            "node_modules/b": {"version": "1.0.0", "resolved": URL}
+        }});
+        let bun = serde_json::json!({"packages": {"a": [format!("a@{URL}"), {}], "b": [URL, {}]}});
+        for comps in [
+            NpmLockParser.parse(&v1.to_string()),
+            NpmLockParser.parse(&v3.to_string()),
+            BunLockParser.parse(&bun.to_string()),
+            YarnLockParser.parse(&format!(
+                "\"{URL}\":\n  version \"1.0.0\"\n\n\"a@{URL}\":\n  version \"1.0.0\"\n"
+            )),
+            PnpmLockParser.parse(&format!(
+                "lockfileVersion: '6.0'\n\npackages:\n\n  '{URL}':\n    resolution: {{tarball: {URL}}}\n"
+            )),
+        ] {
+            assert!(!comps.is_empty());
+            assert!(!format!("{comps:?}").contains("SECRET"), "{comps:?}");
+        }
     }
 }

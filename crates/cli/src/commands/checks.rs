@@ -10,6 +10,7 @@ use std::{
 };
 
 use serde_json::Value;
+use ward_core::bundle::GitHead;
 use ward_core::review::{Report, Review, review};
 
 const BASELINE: &str = "base/baseline.json";
@@ -217,7 +218,7 @@ fn baseline_key() -> io::Result<String> {
 }
 
 /// Store a scan in the history and return its check ID.
-pub(super) fn save(content: &str, scope: Value) -> io::Result<String> {
+pub(super) fn save(content: &str, scope: Value, git: Option<GitHead>) -> io::Result<String> {
     let store = Store::open()?;
     let time = jiff::Timestamp::now().strftime(NAME_TIME);
     let nonce = tempfile::Builder::new().prefix(NAME_MARK).tempfile()?;
@@ -227,20 +228,11 @@ pub(super) fn save(content: &str, scope: Value) -> io::Result<String> {
         .and_then(|name| name.to_str())
         .ok_or_else(|| io::Error::other("Invalid temporary filename"))?;
     let mut report: Value = serde_json::from_str(content)?;
-    let commit = git_value(&["rev-parse", "HEAD"]);
-    let reference = git_value(&["symbolic-ref", "--quiet", "--short", "HEAD"]);
+    let (commit, reference) = git.map(|head| (head.commit, head.branch)).unzip();
     report["ward_check"] = serde_json::json!({"commit": commit, "ref": reference, "scope": scope});
     let id = format!("{HISTORY}{time}-{suffix}.json");
     store.write(&id, &serde_json::to_vec(&report)?)?;
     Ok(id)
-}
-
-fn git_value(args: &[&str]) -> Option<String> {
-    let output = Command::new("git").args(args).output().ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    Some(String::from_utf8(output.stdout).ok()?.trim().to_owned())
 }
 
 /// A report together with where it came from.

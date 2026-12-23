@@ -1,10 +1,12 @@
 //! Pure-Rust parser for Dart / Flutter `pubspec.lock`.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 
-use crate::models::Component;
-use crate::sbom::native::LockfileParser;
+use crate::models::{Completeness, Component};
+use crate::sbom::cyclonedx::component_ref;
 use crate::sbom::native::util::make_library_component;
+use crate::sbom::native::{LockfileParser, ParsedLockfile, Roots};
 
 /// Parses Dart/Flutter `pubspec.lock` files.
 #[derive(Debug, Default, Clone, Copy)]
@@ -20,6 +22,14 @@ impl LockfileParser for PubspecLockParser {
     }
 
     fn parse(&self, content: &str) -> Vec<Component> {
+        self.parse_graph(content, None).components
+    }
+
+    fn parse_graph(&self, content: &str, _manifest: Option<&str>) -> ParsedLockfile {
+        // `dependency: "direct main"` precedes the version of a package.
+        let mut is_direct = None;
+        let mut roots = Roots::default();
+        let mut all_stated = true;
         let mut out = Vec::new();
         let mut in_packages = false;
         let mut current_name: Option<String> = None;
@@ -40,6 +50,14 @@ impl LockfileParser for PubspecLockParser {
             }
             if indent == 2 && trimmed.ends_with(':') {
                 current_name = Some(trimmed.trim_end_matches(':').trim().to_string());
+                is_direct = None;
+                continue;
+            }
+            if indent == 4
+                && let Some(kind) = trimmed.strip_prefix("dependency:")
+            {
+                let kind = kind.trim().trim_matches(['"', '\'']);
+                is_direct = Some(kind.starts_with("direct"));
                 continue;
             }
             if indent == 4
@@ -47,15 +65,22 @@ impl LockfileParser for PubspecLockParser {
             {
                 let version = ver.trim().trim_matches(['"', '\'']);
                 if !version.is_empty() {
-                    out.push(make_library_component(
-                        name,
-                        version,
-                        &format!("pkg:pub/{name}@{version}"),
-                    ));
+                    let comp =
+                        make_library_component(name, version, &format!("pkg:pub/{name}@{version}"));
+                    if is_direct == Some(true) {
+                        roots.add(Some(&component_ref(&comp)));
+                    }
+                    all_stated &= is_direct.is_some();
+                    out.push(comp);
                     current_name = None;
                 }
             }
         }
-        out
+        ParsedLockfile::new(
+            out,
+            Completeness::Unknown,
+            BTreeSet::new(),
+            all_stated.then_some(roots),
+        )
     }
 }

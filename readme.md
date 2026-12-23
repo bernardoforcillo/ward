@@ -126,7 +126,7 @@ Source repository: [github.com/bernardoforcillo/ward](https://github.com/bernard
 | **SBOM formats** | CycloneDX 1.6 / 1.7 JSON (`bom-ref`, `dependencies`, hashes — recommended for BSI TR-03183-2), SPDX 2.3 JSON (`DESCRIBES`/`DEPENDS_ON` relationships, `checksums`, multi-license expressions), **SPDX 3.0.1 JSON-LD** (`--format spdx3`: Core, Software and SimpleLicensing profiles; the version BSI TR-03183-2 v2.1.0 accepts) |
 | **Security reports** | Terminal table, JSON, **SARIF 2.1.0** (GitHub/GitLab), **Markdown** (PR/MR comments), **CycloneDX VEX** (vulnerabilities only, linked to the SBOM by serial number), **OpenVEX v0.2.0** (`--format openvex`, readable by Trivy, Grype and Docker Scout), **CSAF 2.0 `csaf_vex`** (`--format csaf-vex`, the advisory format BSI recommends) |
 | **Compliance profiles** | `cra`, `bsi`, `ntia`, `cisa`, `certin`, `acn` via `--profile` (see [SBOM compliance profiles](#sbom-compliance-profiles)) |
-| **Signing** | Optional Ed25519 signature (JSF for CycloneDX/VEX, detached `.sig` for OpenVEX, CSAF and the bundle manifest), verified with `ward sbom verify` |
+| **Signing** | Optional Ed25519 signature (JSF for CycloneDX/VEX, detached `.sig` for OpenVEX, CSAF and the bundle manifest), verified with `ward sbom verify`; `ward bundle verify` checks a whole bundle |
 | **Vulnerability feeds** | OSV (`querybatch` + `/v1/vulns/{id}` hydration), CISA KEV catalog, ENISA EUVD (`--enrich euvd`, SQLite-cached), FIRST EPSS (`--enrich epss`), CVSS v3 and v4.0 vector scoring, optional NVD 2.0 (`--enrich nvd`) |
 | **Monorepo support** | Automatic multi-language workspace detection (`Cargo.toml`, `package.json`, `pnpm-workspace.yaml`, `go.work`, nested lockfiles) without double-counting; `--no-workspace` forces a single project |
 | **Scan scope** | Docker-style context: `--dir`, `--exclude` / `.wardignore`, `--project` (see [Scope](#scope-context-exclusions-and-projects)) |
@@ -240,9 +240,20 @@ as a removal and an addition. A missing finding is not proof of remediation.
 The scan policy always covers the entire current scan. Review itself reports differences
 and returns 2 on input or output errors. It does not apply a second gate.
 
+With a baseline, review lists findings that are **newly exploited**: in CISA KEV or ENISA EUVD now,
+and absent or not exploited in the baseline. This includes findings you already knew. When an
+advisory covers several CVEs, each one is compared: a CVE that became exploited is listed by name
+even if another CVE of the same advisory was already exploited. The list is a trigger for triage,
+not proof that your product is exploited. The comparison is with the baseline you select: with a
+fixed release baseline the same finding is listed on every run, so move the baseline forward
+(`ward set-baseline CHECK_ID`) after you have assessed it. Use the same `--enrich` providers for both
+scans, because EUVD data is only present with `--enrich euvd`.
+
 The summary lists up to 25 findings, exploited first, and up to 10 new license
 associations. JSON retains all changes. For an exact OSV package URL and a simple
-stable SemVer interval, Ward shows the advisory's fixed release when available.
+stable SemVer interval, Ward shows the advisory's fixed release in review, the table,
+Markdown, SARIF, CycloneDX VEX and JSON. The table, Markdown and SARIF say `fix unknown`
+when Ward has no such data; this does not mean that no fix exists.
 Check other advisories, compatibility and tests before upgrading. Existing cached
 reports can lack range data until the OSV cache refreshes.
 
@@ -293,8 +304,8 @@ dependency names.
 Use `WARD_CHECK_BASELINE=release-1_4` to select a named baseline for a branch
 or release. Use the same value with `set-baseline` and when loading the
 stored baseline. New checks record the requested scan scope and the Git commit
-and ref of the invoking directory when available. Run from the scanned
-repository root to record its Git metadata.
+and branch of the invoking directory when available, also without the `git`
+program. Run from the scanned repository root to record its Git metadata.
 
 Get check IDs from `ward history` and compare them with
 `ward compare-checks BASELINE_ID CURRENT_ID`. Compare checks with equivalent
@@ -313,13 +324,15 @@ ward review current.json --baseline base.json
 ward mcp current.json --baseline base.json
 ```
 
-Configure the second command as a stdio server with absolute paths. Omit
-`--baseline` for one scan. The server exposes `ward_summary`, searchable `ward_findings`,
-`ward_license_changes`, `ward_history` and `ward_compare_checks`. Snapshot tools load the selected
-reports at startup. History reads the configured store on demand and is also
-available through `ward history --limit 10`. `ward_summary` and `ward_findings` name the loaded
-reports with their target and scan time. `newer_check_available` in `ward_summary` is `true` when
-a later check was stored since: restart the server to load it.
+Configure the second command as a stdio server with absolute paths. Omit `--baseline` for one scan.
+The server exposes `ward_summary`, searchable `ward_findings`, `ward_license_changes`,
+`ward_history` and `ward_compare_checks`. `ward_findings` with `view: newly_exploited` lists
+findings that became exploited since the baseline. For an advisory that covers several CVEs,
+`newly_exploited_cves` names the new ones. Snapshot tools load the selected reports at startup.
+History reads the configured store on demand and is also available through
+`ward history --limit 10`. `ward_summary` and `ward_findings` name the loaded reports with their target and scan time.
+`newer_check_available` in `ward_summary` is `true` when a later check was stored since: restart the
+server to load it.
 
 MCP serves existing checks read-only. Use the CLI to scan, save checks and update baselines.
 
@@ -404,8 +417,8 @@ Action inputs
 | `quiet` / `verbose` | `false` | `--quiet` / `--verbose` |
 
 The unreleased Action exposes numeric outputs `components`, `findings`, `exploited`,
-`skipped`, `unverified` and `scan-exit-code`. A baseline adds `new-findings` and
-`removed-findings`. Read these with `${{ steps.ward.outputs.findings }}` after
+`skipped`, `unverified` and `scan-exit-code`. A baseline adds `newly-exploited`,
+`new-findings` and `removed-findings`. Read these with `${{ steps.ward.outputs.findings }}` after
 assigning `id: ward`. Missing metrics indicate a failed review or missing scan.
 
 ### Container image (Docker / Podman)
@@ -429,7 +442,7 @@ ward scan [TARGET]                         (flags are grouped like in `ward scan
   Output
     --format {table,json,cyclonedx,spdx,spdx3,vex,openvex,csaf-vex,sarif,markdown}   (stdout; default table)
     -o, --output [FORMAT=]PATH             (repeatable; format from the extension unless FORMAT= is given)
-    --bundle DIR                           (evidence bundle: SBOM + VEX + manifest)
+    --bundle DIR                           (evidence bundle: SBOM, VEX, result, applied VEX files, manifest)
     --save-check                           (store the verified scan in the check history; ID on stderr;
                                             an incomplete scan is not stored and says so)
   Signing
@@ -458,6 +471,7 @@ ward compare-checks BASELINE_ID CURRENT_ID
 ward history [--limit N]                   (1 to 50, default 10)
 ward mcp [CURRENT] [--baseline REPORT]     (read-only MCP server on stdio)
 ward sbom verify FILE [--public-key PUBLIC_KEY_PEM]
+ward bundle verify DIR [--public-key PUBLIC_KEY_PEM]
 ward sbom lint FILE [--profile {cra,bsi,ntia,cisa,certin,acn}]... [--strict]
 
 Global (every command): --quiet, --verbose
@@ -528,7 +542,8 @@ than silently writing another format.
 ## Supported ecosystems and targets
 
 - **SBOM files:** CycloneDX, SPDX 2.3 and SPDX 3.0.1 JSON. When the document gives the
-  one package it describes dependencies, or states that it has none, that package is the product: it
+  one package it describes dependencies, or states that it has none or that some are missing from the
+  list, that package is the product: it
   is not looked up, and a warning names it. If the document says nothing about its dependencies, it
   is checked like any other package, if it has a PURL. Several packages described by an SPDX document
   are all checked. A single described package of type `github`, `bitbucket`, `oci`, `docker` or
@@ -622,6 +637,10 @@ than silently writing another format.
   package name and version in the lockfile.
 - **`-r` includes** in requirements files are followed only inside the scanned directory. An
   include that is outside it, remote or missing is listed as a skipped entry.
+- **`pnpm-lock.yaml`** is read up to lockfile version 9 and in version 13, also when the file holds
+  several documents. Other versions are reported as not read (exit code 2).
+- **PlatformIO** libraries and platforms from Git, a URL or a local path are listed without a PURL and
+  are not looked up.
 
 ## SBOM compliance profiles
 
@@ -633,11 +652,20 @@ only the legacy BSI license/supplier warnings are shown.
 | Profile | Source | Checks |
 |---|---|---|
 | `cra` | EU Cyber Resilience Act, Annex I Part II | product name and version, top-level dependencies |
-| `bsi` | BSI TR-03183-2 | license, supplier, **SHA-512 hash**, **no embedded vulnerabilities**, version, PURL, author, timestamp, product, transitive dependencies |
+| `bsi` | BSI TR-03183-2 v2.1.0 | license, SPDX license ids, creator with email or URL, **valid SHA-512 hash**, **no embedded vulnerabilities**, version, file name, `bsi:component:*` properties, stated dependency completeness, transitive dependencies, author and product creator with email or URL, timestamp, product, format version (CycloneDX >= 1.6 or SPDX >= 3.0.1) |
 | `ntia` | NTIA minimum elements (2021) | supplier, version, PURL, top-level dependencies, author, timestamp |
 | `cisa` | 2026 Minimum Elements (CISA, NSA, ANSSI, BSI, CERT-In, ACN, METI, ASD and others) | producer, version, PURL, hash, license, transitive dependencies, author, timestamp, tool, generation context, signature |
 | `certin` | India CERT-In SBOM guidelines v2.0 (Table 5, 21 data fields) | 9 of the 21 fields: name, version, supplier, license, dependencies, hash, author, timestamp, unique identifier (PURL) |
 | `acn` | Italy ACN procurement guideline (Law 90/2024, art. 14) | version, supplier, supplier URL, product |
+
+A check that the SBOM does not hold enough information for is reported as **not evaluated** and does
+not count in the score. For example, `cra` and `ntia` cannot check the top-level dependencies when
+the SBOM has no components, says that the list is unknown or incomplete, or calls it complete
+without an entry for the product in the dependency graph. When the product names no dependencies,
+the components it contains count as its list (SPDX `contains`, components nested in the CycloneDX
+product), as BSI TR-03183-2 allows. Services and files are valid dependency targets, but files alone
+do not show which packages the product or a component needs. A missing PURL is only a note in the
+`bsi` profile.
 
 Ward records the **generation context** as a CycloneDX `metadata.lifecycles` phase:
 `pre-build` for lockfile and directory scans, `post-build` for container images.
@@ -669,27 +697,53 @@ not lift the denial. Unknown or empty licenses are never denied, so combine the 
 
 ### SHA-512 hashes (`--enrich hashes`)
 
-BSI TR-03183-2 requires a SHA-512 per component, but lockfiles mostly carry SHA-256 or nothing.
-With `--enrich hashes`, Ward downloads the package archive and hashes it. Supported: **crates.io**
+BSI TR-03183-2 requires a SHA-512 per component, but lockfiles mostly carry SHA-256 or nothing. With
+`--enrich hashes`, Ward downloads the package archive and hashes it. Supported: **crates.io**
 (`.crate`) and the **Go module proxy** (`.zip`); other ecosystems are left as they are (npm
-lockfiles usually carry SHA-512 already). Each archive is downloaded once and cached
-permanently in the local cache; downloads run in parallel and are capped by
-`WARD_HASH_MAX_BYTES` (default 64 MiB). For crates.io the lockfile's SHA-256 is compared with the
-download: a mismatch means the archive is not what the lockfile pinned, so Ward records no hash
-and warns. The Go `go.sum` hash is a directory hash and cannot be cross-checked. The scanned
-project's own root crate has no registry archive and stays without SHA-512. This is off by
-default because it adds network traffic.
+lockfiles usually carry SHA-512 already). Each archive is downloaded once and cached permanently in
+the local cache; downloads run in parallel and are capped by `WARD_HASH_MAX_BYTES` (default 64 MiB).
+For crates.io the lockfile's SHA-256 is compared with the download: a mismatch means the archive is
+not what the lockfile pinned, so Ward records no hash and warns. The Go `go.sum` hash covers the
+files of a module, not the archive, so it cannot be cross-checked. It is kept in the property
+`go:h1`. The scanned project's own root crate has no registry archive and stays without SHA-512.
+This is off by default because it adds network traffic.
 
 ### Evidence bundle
 
-`ward scan . --bundle ./evidence` writes, from one scan, `sbom.cdx.json`, `sbom.spdx3.json`,
-`vex.cdx.json`, `vex.csaf.json` and a `manifest.json` listing each file's SHA-256, size, the
-Ward version, the target and the generation time. Because every file comes from the same
-scan, the VEX links match the SBOM serial number. CycloneDX files are signed when a signing
-key is set. The bundle is a convenience for assembling the SBOM part of CRA technical
-documentation: Ward writes the files locally and does not store, send or archive them, and
-with a signing key set, the CSAF file and the manifest also get a detached `.sig` file.
-`ward sbom verify` on the manifest checks its signature, not the hashes of the listed files.
+`ward scan . --bundle ./evidence` writes, from one scan:
+
+- `sbom.cdx.json` and `sbom.spdx3.json`
+- `vex.cdx.json`, and `vex.csaf.json` when there are findings
+- `result.json`, the Ward JSON result with warnings, VEX suppressions, skipped and unverified
+  components, unread files and the date of the CISA KEV catalog
+- `vex-input-1.json` and so on, copies of the files applied with `--vex`
+- `manifest.json` with each file's SHA-256 and size, the Ward version, the target, the product name
+  and version if known, the generation time, documents left out and why (`omitted`), and `git_head`,
+  the commit checked out in the scanned directory. Uncommitted changes are not recorded. Ward reads
+  the commit from the `.git` files, so it also works in the container image and the Action, and asks
+  `git`, if installed, only for what it cannot read, such as the reftable format. The field is missing
+  when the target is not in a Git repository or when the commit cannot be read, for example in a
+  worktree whose main repository is not mounted. In the second case Ward says so on stderr.
+
+Because every file comes from the same scan, the VEX links match the SBOM serial number. With a
+signing key set, CycloneDX files are signed, and the CSAF file and the manifest get a detached
+`.sig` file.
+
+`ward bundle verify ./evidence --public-key pub.pem` checks that every listed file is present and
+unchanged, that nothing was added and that the signatures are valid. It exits 1 when a check fails
+and 2 when the bundle cannot be read. Without `--public-key` it does not confirm who signed, and an
+unsigned bundle can be rewritten together with its manifest. A bundle in which Ward signed a file
+but the manifest has no signature, or one by another key, fails. Copies of `--vex` files may carry
+the signature of their author, and so may `sbom.cdx.json` when you scan a signed SBOM without a key
+of your own; a note says so. Somebody who removes every signature can still make a bundle look
+unsigned, so pass `--public-key` when you expect a signed one. Use a directory of its own for the
+bundle, because other files in it are reported. `ward sbom verify` on the manifest checks only its
+signature.
+
+The scan target in `result.json` is the folder name instead of the local path, but the file still
+contains the names of internal components and projects: read it before you hand the bundle on. The
+bundle is a convenience for assembling the SBOM part of CRA technical documentation. Ward writes the
+files locally and does not store, send or archive them.
 
 ### CycloneDX 1.7
 
@@ -697,31 +751,38 @@ with a signing key set, the CSAF file and the manifest also get a detached `.sig
 stays `1.6`). Ward builds one document body for both versions, which validates against the
 official 1.6 and 1.7 JSON schemas; it uses none of the 1.7-only additions (citations,
 attribution, the cryptography registry), so the switch only changes the declared version.
-The version is applied before signing, so signed output stays verifiable.
+The version is applied before signing, so signed output stays verifiable. When the version of a
+scanned SBOM changes, the signature of its author is left out, because it no longer matches.
 
 ### SPDX 3.0.1
 
-`--format spdx3` writes an SPDX 3.0.1 JSON-LD graph validated against the official schema.
-It contains the creation info (author, tool, timestamp), an `SpdxDocument` with a CC0-1.0 data
-license, one `software_Package` per component (PURL, version, SHA-hashes, supplier) plus the
-described product, a `dependsOn` relationship per element with dependencies, and one
-`hasDeclaredLicense` relationship per known license (each license is its own SPDX expression,
-not joined). Limits: only the Core, Software and SimpleLicensing profiles are produced (no
-Build, Security, AI or Dataset); the JSON-LD
-output is checked in CI against both the SPDX 3.0.1 JSON schema and the official SHACL shapes
-(no violations on a 732-element graph); and the vulnerability data stays in the VEX formats. `--sign-key` does not apply to SPDX output.
+`--format spdx3` writes an SPDX 3.0.1 JSON-LD graph validated against the official schema. It
+contains the creation info (author, tool, timestamp), an `SpdxDocument` with a CC0-1.0 data license,
+one `software_Package` per component (PURL, version, SHA-hashes, creator and supplier if known) plus
+the described product, one `software_File` per component whose file name is known, a `dependsOn`
+relationship per element with its `completeness` (`complete`, `incomplete` or `noAssertion`; left
+out when a converted SBOM does not state it), and one `hasDeclaredLicense` relationship per known
+license (each license is its own SPDX expression, not joined). The `software_File` holds the file
+name, the SHA-512 and the executable, archive and structured properties, as BSI TR-03183-2 maps
+them. SPDX requires a name for a file, so without a known file name these properties are not in the
+SPDX output. Limits: only the Core, Software and SimpleLicensing profiles are produced (no Build,
+Security, AI or Dataset); the JSON-LD output is checked in CI against both the SPDX 3.0.1 JSON
+schema and the official SHACL shapes (no violations); and the vulnerability data stays in the VEX
+formats. `--sign-key` does not apply to SPDX output.
 
 ### Scoring an existing SBOM
 
-`ward sbom lint FILE` evaluates any CycloneDX, SPDX 2.3 or SPDX 3.0.1 JSON SBOM (not only ones
-Ward produced)
-against every profile, or the ones you pass with `--profile`, and prints a per-profile
-score (checks passed out of total) with the reason for each failure. It exits 0 unless you
-pass `--strict`, which exits 1 when any evaluated check fails. The score counts checks, not
-components: a profile with 8 checks and 2 failures scores 75% however many components are
-affected. Ward's own scans typically fail the BSI SHA-512 check, because most lockfiles only
-carry SHA-256 or weaker hashes and Ward does not download packages to compute SHA-512
-unless `--enrich hashes` is used.
+`ward sbom lint FILE` evaluates any CycloneDX, SPDX 2.3 or SPDX 3.0.1 JSON SBOM (not only ones Ward
+produced) against every profile, or the ones you pass with `--profile`, and prints a per-profile
+score (checks passed out of total) with the reason for each failure. It exits 0 unless you pass
+`--strict`, which exits 1 when any evaluated check fails. The score counts checks, not components: a
+profile with 8 checks and 2 failures scores 75% however many components are affected. Ward's own
+scans score lower than in earlier versions, because Ward no longer fills unknown fields with
+placeholders and the profile checks more fields. They typically fail the BSI SHA-512 check, because
+most lockfiles carry only SHA-256 or weaker hashes, or, for Go and NuGet, none of the published
+file, and Ward does not download packages to compute SHA-512 unless `--enrich hashes` is used.
+
+License strings in a file are checked as they stand: `MIT/Apache-2.0` is not an SPDX expression.
 
 ## VEX and signatures
 
@@ -731,15 +792,22 @@ to the SBOM through `externalReferences` (`urn:cdx:<serial>/<version>`), so the 
 an immutable inventory of one software version, as BSI TR-03183-2 expects. Each scan
 produces its own serial number: render the SBOM and the VEX from the **same scan**
 so the link matches: `ward scan . -o sbom.cdx.json -o vex=vex.json`, or `ward report --format vex`
-after the scan, which renders the whole last scan, including every project of a monorepo.
+after the scan, which renders the whole last scan, including every project of a monorepo. A signed SBOM
+without a serial number cannot be linked this way, and the reference is left out.
 
 **OpenVEX.** `--format openvex` (or an `.openvex.json` output path) writes an OpenVEX
 v0.2.0 document: one statement per vulnerability and status, with `under_investigation`,
 `affected` (with an `action_statement`), `not_affected` (with an `impact_statement`) or
 `fixed`. With `--sign-key`, a file written with `--output` gets a detached `.sig`.
 
+**No findings.** The OpenVEX and CSAF schemas require at least one statement. For a scan without
+findings Ward writes neither document, says so on stderr and keeps the exit code. A regular file
+from an earlier scan at the same `--output` path, and its `.sig`, is removed so that it is not
+mistaken for the current result. If the path is a link, Ward leaves it and the file behind it in
+place and says on stderr that the content is not from this scan.
+
 **CSAF.** `--format csaf-vex` (or a `.csaf.json` path) writes a CSAF 2.0 `csaf_vex`
-document that validates against the official OASIS JSON schema. Products are identified by
+document that validates against the official OASIS JSON schema, when there is at least one finding. Products are identified by
 PURL, one vulnerability entry is emitted per CVE (or OSV/EUVD id when no CVE exists), and each
 status maps to `known_affected` (with a remediation), `known_not_affected` (with an impact
 threat), `fixed` or `under_investigation`. The `publisher` is taken from `--supplier` or
@@ -749,25 +817,25 @@ is not the OpenPGP signature the CSAF provider rules ask for. Ward does not subm
 platform, and it does not populate CVSS `scores` because
 it keeps the base score, not the full vector.
 
-**Consuming VEX.** `ward scan --vex FILE` (repeatable) reads an OpenVEX or CycloneDX
-VEX file and removes findings it marks `not_affected` (or CycloneDX `false_positive`) for the
-**exact component PURL**, ignoring qualifiers. `affected`, `fixed` and `under_investigation`
-statements never suppress anything. Each suppression is added to the scan warnings and a
-count is printed on stderr, so `--fail-on` and every output reflect the VEX while the
-decision stays auditable. A statement for another version of the same package does not match.
-When several statements cover the same vulnerability and PURL, in one file or in several `--vex` files,
-the newest one decides, so a later `affected` reopens a finding. The time is the statement's
-`timestamp`, or that of its document (CycloneDX: `analysis.lastUpdated`, `analysis.firstIssued`, then
-`metadata.timestamp`). If the times are equal, missing or unreadable, `affected` and
-`under_investigation` win over `not_affected`, and Ward prints a warning. A statement on a PURL without
-a version can reopen a finding in every version, but never suppresses one. The order of the `--vex`
-arguments does not matter.
-A distribution advisory such as a DSA or USN can cover several CVEs. A `not_affected` statement on
-one of them does not suppress the finding: it is suppressed when statements cover all its CVEs, or
-name the advisory itself. Statements from several `--vex` files count together. Ward warns which
-CVEs are not covered. Only those decide whether the finding counts as exploited, so `--fail-on kev`
-passes when the exploited CVE is covered and the others are not exploited. Severity and scores stay
-those of the whole advisory.
+**Consuming VEX.** `ward scan --vex FILE` (repeatable) reads an OpenVEX or CycloneDX VEX file and
+removes findings it marks `not_affected` (or CycloneDX `false_positive`) for the **exact component
+PURL**, ignoring qualifiers. `affected`, `fixed` and `under_investigation` statements never suppress
+anything. Each suppression is added to the scan warnings and a count is printed on stderr, so
+`--fail-on` and every output reflect the VEX while the decision stays auditable. A statement for
+another version of the same package does not match. When several statements cover the same
+vulnerability and PURL, in one file or in several `--vex` files, the newest one decides, so a later
+`affected` reopens a finding. The time is the statement's `timestamp`, or that of its document
+(CycloneDX: `analysis.lastUpdated`, `analysis.firstIssued`, then `metadata.timestamp`). If the times
+are equal, missing or unreadable, `affected` and `under_investigation` win over `not_affected`, and
+Ward prints a warning. A statement on a PURL without a version can reopen a finding in every
+version, but never suppresses one. The order of the `--vex` arguments does not matter. An `--output`
+file must not be one of the `--vex` files: Ward exits with code 2 before scanning, because writing
+the result would destroy your triage decisions. A distribution advisory such as a DSA or USN can
+cover several CVEs. A `not_affected` statement on one of them does not suppress the finding: it is
+suppressed when statements cover all its CVEs, or name the advisory itself. Statements from several
+`--vex` files count together. Ward warns which CVEs are not covered. Only those decide whether the
+finding counts as exploited, so `--fail-on kev` passes when the exploited CVE is covered and the
+others are not exploited. Severity and scores stay those of the whole advisory.
 
 **Signing.** `--sign-key` signs `cyclonedx` and `vex` output with an Ed25519 key,
 using a JSF `signature` object over the RFC 8785 canonical form of the document. OpenVEX and CSAF
@@ -799,11 +867,33 @@ BSI TR-03183-2 field handling notes:
 - **Unknown licenses**: When a lockfile does not declare a license, Ward omits
   the CycloneDX `licenses` field (rather than emitting `NOASSERTION`) and logs a
   missing-license warning on `stderr` so compliance checks can detect gaps.
-- **Component supplier vs. creator**: BSI TR-03183-2 expects the component
-  creator. When a manifest does not include author/creator metadata, Ward falls
-  back to the package registry (e.g. `crates.io`, `npm`, `PyPI`), tags the
-  component with `ward:supplier:source = registry-fallback`, and reports the
-  fallback on `stderr`.
+- **Unknown fields**: Ward writes only what it knows. An unknown supplier, version, license or hash
+  is left out and named in the property `ward:unknown`; Ward never names itself or a package registry
+  as author or supplier. Set the author and product supplier with `--author`, `--author-email`,
+  `--supplier` and `--supplier-url`.
+- **Derived values**: `bsi:component:*` values derived from the package type or name are listed in
+  `ward:bsi:inferred`. File names and hashes come from the lockfile where it has them. When a Python
+  or Ruby lockfile lists several files for a version, Ward uses the source archive, the wheel for every
+  platform or the plain gem. If there are only builds for several platforms, it is not known which one
+  the product contains: file name, hash and download location are left out, and the files are listed in
+  the property `ward:platform_files`. For other packages only `.crate`, `.gem` and `.nupkg` names are
+  derived. SPDX 3 output names derived values in the comment of the `software_File`. Ward derives values
+  only for components it found itself, not when it converts an SBOM file.
+- **Hashes that are not file hashes**: the `h1:` hash in `go.sum` and the `contentHash` in
+  `packages.lock.json` do not match the file a registry distributes. Ward writes them as the properties
+  `go:h1` and `nuget:contentHash`, not as component hashes. Go modules and NuGet packages therefore have
+  no hash; for Go modules `--enrich hashes` adds one.
+- **Dependency completeness**: CycloneDX `compositions` state for the product and every component
+  whether its dependencies are `complete`, `incomplete` or `unknown`. Files such as
+  `requirements.txt` and `go.mod` do not record which package needs which, so those edges are
+  `unknown`. So are those of packages found in container images. When a file could not be read or a
+  manifest has no lockfile, the product's own list is not called complete. A converted SBOM states
+  completeness only where the source does. A list is called incomplete when some of its entries cannot
+  be written, such as services in SPDX. A dependency of the product that the source names but does not
+  list stays a reference to a missing element. SPDX 2.3 has only `NONE` (no dependencies) and
+  `NOASSERTION` (the list may lack something).
+- **Download locations**: a `distribution` reference points to the archive on a public registry; URLs
+  of private registries are not written, and user names and passwords are removed from every URL.
 - **Container image version**: Container scans populate `metadata.component.version`
   from the image tag, OCI annotations, or manifest digest (falling back to
   `/etc/os-release` `VERSION_ID` when present).
@@ -862,8 +952,8 @@ and, when a `WINGET_TOKEN` secret is set, submits the release to winget. Downloa
 [GitHub Releases page](https://github.com/bernardoforcillo/ward/releases),
 extract it, and put the `ward` executable on your `PATH`.
 
-Each release also carries Ward's own CycloneDX SBOM and OpenVEX document (generated by the released
-binary from `Cargo.lock`), a `SHA256SUMS` file and a build provenance attestation:
+Each release also carries Ward's own CycloneDX SBOM and, when there are findings, an OpenVEX document
+(generated by the released binary from `Cargo.lock`), a `SHA256SUMS` file and a build provenance attestation:
 
 ```sh
 sha256sum --check --ignore-missing SHA256SUMS

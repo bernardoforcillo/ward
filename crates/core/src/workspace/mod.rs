@@ -3,14 +3,18 @@
 pub mod discover;
 pub mod runner;
 
-use std::collections::HashSet;
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
-use crate::models::{FailOn, SbomDocument, SbomMetadata, SbomTool, ScanResult, UnreadInput};
-use crate::sbom::native::detect_root_project_metadata;
+use crate::models::{
+    Completeness, Component, FailOn, SbomDocument, SbomMetadata, SbomTool, ScanResult, UnreadInput,
+};
+use crate::sbom::native::util::push_unique;
+use crate::sbom::native::{detect_root_project_metadata, mark_roots_incomplete};
 
 pub use discover::{detect_ecosystems, discover_workspace, discover_workspace_scoped};
 pub use runner::run_workspace_scan;
@@ -102,6 +106,20 @@ impl WorkspaceScanResult {
         all
     }
 
+    /// RPM databases of images in any project that were not read, relative to the root.
+    fn all_unread_rpm_databases(&self) -> Vec<String> {
+        self.projects
+            .iter()
+            .flat_map(|project| {
+                let databases = project.result.sbom.unread_rpm_databases.iter();
+                databases.map(|path| match project.relative_path.as_str() {
+                    "." => path.clone(),
+                    project => format!("{project}/{path}"),
+                })
+            })
+            .collect()
+    }
+
     /// Return `true` if an image in any project has RPM packages that were not checked.
     pub fn has_unread_rpm(&self) -> bool {
         self.projects
@@ -134,8 +152,10 @@ impl WorkspaceScanResult {
 
     /// Merge all unique components across all projects into a unified workspace [`SbomDocument`].
     pub fn merged_sbom(&self) -> SbomDocument {
-        let mut seen = HashSet::new();
-        let mut components = Vec::new();
+        let mut seen: HashMap<String, usize> = HashMap::new();
+        let mut components: Vec<Component> = Vec::new();
+        let mut root_dependencies = Vec::new();
+        let mut dependency_completeness: BTreeMap<String, Completeness> = BTreeMap::new();
 
         for project in &self.projects {
             for comp in &project.result.sbom.components {
@@ -146,11 +166,39 @@ impl WorkspaceScanResult {
                         comp.version.as_deref().unwrap_or_default()
                     )
                 });
-                if seen.insert(key) {
-                    components.push(comp.clone());
+                match seen.entry(key) {
+                    Entry::Vacant(slot) => {
+                        slot.insert(components.len());
+                        components.push(comp.clone());
+                    }
+                    Entry::Occupied(slot) => {
+                        for dep in &comp.dependencies {
+                            push_unique(&mut components[*slot.get()].dependencies, dep.clone());
+                        }
+                    }
                 }
             }
+            for dep in &project.result.sbom.root_dependencies {
+                push_unique(&mut root_dependencies, dep.clone());
+            }
+            for (id, own) in &project.result.sbom.dependency_completeness {
+                let known = dependency_completeness.entry(id.clone()).or_default();
+                *known = known.merge(*own);
+            }
         }
+        let is_complete = |p: &ProjectScanResult| {
+            let sbom = &p.result.sbom;
+            // An image says nothing about roots, also when no package could be read from it.
+            sbom.root_completeness == Some(Completeness::Complete)
+                || sbom.components.is_empty() && sbom.root_completeness.is_some()
+        };
+        let root_completeness = if self.projects.iter().all(is_complete) && !components.is_empty() {
+            Completeness::Complete
+        } else if root_dependencies.is_empty() {
+            Completeness::Unknown
+        } else {
+            Completeness::Incomplete
+        };
 
         let author = self
             .projects
@@ -164,7 +212,7 @@ impl WorkspaceScanResult {
         let (manifest_name, manifest_version) =
             detect_root_project_metadata(&crate::paths::expand_tilde(&self.root));
 
-        SbomDocument {
+        let mut document = SbomDocument {
             metadata: SbomMetadata {
                 timestamp: Some(self.scanned_at),
                 name: manifest_name.or_else(|| Some(folder_name(&self.root))),
@@ -179,7 +227,11 @@ impl WorkspaceScanResult {
                 lifecycle: Some("pre-build".to_string()),
             },
             components,
+            root_dependencies,
+            root_completeness: Some(root_completeness),
+            dependency_completeness,
             unread_inputs: self.all_unread_inputs(),
+            unread_rpm_databases: self.all_unread_rpm_databases(),
             // Deterministic so a separately rendered VEX can reference this exact SBOM.
             serial_number: format!(
                 "urn:uuid:{}",
@@ -189,7 +241,14 @@ impl WorkspaceScanResult {
                 )
             ),
             ..SbomDocument::default()
+        };
+        if !self.warnings.is_empty()
+            || !document.unread_inputs.is_empty()
+            || !document.unread_rpm_databases.is_empty()
+        {
+            mark_roots_incomplete(&mut document);
         }
+        document
     }
 }
 
@@ -204,4 +263,75 @@ pub fn folder_name(root: &str) -> String {
             || "workspace".to_string(),
             |name| name.to_string_lossy().into_owned(),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merged_sbom_keeps_unread_rpm_databases_and_calls_no_list_complete() {
+        let project = |path: &str, sbom: SbomDocument| ProjectScanResult {
+            name: path.to_string(),
+            relative_path: path.to_string(),
+            ecosystems: Vec::new(),
+            result: ScanResult {
+                target: path.to_string(),
+                scanned_at: Timestamp::UNIX_EPOCH,
+                sbom,
+                matches: Vec::new(),
+                skipped_components: Vec::new(),
+                unverified_components: Vec::new(),
+                warnings: Vec::new(),
+                kev_catalog: None,
+            },
+        };
+        let component: Component = serde_json::from_value(serde_json::json!({
+            "name": "a", "version": "1.0.0", "purl": "pkg:npm/a@1.0.0"
+        }))
+        .expect("component");
+        let app = SbomDocument {
+            root_dependencies: vec!["pkg:npm/a@1.0.0".to_string()],
+            root_completeness: Some(Completeness::Complete),
+            components: vec![component],
+            ..SbomDocument::default()
+        };
+        let image = |databases: &[&str]| SbomDocument {
+            unread_rpm_databases: databases.iter().map(ToString::to_string).collect(),
+            ..SbomDocument::default()
+        };
+        let nothing = SbomDocument {
+            root_completeness: Some(Completeness::Unknown),
+            ..SbomDocument::default()
+        };
+        let database = "var/lib/rpm/rpmdb.sqlite";
+        for (other, databases, expected) in [
+            (nothing, vec![], Completeness::Complete),
+            (image(&[]), vec![], Completeness::Incomplete),
+            (
+                image(&[database]),
+                vec![format!("images/{database}")],
+                Completeness::Incomplete,
+            ),
+        ] {
+            let merged = WorkspaceScanResult {
+                root: ".".to_string(),
+                scanned_at: Timestamp::UNIX_EPOCH,
+                summary: WorkspaceSummary {
+                    project_count: 2,
+                    ecosystems: Vec::new(),
+                    total_components: 1,
+                    total_matches: 0,
+                    total_kev_hits: 0,
+                    total_unverified: 0,
+                },
+                projects: vec![project(".", app.clone()), project("images", other)],
+                warnings: Vec::new(),
+                unread_inputs: Vec::new(),
+            }
+            .merged_sbom();
+            assert_eq!(merged.unread_rpm_databases, databases);
+            assert_eq!(merged.root_completeness, Some(expected));
+        }
+    }
 }

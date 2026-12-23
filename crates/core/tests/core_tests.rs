@@ -80,13 +80,10 @@ fn parse_cyclonedx_and_convert_to_spdx() {
     assert_eq!(spdx["spdxVersion"], "SPDX-2.3");
     // 1 root package (SPDXRef-Root) + 2 components
     assert_eq!(spdx["packages"].as_array().expect("packages").len(), 3);
-    assert!(
-        spdx["relationships"]
-            .as_array()
-            .expect("relationships")
-            .len()
-            >= 3
-    );
+    // The file states no dependencies, so none are made up.
+    let relationships = spdx["relationships"].as_array().expect("relationships");
+    assert_eq!(relationships.len(), 1);
+    assert_eq!(relationships[0]["relationshipType"], "DESCRIBES");
 }
 
 #[test]
@@ -1018,16 +1015,15 @@ checksum = \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"
     )
     .expect("Cargo.lock");
 
-    // Go go.mod + sibling go.sum (base64 h1: decoded to hex SHA-256)
+    // Go go.mod + sibling go.sum
     fs::write(
         dir.path().join("go.mod"),
         "module example.com/app\n\nrequire github.com/gin-gonic/gin v1.9.1\n",
     )
     .expect("go.mod");
-    // 4-byte base64 sample `AQIDBA==` -> hex `01020304`
     fs::write(
         dir.path().join("go.sum"),
-        "github.com/gin-gonic/gin v1.9.1 h1:AQIDBA==\n",
+        "github.com/gin-gonic/gin v1.9.1 h1:AQIDBA==\ngithub.com/gin-gonic/gin v1.9.1/go.mod h1:BQYHCA==\n",
     )
     .expect("go.sum");
 
@@ -1057,16 +1053,17 @@ checksum = \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"
         .scan_path(dir.path())
         .expect("scan");
 
-    // Verify Go hash from go.sum
+    // The go.sum hash covers the module's files, not the archive, so it is a property.
     let gin = doc
         .components
         .iter()
         .find(|c| c.name == "github.com/gin-gonic/gin")
         .expect("gin");
     assert_eq!(
-        gin.hashes.get("SHA-256").map(String::as_str),
-        Some("01020304")
+        gin.properties.get("go:h1").map(String::as_str),
+        Some("h1:AQIDBA==")
     );
+    assert!(gin.hashes.is_empty());
 
     // Verify npm hex hash + dependency link
     let pkg_a = doc
@@ -1198,7 +1195,7 @@ fn sarif_markdown_and_extension_inference_work() {
     assert_eq!(sarif["runs"][0]["results"][0]["level"], "error");
 
     let md = render_markdown(&result);
-    assert!(md.contains("| Package | Version | ID | Severity | Exploited (KEV/EUVD) |"));
+    assert!(md.contains("| Package | Version | ID | Severity | Exploited (KEV/EUVD) | Fix |"));
     assert!(md.contains("| `urllib3` | `1.26.4` | `CVE-2021-33503` | `CRITICAL` | **KEV** |"));
 
     let unverified_only = ScanResult {
@@ -1604,9 +1601,9 @@ fn epss_and_euvd_parsers_and_report_rendering() {
 
     let md = render_markdown(&result);
     assert!(md.contains("Exploited (KEV/EUVD): 1"));
-    assert!(
-        md.contains("| Package | Version | ID | Severity | EPSS | EUVD | Exploited (KEV/EUVD) |")
-    );
+    assert!(md.contains(
+        "| Package | Version | ID | Severity | EPSS | EUVD | Exploited (KEV/EUVD) | Fix |"
+    ));
     assert!(md.contains(
         "| `demo` | `1.0.0` | `CVE-2021-40438` | `CRITICAL` | 97.2% | `EUVD-2021-40438` | **EUVD** |"
     ));
@@ -1682,22 +1679,7 @@ fn bsi_tr_03183_2_cyclonedx_creator_supplier_licenses_and_properties() {
     let components = cdx["components"].as_array().expect("components");
     assert_eq!(components.len(), 3);
     for comp in components {
-        assert!(
-            comp["supplier"]["name"].as_str().is_some(),
-            "every component must have a supplier: {comp}"
-        );
-        let props = comp["properties"].as_array().expect("bsi properties");
-        for required in [
-            "bsi:component:filename",
-            "bsi:component:executable",
-            "bsi:component:archive",
-            "bsi:component:structured",
-        ] {
-            assert!(
-                props.iter().any(|p| p["name"] == required),
-                "missing {required} on {comp}"
-            );
-        }
+        let props = comp["properties"].as_array().expect("properties");
         assert!(
             !props.iter().any(|p| p["name"] == "ward:vcs_url"),
             "internal vcs property must not leak into serialized properties: {comp}"
@@ -1737,31 +1719,52 @@ fn bsi_tr_03183_2_cyclonedx_creator_supplier_licenses_and_properties() {
             .as_array()
             .expect("props")
             .iter()
-            .any(|p| p["name"] == "ward:supplier:source")
+            // No PURL type tells what kind of file it is, so nothing is claimed.
+            .any(|p| p["name"]
+                .as_str()
+                .is_some_and(|n| n.starts_with("bsi:component:")))
     );
 
     let mystery_comp = components
         .iter()
         .find(|c| c["name"] == "mystery-crate")
         .expect("mystery-crate");
-    assert_eq!(mystery_comp["supplier"]["name"], "crates.io");
-    // Unknown licenses are omitted in CycloneDX rather than written as NOASSERTION
+    // Unknown fields are left out and listed, not filled with placeholders.
+    assert!(mystery_comp.get("supplier").is_none());
     assert!(mystery_comp.get("licenses").is_none());
-    assert!(
+    let property = |name: &str| {
         mystery_comp["properties"]
             .as_array()
             .expect("props")
             .iter()
-            .any(|p| p["name"] == "ward:supplier:source" && p["value"] == "registry-fallback")
+            .find(|p| p["name"] == name)
+            .and_then(|p| p["value"].as_str())
+    };
+    assert_eq!(property("ward:unknown"), Some("supplier,license,hash"));
+    assert_eq!(
+        property("bsi:component:filename"),
+        Some("mystery-crate-0.0.1.crate")
     );
-    assert!(
+    assert_eq!(property("bsi:component:archive"), Some("archive"));
+    assert_eq!(
+        property("ward:bsi:inferred"),
+        Some("archive,executable,structured,filename")
+    );
+    let has_reference = |kind: &str, url: &str| {
         mystery_comp["externalReferences"]
             .as_array()
             .expect("ext refs")
             .iter()
-            .any(|r| r["type"] == "distribution"
-                && r["url"] == "https://crates.io/crates/mystery-crate/0.0.1")
-    );
+            .any(|r| r["type"] == kind && r["url"] == url)
+    };
+    assert!(has_reference(
+        "distribution",
+        "https://static.crates.io/crates/mystery-crate/mystery-crate-0.0.1.crate"
+    ));
+    assert!(has_reference(
+        "website",
+        "https://crates.io/crates/mystery-crate/0.0.1"
+    ));
 
     let bsi_warnings = bsi_compliance_warnings(&doc);
     assert_eq!(bsi_warnings.len(), 2);

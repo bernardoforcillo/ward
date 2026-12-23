@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use crate::cache::Cache;
 use crate::error::{Result, WardError};
-use crate::models::{Component, KevEntry, SbomDocument, VulnMatch};
+use crate::models::{Completeness, Component, KevEntry, SbomDocument, VulnMatch};
 use crate::osv::OsvBatchResult;
 use crate::paths::expand_tilde;
 use crate::sbom::cyclonedx::parse_cyclonedx_target;
@@ -92,7 +92,14 @@ fn place_root(document: &mut SbomDocument, root: Component, is_product: bool) {
     {
         return;
     }
+    // A statement that the list of dependencies is complete, or that some are missing from it, is
+    // one about a product; a plain list says nothing.
+    let states_dependencies = matches!(
+        document.root_completeness,
+        Some(Completeness::Complete | Completeness::Incomplete)
+    );
     let has_dependencies = is_product
+        || states_dependencies
         || document.components.iter().any(|c| {
             [&c.bom_ref, &c.purl]
                 .into_iter()

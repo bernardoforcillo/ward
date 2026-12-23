@@ -7,6 +7,10 @@
     "hashes": {},
     "licenses": [],
     "name": "actionpack",
+    "properties": {
+      "bsi:component:filename": "actionpack-7.1.2.gem",
+      "ward:download_url": "https://rubygems.org/downloads/actionpack-7.1.2.gem"
+    },
     "purl": "pkg:gem/actionpack@7.1.2",
     "skipped_reason": null,
     "type": "library",
@@ -20,6 +24,10 @@
     "hashes": {},
     "licenses": [],
     "name": "nokogiri",
+    "properties": {
+      "bsi:component:filename": "nokogiri-1.16.0-x86_64-linux.gem",
+      "ward:download_url": "https://rubygems.org/downloads/nokogiri-1.16.0-x86_64-linux.gem"
+    },
     "purl": "pkg:gem/nokogiri@1.16.0",
     "skipped_reason": null,
     "type": "library",
@@ -31,6 +39,10 @@
     "hashes": {},
     "licenses": [],
     "name": "racc",
+    "properties": {
+      "bsi:component:filename": "racc-1.7.3.gem",
+      "ward:download_url": "https://rubygems.org/downloads/racc-1.7.3.gem"
+    },
     "purl": "pkg:gem/racc@1.7.3",
     "skipped_reason": null,
     "type": "library",
@@ -42,6 +54,10 @@
     "hashes": {},
     "licenses": [],
     "name": "rack",
+    "properties": {
+      "bsi:component:filename": "rack-3.0.8.gem",
+      "ward:download_url": "https://rubygems.org/downloads/rack-3.0.8.gem"
+    },
     "purl": "pkg:gem/rack@3.0.8",
     "skipped_reason": null,
     "type": "library",

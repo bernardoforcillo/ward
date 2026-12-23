@@ -7,7 +7,8 @@ use std::{
     path::Path,
     process::ExitCode,
 };
-use ward_core::review::{Report, Review};
+use ward_core::report::DISCLAIMER;
+use ward_core::review::{Finding, Report, Review};
 use ward_core::sanitize::markdown_code;
 
 use super::checks::{Reports, in_file};
@@ -32,6 +33,64 @@ pub(super) fn parse(name: &dyn Display, bytes: &[u8]) -> io::Result<Report> {
 // Never allow package metadata to create Markdown links, table rows or HTML.
 fn cell(value: &str) -> String {
     markdown_code(&value.chars().take(160).collect::<String>())
+}
+
+/// The advisory ID shown for a finding.
+fn advisory(row: &Finding<'_>) -> String {
+    let m = row.finding;
+    cell(
+        m.cve_id
+            .as_deref()
+            .or(m.osv_id.as_deref())
+            .unwrap_or("unknown"),
+    )
+}
+
+/// Findings whose exploitation status is new, with the catalogs that report it.
+fn newly_exploited(rows: &[Finding<'_>], mut out: impl Write) -> io::Result<()> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    writeln!(
+        out,
+        "### Newly exploited since the baseline (showing up to 25)\n\nProject | Package | Advisory | Source | Added to KEV\n---|---|---|---|---"
+    )?;
+    // One line for each CVE of an advisory that covers several.
+    let lines = rows.iter().flat_map(|row| {
+        let m = row.finding;
+        let mut lines: Vec<_> = row
+            .newly_exploited_cves
+            .iter()
+            .map(|c| {
+                (
+                    row,
+                    cell(&c.cve_id),
+                    c.in_kev,
+                    c.in_euvd_kev,
+                    c.kev_added_at,
+                )
+            })
+            .collect();
+        if lines.is_empty() {
+            lines.push((row, advisory(row), m.in_kev, m.in_euvd_kev, m.kev_added_at));
+        }
+        lines
+    });
+    for (row, id, in_kev, in_euvd_kev, added) in lines.take(25) {
+        let source = match (in_kev, in_euvd_kev) {
+            (true, true) => "CISA KEV, ENISA EUVD",
+            (true, false) => "CISA KEV",
+            _ => "ENISA EUVD",
+        };
+        let added = added.map_or_else(|| "—".to_string(), |t| t.strftime("%Y-%m-%d").to_string());
+        writeln!(
+            out,
+            "{} | {} | {id} | {source} | {added}",
+            cell(row.project),
+            cell(&row.finding.purl),
+        )?;
+    }
+    writeln!(out, "\n> {DISCLAIMER}\n")
 }
 
 fn markdown(r: &Review<'_>, reports: &Reports, mut out: impl Write) -> io::Result<()> {
@@ -65,7 +124,8 @@ fn markdown(r: &Review<'_>, reports: &Reports, mut out: impl Write) -> io::Resul
     if let (Some(added), Some(removed)) = (r.added_components, r.removed_components) {
         writeln!(
             out,
-            "Components +{added} / −{removed} · {} new findings · {} no longer observed · {} new license associations\n",
+            "Components +{added} / −{removed} · {} newly exploited · {} new findings · {} no longer observed · {} new license associations\n",
+            r.newly_exploited.len(),
             r.changes.len(),
             r.removed.len(),
             r.added_licenses.len()
@@ -76,6 +136,7 @@ fn markdown(r: &Review<'_>, reports: &Reports, mut out: impl Write) -> io::Resul
             r.baseline_skipped, r.baseline_unverified
         )?;
     }
+    newly_exploited(&r.newly_exploited, &mut out)?;
     if !r.changes.is_empty() {
         let label = if r.compared {
             "New findings"
@@ -98,12 +159,7 @@ fn markdown(r: &Review<'_>, reports: &Reports, mut out: impl Write) -> io::Resul
                 "{} | {} | {} | {} | {} | {}",
                 cell(row.project),
                 cell(&m.purl),
-                cell(
-                    m.cve_id
-                        .as_deref()
-                        .or(m.osv_id.as_deref())
-                        .unwrap_or("unknown")
-                ),
+                advisory(row),
                 cell(m.severity.as_deref().unwrap_or("unknown")),
                 if m.is_exploited() { "Yes" } else { "—" },
                 fixes
@@ -152,7 +208,8 @@ fn execute(args: ReviewArgs) -> io::Result<()> {
         if result.compared {
             writeln!(
                 file,
-                "new-findings={}\nremoved-findings={}",
+                "newly-exploited={}\nnew-findings={}\nremoved-findings={}",
+                result.newly_exploited.len(),
                 result.changes.len(),
                 result.removed.len()
             )?;

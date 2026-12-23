@@ -1,14 +1,16 @@
 //! Handler for `ward scan` (unified single-target and monorepo workspace flows).
 
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use ward_core::cache::Cache;
 use ward_core::error::Result as CoreResult;
 use ward_core::models::{FailOn, OutputFormat, SbomEntity, ScanResult, UnreadInput, VulnMatch};
 use ward_core::providers::remote_image_target;
-use ward_core::report::{format_payload, format_workspace_payload, infer_format_from_path};
+use ward_core::report::{
+    format_payload, format_workspace_payload, infer_format_from_path, requires_findings,
+};
 use ward_core::sanitize::terminal;
 use ward_core::sbom::{Profile, bsi_compliance_warnings, compliance_warnings};
 use ward_core::scope::Scope;
@@ -17,8 +19,8 @@ use ward_core::{ScanOptions, run_scan};
 
 use crate::cli::{FormatArg, LogArgs, OutputSpec, ScanArgs};
 use crate::commands::{
-    apply_cdx_version, exit_with, is_detached_signable, is_signable, load_sign_key, sign_payload,
-    write_detached_signature,
+    apply_cdx_version, exit_with, is_detached_signable, is_signable, load_sign_key,
+    no_findings_message, sign_payload, write_detached_signature,
 };
 use crate::{guide, render};
 
@@ -88,6 +90,53 @@ impl ScanOutcome {
             Self::Single(res) => render::print_completion_banner(res, to_stderr),
             Self::Workspace(ws) => render::print_workspace_completion_banner(ws, to_stderr),
         }
+    }
+
+    /// Why no `fmt` document can be written for this scan, if so.
+    fn no_document(&self, fmt: OutputFormat) -> Option<String> {
+        let (findings, components) = match self {
+            Self::Single(res) => (res.matches.len(), res.sbom.components.len()),
+            Self::Workspace(ws) => (
+                ws.projects.iter().map(|p| p.result.matches.len()).sum(),
+                ws.summary.total_components,
+            ),
+        };
+        (requires_findings(fmt) && findings == 0).then(|| {
+            no_findings_message(
+                fmt,
+                components,
+                self.unverified_count(),
+                self.unread_inputs().len(),
+            )
+        })
+    }
+
+    /// The Ward JSON result for a document that is handed on: `label` replaces the local path.
+    fn shareable_json(&self, label: &str) -> CoreResult<String> {
+        match self {
+            Self::Single(res) => {
+                let mut res = res.clone();
+                res.target = label.to_string();
+                format_payload(&res, OutputFormat::Json)
+            }
+            Self::Workspace(ws) => {
+                let mut ws = ws.clone();
+                ws.root = label.to_string();
+                for project in &mut ws.projects {
+                    project.result.target.clone_from(&project.relative_path);
+                }
+                format_workspace_payload(&ws, OutputFormat::Json)
+            }
+        }
+    }
+
+    /// Name and version of the scanned product, as the SBOM states them.
+    fn product(&self) -> (Option<String>, Option<String>) {
+        let metadata = match self {
+            Self::Single(res) => res.sbom.metadata.clone(),
+            Self::Workspace(ws) => ws.merged_sbom().metadata,
+        };
+        (metadata.name, metadata.version)
     }
 
     fn unverified_count(&self) -> usize {
@@ -171,6 +220,58 @@ fn write_stdout_payload(payload: &str) -> io::Result<()> {
         stdout.write_all(b"\n")?;
     }
     stdout.flush()
+}
+
+/// Remove the document (and its signature) that an earlier scan left at an `--output` path, so an
+/// old VEX is not mistaken for the current result. Returns whether there was one, and the files
+/// that were left in place.
+fn remove_stale_output(path: &Path) -> Result<(bool, Vec<PathBuf>), String> {
+    let mut removed = false;
+    let mut kept = Vec::new();
+    for file in [path.to_path_buf(), signature_path(path)] {
+        // Regular files only: a link or a device such as /dev/stdout may not be ours to remove.
+        if std::fs::symlink_metadata(&file).is_ok_and(|meta| meta.is_file()) {
+            std::fs::remove_file(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+            removed = true;
+        } else if std::fs::metadata(&file).map_or_else(
+            |e| e.kind() != io::ErrorKind::NotFound,
+            |meta| meta.is_file() && meta.len() > 0,
+        ) {
+            kept.push(file);
+        }
+    }
+    Ok((removed, kept))
+}
+
+fn signature_path(path: &Path) -> PathBuf {
+    let mut signature = path.as_os_str().to_owned();
+    signature.push(ward_core::sbom::signature::DETACHED_SUFFIX);
+    signature.into()
+}
+
+/// Refuse an `--output` file that is also a `--vex` input: the triage decisions in it would be
+/// replaced by the result, which no longer has them, or removed.
+fn check_outputs_spare_inputs(
+    files: &[(OutputFormat, PathBuf)],
+    vex: &[PathBuf],
+) -> Result<(), String> {
+    let same = |a: &Path, b: &Path| match (a.canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b && a.is_file(),
+        _ => false,
+    };
+    for (_, output) in files {
+        let signature = signature_path(output);
+        if let Some(input) = vex
+            .iter()
+            .find(|input| same(output, input) || same(&signature, input))
+        {
+            return Err(format!(
+                "'{}' is read with --vex, so --output must not replace it. Choose another output file.",
+                input.display()
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Resolve every `--output` destination to a concrete format before scanning, so a typo fails fast.
@@ -305,6 +406,9 @@ pub fn run(args: ScanArgs, log: LogArgs) -> ExitCode {
         Ok(files) => files,
         Err(msg) => return exit_with(2, Some(&msg)),
     };
+    if let Err(msg) = check_outputs_spare_inputs(&files, &args.vex) {
+        return exit_with(2, Some(&msg));
+    }
     // Stdout: the explicit `--format`, else the table, unless files were requested instead.
     let stdout_format: Option<OutputFormat> = match args.output.format {
         Some(fmt) => Some(fmt.into()),
@@ -432,6 +536,7 @@ pub fn run(args: ScanArgs, log: LogArgs) -> ExitCode {
     let mut outcome = outcome;
     // Applied together: the CVEs of one advisory may be covered by statements in several files.
     let mut vex = ward_core::vexfile::VexInput::default();
+    let mut vex_inputs: Vec<Vec<u8>> = Vec::new();
     for path in &args.vex {
         let text = match std::fs::read_to_string(path) {
             Ok(t) => t,
@@ -446,6 +551,7 @@ pub fn run(args: ScanArgs, log: LogArgs) -> ExitCode {
             Ok(v) => vex.extend(v),
             Err(e) => return exit_with(2, Some(&format!("{}: {e}", path.display()))),
         }
+        vex_inputs.push(text.into_bytes());
     }
     if !args.vex.is_empty() {
         let suppressed = outcome.apply_vex(&vex);
@@ -476,6 +582,28 @@ pub fn run(args: ScanArgs, log: LogArgs) -> ExitCode {
     };
 
     for (fmt, path) in &files {
+        if let Some(reason) = outcome.no_document(*fmt) {
+            let (removed, kept) = match remove_stale_output(path) {
+                Ok(outcome) => outcome,
+                Err(msg) => return exit_with(2, Some(&msg)),
+            };
+            eprintln!(
+                "ward: {}: not written{}: {reason}.",
+                terminal(&path.display().to_string()),
+                if removed {
+                    ", and the previous file was removed"
+                } else {
+                    ""
+                }
+            );
+            for file in kept {
+                eprintln!(
+                    "warn: {}: the existing file is not from this scan and was left in place, because the path is a link.",
+                    terminal(&file.display().to_string())
+                );
+            }
+            continue;
+        }
         let written = render(*fmt).and_then(|payload| {
             if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
                 std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -506,34 +634,64 @@ pub fn run(args: ScanArgs, log: LogArgs) -> ExitCode {
                 outcome.print_table();
             }
         }
-        Some(fmt) => match render(fmt) {
-            Ok(payload) => {
-                if let Err(err) = write_stdout_payload(&payload) {
-                    return exit_with(2, Some(&err.to_string()));
+        Some(fmt) => match outcome.no_document(fmt) {
+            Some(reason) => eprintln!("ward: {reason}."),
+            None => match render(fmt) {
+                Ok(payload) => {
+                    if let Err(err) = write_stdout_payload(&payload) {
+                        return exit_with(2, Some(&err.to_string()));
+                    }
                 }
-            }
-            Err(msg) => return exit_with(2, Some(&msg)),
+                Err(msg) => return exit_with(2, Some(&msg)),
+            },
         },
         None => {}
     }
 
+    let git_head = |dir: &Path, consequence: &str| {
+        ward_core::bundle::git_head(dir).unwrap_or_else(|reason| {
+            if !log.quiet {
+                eprintln!("ward: {consequence}: {}.", terminal(&reason));
+            }
+            None
+        })
+    };
     if let Some(dir) = &args.output.bundle {
+        use ward_core::bundle::{
+            Bundle, CSAF_NAME, MANIFEST_NAME, RESULT_NAME, SBOM_NAME, VEX_NAME, vex_input_name,
+        };
+        // The bundle is handed to third parties: name a local directory, not its path.
+        let bundle_target = if Path::new(&opts_target).exists() {
+            ward_core::workspace::folder_name(&opts_target)
+        } else {
+            opts_target.clone()
+        };
         let mut bundle_files: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut omitted = Vec::new();
         for (name, fmt) in [
-            ("sbom.cdx.json", OutputFormat::Cyclonedx),
+            (SBOM_NAME, OutputFormat::Cyclonedx),
             ("sbom.spdx3.json", OutputFormat::Spdx3),
-            ("vex.cdx.json", OutputFormat::Vex),
-            ("vex.csaf.json", OutputFormat::CsafVex),
+            (VEX_NAME, OutputFormat::Vex),
+            (CSAF_NAME, OutputFormat::CsafVex),
         ] {
+            if let Some(reason) = outcome.no_document(fmt) {
+                omitted.push((name.to_string(), reason));
+                continue;
+            }
             match render(fmt) {
                 Ok(p) => bundle_files.push((name.to_string(), p.into_bytes())),
                 Err(msg) => return exit_with(2, Some(&format!("bundle {name}: {msg}"))),
             }
         }
+        match outcome.shareable_json(&bundle_target) {
+            Ok(json) => bundle_files.push((RESULT_NAME.to_string(), json.into_bytes())),
+            Err(err) => return exit_with(2, Some(&format!("bundle {RESULT_NAME}: {err}"))),
+        }
+        for (index, content) in vex_inputs.into_iter().enumerate() {
+            bundle_files.push((vex_input_name(index), content));
+        }
         if let Some(key) = sign_key.as_deref() {
-            let csaf = bundle_files
-                .iter()
-                .find(|(name, _)| name == "vex.csaf.json");
+            let csaf = bundle_files.iter().find(|(name, _)| name == CSAF_NAME);
             if let Some((name, content)) = csaf {
                 match ward_core::sbom::signature::sign_detached(content, key) {
                     Ok(sig) => bundle_files.push((
@@ -544,20 +702,27 @@ pub fn run(args: ScanArgs, log: LogArgs) -> ExitCode {
                 }
             }
         }
-        // The bundle is handed to third parties: name a local directory, not its path.
-        let bundle_target = if std::path::Path::new(&opts_target).exists() {
-            ward_core::workspace::folder_name(&opts_target)
-        } else {
-            opts_target.clone()
+        let (product_name, product_version) = outcome.product();
+        let target_dir = Path::new(&opts_target);
+        let git_head = target_dir
+            .is_dir()
+            .then(|| git_head(target_dir, "the bundle manifest has no git_head"))
+            .flatten()
+            .map(|head| head.commit);
+        let bundle = Bundle {
+            target: bundle_target,
+            generated_at: jiff::Timestamp::now().to_string(),
+            product_name,
+            product_version,
+            git_head,
+            files: bundle_files,
+            omitted,
         };
-        let generated_at = jiff::Timestamp::now().to_string();
-        if let Err(err) =
-            ward_core::bundle::write_bundle(dir, &bundle_target, &generated_at, &bundle_files)
-        {
+        if let Err(err) = ward_core::bundle::write_bundle(dir, &bundle) {
             return exit_with(2, Some(&format!("cannot write bundle: {err}")));
         }
         if let Some(key) = sign_key.as_deref() {
-            let path = dir.join(ward_core::bundle::MANIFEST_NAME);
+            let path = dir.join(MANIFEST_NAME);
             let signed_manifest = std::fs::read(&path)
                 .map_err(|e| e.to_string())
                 .and_then(|content| write_detached_signature(&path, &content, key));
@@ -568,9 +733,12 @@ pub fn run(args: ScanArgs, log: LogArgs) -> ExitCode {
         if !log.quiet {
             eprintln!(
                 "ward: wrote evidence bundle ({} files + manifest.json) to {}",
-                bundle_files.len(),
+                bundle.files.len(),
                 dir.display()
             );
+            for (name, reason) in &bundle.omitted {
+                eprintln!("ward: {name} is not in the bundle: {reason}.");
+            }
         }
     }
 
@@ -666,6 +834,7 @@ pub fn run(args: ScanArgs, log: LogArgs) -> ExitCode {
                         "project": args.scope.project, "exclude": args.scope.exclude,
                         "workspace": !args.no_workspace, "vex": args.vex,
                     }),
+                    git_head(Path::new("."), "the saved check has no Git commit"),
                 )
                 .map_err(|error| format!("cannot save the check: {error}"))
             })

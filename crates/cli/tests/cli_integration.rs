@@ -484,7 +484,7 @@ fn completion_banner_shows_total_matches_and_bsi_warnings_on_cyclonedx() {
     );
 
     // CycloneDX mode: stdout is pure JSON without NOASSERTION licenses,
-    // stderr reports missing BSI license & registry-fallback supplier warnings + completion banner.
+    // stderr reports missing BSI license & unknown supplier warnings + completion banner.
     let cdx_out = Command::new(ward_bin())
         .env("WARD_HOME", dir.path())
         .args([
@@ -506,8 +506,8 @@ fn completion_banner_shows_total_matches_and_bsi_warnings_on_cyclonedx() {
         "missing license warning on stderr: {cdx_stderr}"
     );
     assert!(
-        cdx_stderr.contains("fell back to the package registry"),
-        "missing supplier fallback warning on stderr: {cdx_stderr}"
+        cdx_stderr.contains("their supplier is not known"),
+        "missing supplier warning on stderr: {cdx_stderr}"
     );
     assert!(
         cdx_stderr.contains("[+] Scan complete: 2 matches, 0 critical."),
@@ -542,7 +542,13 @@ fn lint_sbom_scores_profiles_and_strict_fails_on_gaps() {
     let stdout = String::from_utf8_lossy(&ok.stdout);
     assert!(stdout.contains("cra"), "{stdout}");
     assert!(stdout.contains("checks"), "{stdout}");
-    assert!(stdout.contains("no SHA-512 hash"), "{stdout}");
+    // Nothing says which component is a direct dependency.
+    assert!(
+        stdout.contains("root product lists no top-level"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("note: "), "{stdout}");
+    assert!(stdout.contains("no valid SHA-512 hash"), "{stdout}");
 
     let strict = Command::new(ward_bin())
         .args(["sbom", "lint", "--strict", "--profile", "bsi"])
@@ -823,12 +829,19 @@ fn signed_vex_files_and_bundle_verify_and_spdx_output_lints() {
         .save_kev_catalog(&json!({ "vulnerabilities": [{"cveID": "CVE-2020-0001"}] }))
         .expect("save kev");
     cache
-        .save_osv("pkg:pypi/flask@3.0.0", &[])
+        .save_osv(
+            "pkg:pypi/flask@3.0.0",
+            &[json!({"id": "OSV-1", "aliases": ["CVE-2024-1111"]})],
+        )
         .expect("save osv");
     drop(cache);
     let project = dir.path().join("app");
     fs::create_dir_all(&project).expect("mkdir");
     fs::write(project.join("requirements.txt"), "flask==3.0.0\n").expect("write");
+    // Read without the `git` program.
+    let commit = "0123456789abcdef0123456789abcdef01234567";
+    fs::create_dir_all(project.join(".git")).expect("mkdir");
+    fs::write(project.join(".git/HEAD"), commit).expect("HEAD");
     let key = dir.path().join("key.pem");
     fs::write(
         &key,
@@ -878,6 +891,40 @@ fn signed_vex_files_and_bundle_verify_and_spdx_output_lints() {
             String::from_utf8_lossy(&verified.stderr)
         );
     }
+    // The key pair of `key.pem`, and another public key.
+    let public = "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA6kpsY+KcUgq+9VB7Ey7F+ZVHdq6+vnuSQh7qaRRG0iw=\n-----END PUBLIC KEY-----\n";
+    fs::write(dir.path().join("pub.pem"), public).expect("public key");
+    fs::write(
+        dir.path().join("other.pem"),
+        "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA/RckOFqgx1tk+3jNYC+h2ZH96/drE8WO1wLqyDXp9hg=\n-----END PUBLIC KEY-----\n",
+    )
+    .expect("other key");
+    let verify = |key: &str| run(&["bundle", "verify", "out/bundle", "--public-key", key]);
+    let intact = verify("pub.pem");
+    assert_eq!(intact.status.code(), Some(0), "{intact:?}");
+    assert!(String::from_utf8_lossy(&intact.stdout).contains("signed by the trusted key"));
+    assert_eq!(verify("other.pem").status.code(), Some(1));
+    let sbom = out.join("bundle/sbom.spdx3.json");
+    let original = fs::read(&sbom).expect("read");
+    fs::write(&sbom, "{}").expect("tamper");
+    let changed = verify("pub.pem");
+    assert_eq!(changed.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&changed.stderr).contains("sbom.spdx3.json: size differs"));
+    fs::write(&sbom, original).expect("restore");
+    // The manifest signature covers the hashes, so rewriting both files is noticed as well.
+    let manifest = out.join("bundle/manifest.json");
+    let text = fs::read_to_string(&manifest).expect("read");
+    assert!(text.contains(&format!("\"git_head\": \"{commit}\"")));
+    fs::write(&manifest, text.replace("\"app\"", "\"other\"")).expect("tamper");
+    assert_eq!(
+        run(&["bundle", "verify", "out/bundle"]).status.code(),
+        Some(1)
+    );
+    fs::remove_file(out.join("bundle/manifest.json.sig")).expect("remove");
+    assert_eq!(verify("pub.pem").status.code(), Some(1));
+    let stripped = run(&["bundle", "verify", "out/bundle"]);
+    assert_eq!(stripped.status.code(), Some(1), "{stripped:?}");
+
     fs::write(out.join("openvex.json"), "{}").expect("tamper");
     assert_eq!(
         run(&["sbom", "verify", "out/openvex.json"]).status.code(),
@@ -887,6 +934,253 @@ fn signed_vex_files_and_bundle_verify_and_spdx_output_lints() {
     let lint = run(&["sbom", "lint", "out/sbom.spdx.json", "--profile", "ntia"]);
     assert_eq!(lint.status.code(), Some(0));
     assert!(String::from_utf8_lossy(&lint.stdout).contains("1 component(s)"));
+}
+
+#[test]
+fn a_scan_without_findings_writes_no_openvex_or_csaf_and_the_bundle_says_so() {
+    let dir = tempdir().expect("tempdir");
+    let cache = Cache::open(dir.path().join("cache.db")).expect("open cache");
+    cache
+        .save_kev_catalog(&json!({ "vulnerabilities": [{"cveID": "CVE-2020-0001"}] }))
+        .expect("save kev");
+    cache
+        .save_osv(
+            "pkg:pypi/flask@3.0.0",
+            &[json!({"id": "OSV-1", "aliases": ["CVE-2024-1111"], "affected": [{
+                "package": {"purl": "pkg:pypi/flask"},
+                "ranges": [{"type": "SEMVER", "events": [{"introduced": "0"}, {"fixed": "3.0.1"}]}]
+            }]})],
+        )
+        .expect("save osv");
+    drop(cache);
+    let project = dir.path().join("app");
+    fs::create_dir_all(&project).expect("mkdir");
+    fs::write(project.join("requirements.txt"), "flask==3.0.0\n").expect("write");
+    let vex = json!({
+        "@context": "https://openvex.dev/ns/v0.2.0",
+        "statements": [{
+            "vulnerability": {"name": "OSV-1"},
+            "products": [{"@id": "pkg:pypi/flask@3.0.0"}],
+            "status": "not_affected",
+            "justification": "vulnerable_code_not_present"
+        }]
+    })
+    .to_string();
+    fs::write(dir.path().join("decisions.json"), &vex).expect("vex");
+
+    let with_finding = ward_in(
+        dir.path(),
+        &[
+            "scan",
+            "app",
+            "-o",
+            "app.openvex.json",
+            "--bundle",
+            "evidence",
+        ],
+    );
+    assert_eq!(with_finding.status.code(), Some(0), "{with_finding:?}");
+    let table = ward_in(dir.path(), &["report"]);
+    assert!(String::from_utf8_lossy(&table.stdout).contains("[fixed in 3.0.1]"));
+    assert!(dir.path().join("app.openvex.json").is_file());
+    assert!(dir.path().join("evidence/vex.csaf.json").is_file());
+
+    let clean = ward_in(
+        dir.path(),
+        &[
+            "--quiet",
+            "scan",
+            "app",
+            "--vex",
+            "decisions.json",
+            "--format",
+            "csaf-vex",
+            "-o",
+            "app.openvex.json",
+            "--bundle",
+            "evidence",
+        ],
+    );
+    assert_eq!(clean.status.code(), Some(0), "{clean:?}");
+    assert!(clean.stdout.is_empty(), "{clean:?}");
+    let stderr = String::from_utf8_lossy(&clean.stderr);
+    assert!(stderr.contains("app.openvex.json: not written, and the previous file was removed"));
+    assert!(stderr.contains("there is no csaf-vex statement to write"));
+    assert!(!dir.path().join("app.openvex.json").exists());
+
+    // A link may not be ours to remove, but its content is not from this scan.
+    #[cfg(unix)]
+    {
+        fs::write(dir.path().join("old.json"), "{}").expect("old");
+        std::os::unix::fs::symlink("old.json", dir.path().join("latest.openvex.json"))
+            .expect("link");
+        let linked = ward_in(
+            dir.path(),
+            &[
+                "scan",
+                "app",
+                "--vex",
+                "decisions.json",
+                "-o",
+                "latest.openvex.json",
+                "-o",
+                "openvex=/dev/stdout",
+            ],
+        );
+        assert_eq!(linked.status.code(), Some(0), "{linked:?}");
+        let stderr = String::from_utf8_lossy(&linked.stderr);
+        assert_eq!(stderr.matches("left in place").count(), 1, "{stderr}");
+        assert!(stderr.contains("latest.openvex.json: the existing file is not from this scan"));
+        assert!(dir.path().join("latest.openvex.json").is_file());
+    }
+
+    // The input of the scan is not an old result.
+    for format in ["openvex", "json"] {
+        let output = format!("{format}=app/../decisions.json");
+        let same = ward_in(
+            dir.path(),
+            &["scan", "app", "--vex", "decisions.json", "-o", &output],
+        );
+        assert_eq!(same.status.code(), Some(2), "{same:?}");
+        assert!(String::from_utf8_lossy(&same.stderr).contains("is read with --vex"));
+        assert_eq!(
+            fs::read_to_string(dir.path().join("decisions.json")).expect("kept"),
+            vex
+        );
+    }
+
+    let evidence = dir.path().join("evidence");
+    assert!(!evidence.join("vex.csaf.json").exists());
+    let read = |name: &str| -> Value {
+        serde_json::from_slice(&fs::read(evidence.join(name)).expect(name)).expect(name)
+    };
+    assert_eq!(read("manifest.json")["omitted"][0]["name"], "vex.csaf.json");
+    let result = read("result.json");
+    assert_eq!(result["target"], "app");
+    assert!(
+        result["warnings"]
+            .to_string()
+            .contains("VEX suppressed CVE-2024-1111")
+    );
+    assert_eq!(
+        fs::read_to_string(evidence.join("vex-input-1.json")).expect("copy"),
+        vex
+    );
+    let verified = ward_in(dir.path(), &["bundle", "verify", "evidence"]);
+    assert_eq!(verified.status.code(), Some(0), "{verified:?}");
+    let stdout = String::from_utf8_lossy(&verified.stdout);
+    assert!(stdout.contains("Not included: vex.csaf.json"));
+    assert!(stdout.contains("OK (unsigned): 5 file(s)"), "{stdout}");
+
+    let report = ward_in(dir.path(), &["report", "--format", "openvex"]);
+    assert_eq!(report.status.code(), Some(0));
+    assert!(report.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&report.stderr).contains("no findings"));
+}
+
+#[test]
+fn review_and_mcp_report_a_known_finding_that_became_exploited() {
+    use std::{io::Write, process::Stdio};
+
+    let dir = tempdir().expect("tempdir");
+    let scan = |exploited: Value| {
+        let mut finding = json!({"purl": "pkg:npm/demo@1.2.0", "osv_id": "OSV-1"});
+        if let (Some(finding), Some(extra)) = (finding.as_object_mut(), exploited.as_object()) {
+            finding.extend(extra.clone());
+        }
+        json!({"target": ".", "scanned_at": "2026-01-01T00:00:00Z", "sbom": {}, "matches": [finding]})
+            .to_string()
+    };
+    fs::write(dir.path().join("base.json"), scan(json!({}))).expect("base");
+    fs::write(
+        dir.path().join("head.json"),
+        scan(json!({"in_kev": true, "kev_added_at": "2026-02-03T00:00:00Z"})),
+    )
+    .expect("head");
+    let args = ["review", "head.json", "--baseline", "base.json"];
+    let review = ward_in(
+        dir.path(),
+        &[&args[..], &["--github-output", "metrics"]].concat(),
+    );
+    let markdown = String::from_utf8(review.stdout).expect("md");
+    assert!(markdown.contains("1 newly exploited · 0 new findings"));
+    assert!(markdown.contains("`pkg:npm/demo@1.2.0` | `OSV-1` | CISA KEV | 2026-02-03"));
+    let metrics = fs::read_to_string(dir.path().join("metrics")).expect("metrics");
+    assert!(metrics.contains("newly-exploited=1\nnew-findings=0\n"));
+
+    let mut mcp = Command::new(ward_bin())
+        .current_dir(dir.path())
+        .args(["mcp", "head.json", "--baseline", "base.json"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("mcp");
+    let mut input = mcp.stdin.take().expect("stdin");
+    for (id, params) in [
+        (1, json!({"name": "ward_summary"})),
+        (
+            2,
+            json!({"name": "ward_findings", "arguments": {"view": "newly_exploited"}}),
+        ),
+    ] {
+        writeln!(
+            input,
+            "{}",
+            json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": params})
+        )
+        .expect("request");
+    }
+    drop(input);
+    let output = mcp.wait_with_output().expect("mcp output");
+    let replies: Vec<Value> = String::from_utf8(output.stdout)
+        .expect("utf-8")
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("reply"))
+        .collect();
+    let content = |i: usize| &replies[i]["result"]["structuredContent"];
+    assert_eq!(content(0)["newly_exploited"], 1);
+    assert_eq!(content(0)["changes"], 0);
+    assert_eq!(content(1)["total"], 1);
+    assert_eq!(content(1)["items"][0]["osv_id"], "OSV-1");
+}
+
+#[test]
+fn review_names_the_cve_of_an_advisory_that_became_exploited() {
+    let dir = tempdir().expect("tempdir");
+    let scan = |second: Value| {
+        json!({"target": ".", "scanned_at": "2026-01-01T00:00:00Z", "sbom": {}, "matches": [{
+            "purl": "pkg:deb/debian/x@1", "osv_id": "DSA-1", "cve_id": "CVE-2024-0001",
+            "in_kev": true, "kev_added_at": "2024-02-03T00:00:00Z",
+            "cves": [
+                {"cve_id": "CVE-2024-0001", "in_kev": true, "kev_added_at": "2024-02-03T00:00:00Z"},
+                second
+            ]
+        }]})
+        .to_string()
+    };
+    fs::write(
+        dir.path().join("base.json"),
+        scan(json!({"cve_id": "CVE-2024-0002"})),
+    )
+    .expect("base");
+    fs::write(
+        dir.path().join("head.json"),
+        scan(json!({
+            "cve_id": "CVE-2024-0002", "in_kev": true, "kev_added_at": "2026-03-04T00:00:00Z"
+        })),
+    )
+    .expect("head");
+    let review = ward_in(
+        dir.path(),
+        &["review", "head.json", "--baseline", "base.json"],
+    );
+    let markdown = String::from_utf8(review.stdout).expect("md");
+    assert!(
+        markdown.contains("1 newly exploited · 0 new findings"),
+        "{markdown}"
+    );
+    assert!(markdown.contains("`CVE-2024-0002` | CISA KEV | 2026-03-04"));
+    assert!(!markdown.contains("2024-02-03"));
 }
 
 #[test]
@@ -931,7 +1225,9 @@ fn shared_documents_of_a_workspace_scan_do_not_carry_the_local_path() {
         assert!(!text.contains(&local), "{} leaks {local}", path.display());
         checked += 1;
     }
-    assert!(checked >= 7, "{checked}");
+    // Six bundle files with the manifest, and the SPDX file. A clean scan has no OpenVEX statement.
+    assert!(checked >= 6, "{checked}");
+    assert!(!out.join("openvex.json").exists());
 }
 
 #[test]
@@ -1786,6 +2082,18 @@ fn a_described_package_is_checked_unless_it_has_dependencies() {
     };
     let mut from_npm = spdx(json!([]));
     from_npm["creationInfo"] = json!({"creators": ["Tool: npm/cli-10.9.9"]});
+    // Statements about the list of dependencies itself.
+    let states = |target: &str| {
+        spdx(
+            json!([{"spdxElementId": "SPDXRef-app", "relatedSpdxElement": target,
+            "relationshipType": "DEPENDS_ON"}]),
+        )
+    };
+    let composition = |aggregate: &str| {
+        let mut doc = cyclonedx(json!([]));
+        doc["compositions"] = json!([{"aggregate": aggregate, "dependencies": ["app@1.0.0"]}]);
+        doc
+    };
     let file = home.path().join("sbom.json");
     for (doc, product) in [
         (spdx(edge("SPDXRef-ms")), true),
@@ -1803,6 +2111,11 @@ fn a_described_package_is_checked_unless_it_has_dependencies() {
             true,
         ),
         (from_npm, true),
+        (states("NONE"), true),
+        (states("NOASSERTION"), false),
+        (composition("complete"), true),
+        (composition("incomplete"), true),
+        (composition("unknown"), false),
     ] {
         fs::write(&file, doc.to_string()).expect("write sbom");
         let (code, stdout, stderr) = scan(&home, &file, &["--format", "json"]);
@@ -1972,4 +2285,79 @@ fn an_image_with_unread_rpm_packages_is_never_called_clean() {
             );
         }
     }
+}
+
+#[test]
+fn a_bundle_of_a_signed_sbom_is_intact_without_a_key_of_its_own() {
+    let dir = tempdir().expect("tempdir");
+    let cache = Cache::open(dir.path().join("cache.db")).expect("open cache");
+    cache
+        .save_kev_catalog(&json!({ "vulnerabilities": [{"cveID": "CVE-2020-0001"}] }))
+        .expect("save kev");
+    drop(cache);
+    let sbom = json!({
+        "bomFormat": "CycloneDX", "specVersion": "1.6",
+        "metadata": {"component": {"bom-ref": "app", "type": "application", "name": "app"}},
+        "components": []
+    });
+    let key = "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIAcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcH\n-----END PRIVATE KEY-----\n";
+    let signed =
+        ward_core::sbom::signature::sign_cyclonedx_payload(&sbom.to_string(), key).expect("sign");
+    fs::write(dir.path().join("supplier.cdx.json"), signed).expect("write");
+    fs::write(dir.path().join("key.pem"), key).expect("write");
+    let commit = "0123456789abcdef0123456789abcdef01234567";
+    fs::create_dir_all(dir.path().join(".git/refs/heads")).expect("mkdir");
+    fs::write(dir.path().join(".git/HEAD"), "ref: refs/heads/x/main\n").expect("write");
+    fs::create_dir_all(dir.path().join(".git/refs/heads/x")).expect("mkdir");
+    fs::write(dir.path().join(".git/refs/heads/x/main"), commit).expect("write");
+    let scan = |extra: &[&str]| {
+        let mut args = vec!["scan", "supplier.cdx.json", "--bundle", "evidence"];
+        args.extend(extra);
+        let out = Command::new(ward_bin())
+            .env("WARD_HOME", dir.path())
+            .current_dir(dir.path())
+            .env_remove("WARD_CHECKS_S3")
+            .env_remove("WARD_CHECKS_DIR")
+            // No `git` program.
+            .env("PATH", dir.path())
+            .args(&args)
+            .output()
+            .expect("run ward");
+        assert!(
+            dir.path().join("evidence/manifest.json").exists(),
+            "{out:?}"
+        );
+        out
+    };
+    let verify = || ward_in(dir.path(), &["bundle", "verify", "evidence"]);
+
+    scan(&[]);
+    let intact = verify();
+    assert_eq!(intact.status.code(), Some(0), "{intact:?}");
+    let stdout = String::from_utf8_lossy(&intact.stdout);
+    assert!(stdout.contains("Note: sbom.cdx.json: has the signature of the scanned SBOM"));
+    assert!(stdout.contains("OK (unsigned)"));
+    let kept = ward_in(dir.path(), &["sbom", "verify", "evidence/sbom.cdx.json"]);
+    assert_eq!(kept.status.code(), Some(0), "{kept:?}");
+    // Another version is another document, which the author did not sign.
+    scan(&["--spec-version", "1.7"]);
+    let retargeted = verify();
+    assert_eq!(retargeted.status.code(), Some(0), "{retargeted:?}");
+
+    scan(&["--sign-key", "key.pem"]);
+    assert_eq!(verify().status.code(), Some(0));
+    fs::remove_file(dir.path().join("evidence/manifest.json.sig")).expect("remove");
+    assert_eq!(verify().status.code(), Some(1));
+
+    let saved = scan(&["--save-check"]);
+    let history = fs::read_dir(dir.path().join(".ward/checks/history"));
+    let check = history
+        .unwrap_or_else(|_| panic!("{saved:?}"))
+        .next()
+        .expect("check")
+        .expect("entry");
+    let check: Value =
+        serde_json::from_slice(&fs::read(check.path()).expect("read")).expect("json");
+    assert_eq!(check["ward_check"]["commit"], commit);
+    assert_eq!(check["ward_check"]["ref"], "x/main");
 }

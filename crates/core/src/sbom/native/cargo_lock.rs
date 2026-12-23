@@ -1,15 +1,16 @@
 //! Pure-Rust parser for `Cargo.lock` with SHA-256 checksums and dependency graph extraction.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::models::Component;
-use crate::sbom::native::LockfileParser;
+use crate::models::{Completeness, Component};
+use crate::sbom::cyclonedx::component_ref;
 use crate::sbom::native::util::{
-    VCS_URL_PROP, make_library_component, make_skipped_component, normalize_vcs_url,
-    parse_author_entity, public_vcs_url, push_unique,
+    VCS_URL_PROP, make_library_component, make_skipped_component, mark_private_registry,
+    normalize_vcs_url, parse_author_entity, public_vcs_url, push_unique, toml_array_depth,
 };
+use crate::sbom::native::{LockfileParser, ParsedLockfile, Roots};
 
 /// Parses Rust `Cargo.lock` files into normalized Cargo components with dependencies and checksums.
 #[derive(Debug, Default, Clone, Copy)]
@@ -58,9 +59,14 @@ impl LockfileParser for CargoLockParser {
     }
 
     fn parse(&self, content: &str) -> Vec<Component> {
+        self.parse_graph(content, None).components
+    }
+
+    fn parse_graph(&self, content: &str, _manifest: Option<&str>) -> ParsedLockfile {
         let mut raw_pkgs: Vec<RawCargoPkg> = Vec::new();
         let mut in_package = false;
-        let mut in_deps = false;
+        // Open brackets of the `dependencies` array.
+        let mut deps_depth = 0;
         let mut name: Option<String> = None;
         let mut version: Option<String> = None;
         let mut source: Option<String> = None;
@@ -102,7 +108,7 @@ impl LockfileParser for CargoLockParser {
                     &mut raw_deps,
                 );
                 in_package = true;
-                in_deps = false;
+                deps_depth = 0;
                 continue;
             }
             if line.starts_with('[') && line != "[[package]]" {
@@ -115,17 +121,15 @@ impl LockfileParser for CargoLockParser {
                     &mut raw_deps,
                 );
                 in_package = false;
-                in_deps = false;
+                deps_depth = 0;
                 continue;
             }
             if !in_package {
                 continue;
             }
-            if in_deps {
+            if deps_depth > 0 {
                 parse_dep_strings(line, &mut raw_deps);
-                if line.contains(']') {
-                    in_deps = false;
-                }
+                deps_depth = toml_array_depth(line, deps_depth);
                 continue;
             }
             if line.starts_with("name") {
@@ -138,9 +142,7 @@ impl LockfileParser for CargoLockParser {
                 checksum = parse_toml_string_value(line);
             } else if line.starts_with("dependencies") && line.contains('[') {
                 parse_dep_strings(line, &mut raw_deps);
-                if !line.contains(']') {
-                    in_deps = true;
-                }
+                deps_depth = toml_array_depth(line, 0);
             }
         }
         flush(
@@ -157,30 +159,67 @@ impl LockfileParser for CargoLockParser {
         for (idx, pkg) in raw_pkgs.iter().enumerate() {
             by_name.entry(pkg.name.as_str()).or_default().push(idx);
         }
-        let refs: Vec<Option<String>> = components.iter().map(|c| c.bom_ref.clone()).collect();
+        let refs: Vec<String> = components.iter().map(component_ref).collect();
 
-        for (pkg, comp) in raw_pkgs.iter().zip(&mut components) {
+        let mut incomplete = BTreeSet::new();
+        for ((pkg, comp), id) in raw_pkgs.iter().zip(&mut components).zip(&refs) {
             for dep in &pkg.raw_deps {
                 // `name`, `name version` or `name version (source)`: as much as is unambiguous.
                 let mut parts = dep.split_whitespace();
-                let Some(candidates) = parts.next().and_then(|n| by_name.get(n)) else {
-                    continue;
-                };
+                let candidates = parts.next().and_then(|n| by_name.get(n));
                 let version = parts.next();
                 let source = parts
                     .next()
                     .map(|s| s.trim_start_matches('(').trim_end_matches(')'));
-                let target = candidates.iter().find(|&&idx| {
+                let target = candidates.into_iter().flatten().find(|&&idx| {
                     version.is_none_or(|v| raw_pkgs[idx].version == v)
                         && source.is_none_or(|s| raw_pkgs[idx].source.as_deref() == Some(s))
                 });
-                if let Some(id) = target.and_then(|&idx| refs[idx].clone()) {
-                    push_unique(&mut comp.dependencies, id);
+                match target {
+                    Some(&idx) => push_unique(&mut comp.dependencies, refs[idx].clone()),
+                    None => {
+                        incomplete.insert(id.clone());
+                    }
                 }
             }
         }
-        components
+
+        // The workspace members and path dependencies are the project itself, so what they depend
+        // on is a direct dependency.
+        let mut roots = Roots::default();
+        let mut has_members = false;
+        for ((pkg, comp), id) in raw_pkgs.iter().zip(&components).zip(&refs) {
+            if is_local(pkg) {
+                has_members = true;
+                roots.add(Some(id));
+                for dep in &comp.dependencies {
+                    roots.add(Some(dep));
+                }
+                if incomplete.contains(id) {
+                    roots.add(None);
+                }
+            }
+        }
+        ParsedLockfile::new(
+            components,
+            Completeness::Complete,
+            incomplete,
+            has_members.then_some(roots),
+        )
     }
+}
+
+/// Cargo writes neither a source nor a checksum for workspace members and path dependencies.
+fn is_local(pkg: &RawCargoPkg) -> bool {
+    pkg.source.is_none() && pkg.checksum.is_none()
+}
+
+/// Whether `source` is one of the two ways Cargo writes the crates.io index.
+fn is_crates_io(source: &str) -> bool {
+    matches!(
+        source,
+        "registry+https://github.com/rust-lang/crates.io-index" | "sparse+https://index.crates.io/"
+    )
 }
 
 /// Only packages with a registry `source` are crates.io releases: Cargo writes `git+...` for Git
@@ -196,11 +235,18 @@ fn cargo_component(pkg: &RawCargoPkg) -> Component {
             }
             comp
         }
-        None if pkg.checksum.is_none() => {
+        _ if is_local(pkg) => {
             let reason = "local package, not a crates.io release";
             make_skipped_component("cargo", name, Some(version), reason)
         }
-        _ => make_library_component(name, version, &format!("pkg:cargo/{name}@{version}")),
+        source => {
+            let mut comp =
+                make_library_component(name, version, &format!("pkg:cargo/{name}@{version}"));
+            if source.is_some_and(|s| !is_crates_io(s)) {
+                mark_private_registry(&mut comp);
+            }
+            comp
+        }
     };
     if let Some(checksum) = &pkg.checksum {
         comp.hashes.insert("SHA-256".to_string(), checksum.clone());
@@ -211,6 +257,7 @@ fn cargo_component(pkg: &RawCargoPkg) -> Component {
 #[derive(Debug, Default, Clone)]
 struct CargoManifestMeta {
     name: Option<String>,
+    version: Option<String>,
     license: Option<String>,
     license_workspace: bool,
     authors: Vec<String>,
@@ -255,9 +302,7 @@ fn parse_cargo_manifest_sections(content: &str) -> (CargoManifestMeta, CargoMani
 
         if in_authors_array {
             parse_dep_strings(line, &mut target.authors);
-            if line.contains(']') {
-                in_authors_array = false;
-            }
+            in_authors_array = toml_array_depth(line, 1) > 0;
             continue;
         }
 
@@ -269,6 +314,7 @@ fn parse_cargo_manifest_sections(content: &str) -> (CargoManifestMeta, CargoMani
 
         match key {
             "name" => target.name = parse_toml_quoted(val),
+            "version" => target.version = parse_toml_quoted(val),
             "license" => {
                 if let Some(lic) = parse_toml_quoted(val) {
                     target.license = Some(lic);
@@ -281,9 +327,7 @@ fn parse_cargo_manifest_sections(content: &str) -> (CargoManifestMeta, CargoMani
             "homepage.workspace" if val == "true" => target.homepage_workspace = true,
             "authors" if val.contains('[') => {
                 parse_dep_strings(val, &mut target.authors);
-                if !val.contains(']') {
-                    in_authors_array = true;
-                }
+                in_authors_array = toml_array_depth(val, 0) > 0;
             }
             "authors.workspace" if val == "true" => target.authors_workspace = true,
             _ => {}
@@ -315,7 +359,7 @@ fn apply_manifest_meta(comp: &mut Component, meta: &CargoManifestMeta) {
 fn collect_local_cargo_manifests(
     dir: &Path,
     ws_defaults: &CargoManifestMeta,
-    out: &mut HashMap<String, CargoManifestMeta>,
+    out: &mut HashMap<String, Vec<CargoManifestMeta>>,
 ) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
@@ -353,7 +397,7 @@ fn collect_local_cargo_manifests(
                 pkg.homepage = ws_defaults.homepage.clone();
             }
             if let Some(name) = pkg.name.clone() {
-                out.insert(name, pkg);
+                out.entry(name).or_default().push(pkg);
             }
         }
     }
@@ -401,7 +445,7 @@ pub(crate) fn enrich_cargo_components_from_manifests(root: &Path, components: &m
         .map(|text| parse_cargo_manifest_sections(&text).1)
         .unwrap_or_default();
 
-    let mut local_manifests: HashMap<String, CargoManifestMeta> = HashMap::new();
+    let mut local_manifests: HashMap<String, Vec<CargoManifestMeta>> = HashMap::new();
     collect_local_cargo_manifests(base_dir, &ws_defaults, &mut local_manifests);
 
     let registry_dirs = cargo_registry_src_dirs();
@@ -411,7 +455,17 @@ pub(crate) fn enrich_cargo_components_from_manifests(root: &Path, components: &m
             continue;
         }
 
-        if let Some(local_meta) = local_manifests.get(&comp.name) {
+        // A manifest in the project may be of another version than the locked one, for example of
+        // the published release of a workspace member. Without a version of its own, as with
+        // `version.workspace`, it can only describe a local package.
+        let is_registry = comp.purl.is_some();
+        let local_meta = local_manifests.get(&comp.name).and_then(|manifests| {
+            manifests.iter().find(|meta| match &meta.version {
+                Some(version) => comp.version.as_ref() == Some(version),
+                None => !is_registry,
+            })
+        });
+        if let Some(local_meta) = local_meta {
             apply_manifest_meta(comp, local_meta);
         }
 
@@ -442,6 +496,26 @@ pub(crate) fn enrich_cargo_components_from_manifests(root: &Path, components: &m
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_manifest_describes_only_its_own_version() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for (folder, version, license) in [("app", "2.0.0", "MIT"), ("vendor", "1.0.0", "ISC")] {
+            fs::create_dir(dir.path().join(folder)).expect("mkdir");
+            let manifest = format!(
+                "[package]\nname = \"ward-no-such-crate\"\nversion = \"{version}\"\nlicense = \"{license}\"\n"
+            );
+            fs::write(dir.path().join(folder).join("Cargo.toml"), manifest).expect("write");
+        }
+        let registry = |version: &str| {
+            let purl = format!("pkg:cargo/ward-no-such-crate@{version}");
+            make_library_component("ward-no-such-crate", version, &purl)
+        };
+        let mut comps = vec![registry("1.0.0"), registry("2.0.0"), registry("3.0.0")];
+        enrich_cargo_components_from_manifests(dir.path(), &mut comps);
+        let licenses: Vec<String> = comps.iter().map(|c| c.licenses.concat()).collect();
+        assert_eq!(licenses, ["ISC", "MIT", ""]);
+    }
 
     #[test]
     fn local_and_git_packages_get_no_registry_purl_but_keep_their_edges() {

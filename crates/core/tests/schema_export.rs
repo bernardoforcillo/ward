@@ -1,26 +1,37 @@
-//! Writes one fixed, feature-rich scan in every schema-validated format.
+//! Writes one fixed, feature-rich scan and one empty scan in every schema-validated format.
 //!
 //! Set `WARD_SCHEMA_EXPORT_DIR` to a directory to export the files; `scripts/validate-schemas.py`
-//! then validates them against the official CycloneDX, SPDX 3.0.1 and CSAF 2.0 JSON schemas (CI
-//! runs it). Without the variable the test still checks that every format serializes.
+//! then validates them against the official CycloneDX, SPDX 2.3, SPDX 3.0.1, CSAF 2.0 and
+//! OpenVEX JSON schemas (CI runs it). Without the variable the test still checks that every format serializes.
 
 use std::path::PathBuf;
 
 use serde_json::json;
 use ward_core::models::{OutputFormat, ScanResult};
-use ward_core::report::format_payload;
+use ward_core::report::{format_payload, requires_findings};
 
 fn fixture() -> ScanResult {
     serde_json::from_value(json!({
         "target": "fixture",
         "scanned_at": "2026-12-01T10:00:00Z",
         "sbom": {
-            "metadata": {},
+            "metadata": {
+                "name": "fixture", "version": "1.0.0",
+                "author": {"name": "Acme", "email": "sbom@acme.example"},
+                "supplier": {"name": "Acme", "url": "https://acme.example"}
+            },
+            "root_dependencies": ["pkg:maven/org.apache.logging.log4j/log4j-core@2.14.1"],
+            "root_completeness": "incomplete",
+            "dependency_completeness": {
+                "pkg:maven/org.apache.logging.log4j/log4j-core@2.14.1": "complete",
+                "pkg:cargo/serde@1.0.0": "complete"
+            },
             "components": [
                 {
                     "type": "library", "name": "log4j-core", "version": "2.14.1",
                     "purl": "pkg:maven/org.apache.logging.log4j/log4j-core@2.14.1",
                     "supplier": {"name": "Apache", "url": "https://logging.apache.org"},
+                    "dependencies": ["pkg:cargo/serde@1.0.0"],
                     "licenses": ["Apache-2.0"],
                     "hashes": {"SHA-256": "a".repeat(64), "SHA-512": "b".repeat(128)}
                 },
@@ -45,7 +56,8 @@ fn fixture() -> ScanResult {
                 "severity": "CRITICAL", "cvss_v3": 10.0, "cvss_v4": 9.3, "epss": 0.97,
                 "in_kev": true, "kev_due_date": "2021-12-24T00:00:00Z",
                 "aliases": ["CVE-2021-44228"], "status": "open",
-                "summary": "Remote code execution in Log4j"
+                "summary": "Remote code execution in Log4j",
+                "fixed_versions": ["2.15.0"]
             },
             {
                 "purl": "pkg:cargo/serde@1.0.0", "osv_id": "RUSTSEC-2099-0001",
@@ -56,28 +68,50 @@ fn fixture() -> ScanResult {
     .expect("fixture parses")
 }
 
+const OUTPUTS: [(OutputFormat, &str); 6] = [
+    (OutputFormat::Cyclonedx, "sbom.cdx.json"),
+    (OutputFormat::Spdx, "sbom.spdx.json"),
+    (OutputFormat::Spdx3, "sbom.spdx3.json"),
+    (OutputFormat::Vex, "vex.cdx.json"),
+    (OutputFormat::CsafVex, "vex.csaf.json"),
+    (OutputFormat::Openvex, "vex.openvex.json"),
+];
+
+fn export(result: &ScanResult, format: OutputFormat, name: &str) {
+    let payload = format_payload(result, format).expect("serializes");
+    let mut doc: serde_json::Value = serde_json::from_str(&payload).expect("valid JSON");
+    let Some(dir) = std::env::var_os("WARD_SCHEMA_EXPORT_DIR").map(PathBuf::from) else {
+        return;
+    };
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(name), &payload).unwrap();
+    if matches!(format, OutputFormat::Cyclonedx | OutputFormat::Vex) {
+        doc["specVersion"] = json!("1.7");
+        let v17 = name.replace(".cdx.", ".cdx17.");
+        std::fs::write(dir.join(v17), serde_json::to_string_pretty(&doc).unwrap()).unwrap();
+    }
+}
+
 #[test]
 fn every_format_serializes_and_optionally_exports() {
-    let result = fixture();
-    let dir = std::env::var_os("WARD_SCHEMA_EXPORT_DIR").map(PathBuf::from);
-    let outputs = [
-        (OutputFormat::Cyclonedx, "sbom.cdx.json"),
-        (OutputFormat::Spdx3, "sbom.spdx3.json"),
-        (OutputFormat::Vex, "vex.cdx.json"),
-        (OutputFormat::CsafVex, "vex.csaf.json"),
-    ];
-    for (format, name) in outputs {
-        let payload = format_payload(&result, format).expect("serializes");
-        serde_json::from_str::<serde_json::Value>(&payload).expect("valid JSON");
-        if let Some(dir) = &dir {
-            std::fs::create_dir_all(dir).unwrap();
-            std::fs::write(dir.join(name), &payload).unwrap();
-            if matches!(format, OutputFormat::Cyclonedx | OutputFormat::Vex) {
-                let mut doc: serde_json::Value = serde_json::from_str(&payload).unwrap();
-                doc["specVersion"] = json!("1.7");
-                let v17 = name.replace(".cdx.", ".cdx17.");
-                std::fs::write(dir.join(v17), serde_json::to_string_pretty(&doc).unwrap()).unwrap();
-            }
+    for (format, name) in OUTPUTS {
+        export(&fixture(), format, name);
+    }
+}
+
+#[test]
+fn an_empty_scan_exports_only_documents_that_can_be_valid() {
+    let empty: ScanResult = serde_json::from_value(json!({
+        "target": "empty", "scanned_at": "2026-12-01T10:00:00Z", "sbom": {"metadata": {}}
+    }))
+    .expect("fixture parses");
+    for (format, name) in OUTPUTS {
+        if requires_findings(format) {
+            // Their schemas require at least one vulnerability statement.
+            let error = format_payload(&empty, format).expect_err(name);
+            assert!(error.to_string().contains("no findings"), "{error}");
+        } else {
+            export(&empty, format, &format!("empty-{name}"));
         }
     }
 }

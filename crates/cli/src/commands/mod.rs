@@ -1,5 +1,6 @@
 //! Subcommand handlers and shared CLI helpers.
 
+pub mod bundle;
 pub mod checks;
 pub mod doctor;
 pub mod lint;
@@ -49,6 +50,27 @@ pub fn is_detached_signable(format: ward_core::models::OutputFormat) -> bool {
     matches!(format, OutputFormat::Openvex | OutputFormat::CsafVex)
 }
 
+/// Say why no `format` document is written for a scan without findings. The text also names what
+/// was not checked, so it does not pass for a clean result.
+pub fn no_findings_message(
+    format: ward_core::models::OutputFormat,
+    components: usize,
+    unverified: usize,
+    unread: usize,
+) -> String {
+    let mut text = "no findings".to_string();
+    if unverified > 0 {
+        text.push_str(&format!(", {unverified} component(s) unverified"));
+    }
+    if unread > 0 {
+        text.push_str(&format!(", {unread} input(s) not read"));
+    }
+    if components == 0 {
+        text.push_str(", no components checked");
+    }
+    format!("{text}: there is no {} statement to write", format.as_str())
+}
+
 /// Write `<path>.sig` for the file just written at `path`.
 pub fn write_detached_signature(
     path: &std::path::Path,
@@ -77,7 +99,15 @@ pub fn apply_cdx_version(
     }
     let mut doc: serde_json::Value =
         serde_json::from_str(&payload).map_err(|e| format!("cannot retarget version: {e}"))?;
-    doc["specVersion"] = serde_json::json!(version.as_str());
+    let target = serde_json::json!(version.as_str());
+    if doc["specVersion"] == target {
+        return Ok(payload);
+    }
+    doc["specVersion"] = target;
+    // The author of a scanned SBOM signed the other version.
+    if let Some(doc) = doc.as_object_mut() {
+        doc.remove("signature");
+    }
     serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())
 }
 

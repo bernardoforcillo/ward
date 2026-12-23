@@ -5,6 +5,9 @@
     "hashes": {},
     "licenses": [],
     "name": "from-git",
+    "properties": {
+      "yarn:checksum": "10/aaaa"
+    },
     "purl": null,
     "skipped_reason": "installed from Git or a URL, not the npm registry",
     "type": "library",
@@ -16,6 +19,9 @@
     "hashes": {},
     "licenses": [],
     "name": "lodash",
+    "properties": {
+      "yarn:checksum": "10/bbbb"
+    },
     "purl": "pkg:npm/lodash@4.17.20",
     "skipped_reason": null,
     "type": "library",
@@ -27,6 +33,9 @@
     "hashes": {},
     "licenses": [],
     "name": "typescript",
+    "properties": {
+      "yarn:checksum": "10/cccc"
+    },
     "purl": "pkg:npm/typescript@5.4.5",
     "skipped_reason": null,
     "type": "library",
@@ -38,6 +47,9 @@
     "hashes": {},
     "licenses": [],
     "name": "typescript",
+    "properties": {
+      "yarn:checksum": "10/dddd"
+    },
     "purl": "pkg:npm/typescript@5.4.5",
     "skipped_reason": null,
     "type": "library",

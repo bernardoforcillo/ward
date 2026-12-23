@@ -4,18 +4,34 @@
 //! same facts as the SPDX 2.3 export: packages with PURL, hashes, supplier and declared
 //! licenses, plus `dependsOn` relationships built from the dependency graph.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use jiff::Timestamp;
 use serde_json::{Value, json};
 
-use crate::models::{Component, SbomDocument};
+use crate::models::{Completeness, Component, SbomDocument, SbomEntity};
 use crate::sbom::cyclonedx::{
-    component_ref, effective_root_dependencies, infer_component_supplier, is_unknown_license,
-    is_valid_hash, spdx_license_expression,
+    BSI_INFERRED_PROP, archive_url, bsi_properties, component_ref, is_left_out, is_unknown_license,
+    is_valid_hash, spdx_license_expression, stated_completeness, stated_root_completeness,
+    valid_hash, written_completeness,
 };
+use crate::sbom::native::util::FILENAME_PROP;
 
 const CONTEXT: &str = "https://spdx.org/rdf/3.0.1/spdx-context.jsonld";
+/// SPDX's own elements for "there are none" and "not known".
+pub(crate) const NONE_ELEMENT: &str = "https://spdx.org/rdf/3.0.1/terms/Core/NoneElement";
+pub(crate) const NO_ASSERTION_ELEMENT: &str =
+    "https://spdx.org/rdf/3.0.1/terms/Core/NoAssertionElement";
+/// Comment on the product's list when the converted SBOM does not say whether it is complete. Files
+/// of older versions lack it, and their list may be guessed.
+pub(crate) const UNSTATED_COMMENT: &str =
+    "The source SBOM does not state whether this list is complete.";
+/// What BSI TR-03183-2 wants said about `software_additionalPurpose`.
+const PURPOSE_COMMENT: &str =
+    "software_additionalPurpose field is used to indicate the properties of BSI TR-03183-2";
+/// Starts the list of the values in a `software_File` that Ward derived.
+pub(crate) const INFERRED_COMMENT: &str =
+    "Derived by Ward from the package type or name, not read from the file: ";
 const CREATION_INFO: &str = "_:creationinfo";
 
 fn hash_algorithm(alg: &str) -> Option<&'static str> {
@@ -40,6 +56,26 @@ fn primary_purpose(component_type: &str) -> &'static str {
         "device" => "device",
         _ => "library",
     }
+}
+
+/// Target list and `completeness` of a `dependsOn` relationship with the known targets `to`, or
+/// `None` when the document says nothing at all.
+fn dependency_statement(
+    mut to: Vec<String>,
+    completeness: Option<Completeness>,
+) -> Option<(Vec<String>, Option<&'static str>)> {
+    if to.is_empty() {
+        to.push(match completeness? {
+            Completeness::Complete => NONE_ELEMENT.to_string(),
+            _ => NO_ASSERTION_ELEMENT.to_string(),
+        });
+    }
+    let completeness = completeness.map(|c| match c {
+        Completeness::Complete => "complete",
+        Completeness::Incomplete => "incomplete",
+        Completeness::Unknown => "noAssertion",
+    });
+    Some((to, completeness))
 }
 
 /// Convert a normalized [`SbomDocument`] into an SPDX 3.0.1 JSON-LD document.
@@ -68,8 +104,14 @@ pub fn serialize_spdx3(document: &SbomDocument) -> Value {
     })];
     let mut agent_ids: HashMap<String, String> = HashMap::new();
     let mut next_agent = 1usize;
-    let mut organization = |name: &str, email: Option<&str>, agents: &mut Vec<Value>| {
-        let key = format!("{name}|{}", email.unwrap_or(""));
+    let mut organization = |entity: &SbomEntity, agents: &mut Vec<Value>| {
+        let text = |value: &Option<String>| value.clone().unwrap_or_default();
+        let key = format!(
+            "{}|{}|{}",
+            entity.name,
+            text(&entity.email),
+            text(&entity.url)
+        );
         if let Some(existing) = agent_ids.get(&key) {
             return existing.clone();
         }
@@ -79,21 +121,27 @@ pub fn serialize_spdx3(document: &SbomDocument) -> Value {
             "type": "Organization",
             "spdxId": agent_id,
             "creationInfo": CREATION_INFO,
-            "name": name,
+            "name": entity.name,
         });
-        if let Some(email) = email {
-            org["externalIdentifier"] = json!([{
-                "type": "ExternalIdentifier",
-                "externalIdentifierType": "email",
-                "identifier": email,
-            }]);
+        let identifiers: Vec<Value> = [("email", &entity.email), ("urlScheme", &entity.url)]
+            .iter()
+            .filter_map(|(kind, value)| {
+                Some(json!({
+                    "type": "ExternalIdentifier",
+                    "externalIdentifierType": kind,
+                    "identifier": value.as_ref()?,
+                }))
+            })
+            .collect();
+        if !identifiers.is_empty() {
+            org["externalIdentifier"] = Value::Array(identifiers);
         }
         agents.push(org);
         agent_ids.insert(key, agent_id.clone());
         agent_id
     };
     if let Some(author) = &document.metadata.author {
-        let author_id = organization(&author.name, author.email.as_deref(), &mut agents);
+        let author_id = organization(author, &mut agents);
         created_by.insert(0, author_id);
     }
 
@@ -112,7 +160,8 @@ pub fn serialize_spdx3(document: &SbomDocument) -> Value {
         root["software_packageVersion"] = json!(version);
     }
     if let Some(supplier) = &document.metadata.supplier {
-        let supplier_id = organization(&supplier.name, supplier.email.as_deref(), &mut agents);
+        let supplier_id = organization(supplier, &mut agents);
+        root["originatedBy"] = json!([supplier_id]);
         root["suppliedBy"] = json!(supplier_id);
     }
     packages.push(root);
@@ -120,6 +169,7 @@ pub fn serialize_spdx3(document: &SbomDocument) -> Value {
     let mut ref_to_id: HashMap<String, String> = HashMap::new();
     let mut license_ids: BTreeMap<String, String> = BTreeMap::new();
     let mut license_elements: Vec<Value> = Vec::new();
+    let mut files: Vec<Value> = Vec::new();
     let mut relationships: Vec<Value> = Vec::new();
     let mut rel_n = 0usize;
     let mut next_rel = || {
@@ -174,41 +224,72 @@ pub fn serialize_spdx3(document: &SbomDocument) -> Value {
             ));
         }
         packages.push(package);
-    }
-
-    // Dependency graph, one `dependsOn` relationship per source element.
-    let targets = |refs: &[String]| -> Vec<String> {
-        let mut seen = HashSet::new();
-        refs.iter()
-            .filter_map(|d| ref_to_id.get(d))
-            .filter(|id| seen.insert(*id))
-            .cloned()
-            .collect()
-    };
-    let root_deps = targets(&effective_root_dependencies(document));
-    if !root_deps.is_empty() {
-        relationships.push(json!({
-            "type": "Relationship",
-            "spdxId": id("relationship", next_rel()),
-            "creationInfo": CREATION_INFO,
-            "from": root_id,
-            "relationshipType": "dependsOn",
-            "to": root_deps,
-        }));
-    }
-    for (idx, component) in document.components.iter().enumerate() {
-        let from = id("package", idx + 1);
-        let to = targets(&component.dependencies);
-        if !to.is_empty() {
+        if let Some(file) = file_value(document, component, &id("file", idx + 1)) {
             relationships.push(json!({
                 "type": "Relationship",
                 "spdxId": id("relationship", next_rel()),
                 "creationInfo": CREATION_INFO,
-                "from": from,
-                "relationshipType": "dependsOn",
-                "to": to,
+                "from": pkg_id,
+                "relationshipType": "hasDistributionArtifact",
+                "to": [file["spdxId"]],
             }));
+            files.push(file);
         }
+    }
+
+    // Dependency graph, one `dependsOn` relationship per source element.
+    let targets = |refs: &[String], stated: Option<Completeness>| {
+        let mut seen = HashSet::new();
+        let known = refs.iter().filter_map(|d| ref_to_id.get(d));
+        let unique = known.filter(|id| seen.insert(*id));
+        let known = unique.cloned().collect::<Vec<String>>();
+        let is_known = |d: &str| ref_to_id.contains_key(d);
+        (
+            known,
+            written_completeness(document, refs, stated, is_known),
+        )
+    };
+    let mut root = (
+        root_id.clone(),
+        targets(
+            &document.root_dependencies,
+            stated_root_completeness(document),
+        ),
+    );
+    // A dependency of the product that the source names but does not list must not get lost: the
+    // edge leads nowhere here, too.
+    let missing: BTreeSet<&String> = document
+        .root_dependencies
+        .iter()
+        .filter(|d| !ref_to_id.contains_key(*d) && !is_left_out(document, d))
+        .collect();
+    root.1
+        .0
+        .extend((1..=missing.len()).map(|n| id("missing", n)));
+    let own = document.components.iter().enumerate().map(|(idx, c)| {
+        (
+            id("package", idx + 1),
+            targets(&c.dependencies, stated_completeness(document, c)),
+        )
+    });
+    for (from, (to, completeness)) in std::iter::once(root).chain(own) {
+        let Some((to, completeness)) = dependency_statement(to, completeness) else {
+            continue;
+        };
+        let mut relationship = json!({
+            "type": "Relationship",
+            "spdxId": id("relationship", next_rel()),
+            "creationInfo": CREATION_INFO,
+            "from": from,
+            "relationshipType": "dependsOn",
+            "to": to,
+        });
+        if let Some(completeness) = completeness {
+            relationship["completeness"] = json!(completeness);
+        } else if relationship["from"] == json!(root_id) {
+            relationship["comment"] = json!(UNSTATED_COMMENT);
+        }
+        relationships.push(relationship);
     }
 
     // Data license of the SBOM document itself.
@@ -240,6 +321,7 @@ pub fn serialize_spdx3(document: &SbomDocument) -> Value {
     all_elements.extend(
         license_elements
             .iter()
+            .chain(&files)
             .filter_map(|l| l["spdxId"].as_str().map(ToString::to_string)),
     );
     all_elements.extend(
@@ -259,6 +341,7 @@ pub fn serialize_spdx3(document: &SbomDocument) -> Value {
         "element": all_elements,
     }));
     graph.extend(packages);
+    graph.extend(files);
     graph.extend(license_elements);
     graph.extend(relationships);
 
@@ -268,7 +351,7 @@ pub fn serialize_spdx3(document: &SbomDocument) -> Value {
 fn package_value(
     component: &Component,
     pkg_id: &str,
-    organization: &mut impl FnMut(&str, Option<&str>, &mut Vec<Value>) -> String,
+    organization: &mut impl FnMut(&SbomEntity, &mut Vec<Value>) -> String,
     agents: &mut Vec<Value>,
 ) -> Value {
     let mut pkg = json!({
@@ -296,10 +379,69 @@ fn package_value(
     if !hashes.is_empty() {
         pkg["verifiedUsing"] = Value::Array(hashes);
     }
-    let supplier = infer_component_supplier(component);
-    let supplier_id = organization(&supplier.name, supplier.email.as_deref(), agents);
-    pkg["suppliedBy"] = json!(supplier_id);
+    if let Some(url) = archive_url(component) {
+        pkg["software_downloadLocation"] = json!(url);
+    }
+    if let Some(supplier) = &component.supplier {
+        // Ward reads it from the author metadata of the package, so it is the creator too.
+        let supplier_id = organization(supplier, agents);
+        pkg["originatedBy"] = json!([supplier_id]);
+        pkg["suppliedBy"] = json!(supplier_id);
+    }
     pkg
+}
+
+/// The deployable file of `component`, where BSI TR-03183-2 maps its name, SHA-512 and the
+/// executable, archive and structured properties. `None` without a file name, because SPDX 3.0.1
+/// requires one.
+fn file_value(document: &SbomDocument, component: &Component, file_id: &str) -> Option<Value> {
+    let props = bsi_properties(document, component);
+    let filename = props.get(FILENAME_PROP).filter(|n| !n.trim().is_empty())?;
+    let value = |name: &str| props.get(&format!("bsi:component:{name}"));
+    let is = |name: &str, yes: &str| value(name).map(|v| v == yes);
+    let (executable, archive, structured) = (
+        is("executable", "executable"),
+        is("archive", "archive"),
+        is("structured", "structured"),
+    );
+    let mut purposes = Vec::new();
+    if executable == Some(true) {
+        purposes.push("executable");
+    }
+    if archive == Some(true) {
+        purposes.push("archive");
+    }
+    // With one of these two, leaving out the ones above says that the file is not that.
+    if let (Some(_), Some(_), Some(structured)) = (executable, archive, structured) {
+        purposes.push(if structured { "container" } else { "firmware" });
+    }
+    let mut file = json!({
+        "type": "software_File",
+        "spdxId": file_id,
+        "creationInfo": CREATION_INFO,
+        "name": filename,
+    });
+    let mut comments = Vec::new();
+    if !purposes.is_empty() {
+        file["software_additionalPurpose"] = json!(purposes);
+        comments.push(PURPOSE_COMMENT.to_string());
+    }
+    if let Some(inferred) = props.get(BSI_INFERRED_PROP) {
+        comments.push(format!("{INFERRED_COMMENT}{inferred}"));
+    }
+    if !comments.is_empty() {
+        file["comment"] = json!(comments.join("\n"));
+    }
+    // NuGet records the hash of the package content without its signature, not of the file.
+    let is_nuget = component
+        .purl
+        .as_deref()
+        .is_some_and(|p| p.starts_with("pkg:nuget/"));
+    if let Some(sha512) = valid_hash(component, "SHA-512").filter(|_| !is_nuget) {
+        file["verifiedUsing"] =
+            json!([{ "type": "Hash", "algorithm": "sha512", "hashValue": sha512 }]);
+    }
+    Some(file)
 }
 
 #[cfg(test)]
@@ -330,6 +472,10 @@ mod tests {
             component("a", "1.0.0", &["pkg:cargo/b@1.0.0"]),
             component("b", "1.0.0", &[]),
         ];
+        doc.root_dependencies = vec!["pkg:cargo/a@1.0.0".into()];
+        doc.root_completeness = Some(Completeness::Complete);
+        doc.dependency_completeness
+            .insert("pkg:cargo/a@1.0.0".into(), Completeness::Complete);
         let out = serialize_spdx3(&doc);
         assert_eq!(out["@context"], CONTEXT);
         let graph = out["@graph"].as_array().expect("graph");
@@ -343,7 +489,12 @@ mod tests {
             .iter()
             .filter(|e| e["relationshipType"] == "dependsOn")
             .collect();
-        assert_eq!(depends.len(), 2); // root -> a, a -> b
+        // root -> a, a -> b, and b, whose dependencies nobody stated.
+        assert_eq!(depends.len(), 3);
+        assert_eq!(depends[0]["completeness"], "complete");
+        assert_eq!(depends[1]["completeness"], "complete");
+        assert_eq!(depends[2]["completeness"], "noAssertion");
+        assert_eq!(depends[2]["to"], json!([NO_ASSERTION_ELEMENT]));
         let a = graph
             .iter()
             .find(|e| e["name"] == "a" && e["type"] == "software_Package")

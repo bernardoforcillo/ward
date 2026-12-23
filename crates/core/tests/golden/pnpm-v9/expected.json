@@ -2,7 +2,9 @@
   {
     "bom_ref": "pkg:npm/@types/node@20.11.5",
     "dependencies": [],
-    "hashes": {},
+    "hashes": {
+      "SHA-512": "041041"
+    },
     "licenses": [],
     "name": "@types/node",
     "purl": "pkg:npm/@types/node@20.11.5",
@@ -13,7 +15,9 @@
   {
     "bom_ref": "pkg:npm/accepts@1.3.8",
     "dependencies": [],
-    "hashes": {},
+    "hashes": {
+      "SHA-512": "3d802d8536b69b654ac6ebd20f70cf0bf1b2f94fac380d4b02e4fc9a4991bafc3e34009269e5c443e34771517bace365eaa71ac55dd4b9e9b06b093eefe4892f"
+    },
     "licenses": [],
     "name": "accepts",
     "purl": "pkg:npm/accepts@1.3.8",
@@ -23,8 +27,12 @@
   },
   {
     "bom_ref": "pkg:npm/express@4.18.2",
-    "dependencies": [],
-    "hashes": {},
+    "dependencies": [
+      "pkg:npm/accepts@1.3.8"
+    ],
+    "hashes": {
+      "SHA-512": "e7f3ec2fa8863dd7d0fe528cd54ba27a5620bf7054a097f3d5a53053dbc767e27b832bf07505c510120421ac5e19fd0621cade013372044c6d6a58ac3db496776a00"
+    },
     "licenses": [],
     "name": "express",
     "purl": "pkg:npm/express@4.18.2",

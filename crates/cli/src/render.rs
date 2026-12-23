@@ -4,7 +4,7 @@ use std::env;
 use std::io::{self, IsTerminal, Write};
 
 use ward_core::models::{ScanResult, UnreadInput, VulnMatch};
-use ward_core::report::DISCLAIMER;
+use ward_core::report::{DISCLAIMER, fixed_in};
 use ward_core::sanitize::terminal;
 use ward_core::workspace::WorkspaceScanResult;
 
@@ -181,6 +181,12 @@ fn write_finding_card(
     if let Some(exp) = exploited_tag(m) {
         meta_tags.push(red_bold(&format!("[{exp}]"), color));
     }
+    let fix = format!("[{}]", terminal(&fixed_in(m)));
+    meta_tags.push(if m.fixed_versions.is_empty() {
+        dim(&fix, color)
+    } else {
+        green(&fix, color)
+    });
 
     let target_label = match (project_prefix, ver.is_empty()) {
         (Some(proj), false) => format!(

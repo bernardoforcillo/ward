@@ -44,6 +44,9 @@ pub fn run(args: LintArgs) -> ExitCode {
         for failure in &report.failures {
             println!("           - {failure}");
         }
+        for note in &report.notes {
+            println!("           note: {note}");
+        }
         failed |= !report.failures.is_empty();
     }
 

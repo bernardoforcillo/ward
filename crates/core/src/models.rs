@@ -467,6 +467,30 @@ impl UnreadInput {
     }
 }
 
+/// How completely the direct dependencies of a component are known.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Completeness {
+    /// The source does not record them, or does not say whether the list is complete.
+    #[default]
+    Unknown,
+    /// Some are missing from the list.
+    Incomplete,
+    /// The source lists all of them.
+    Complete,
+}
+
+impl Completeness {
+    /// Combine what two sources say about the same component: one that knows nothing changes
+    /// nothing, otherwise the weaker statement holds.
+    pub fn merge(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Unknown, known) | (known, Self::Unknown) => known,
+            (a, b) => a.min(b),
+        }
+    }
+}
+
 /// Normalized CycloneDX SBOM document.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SbomDocument {
@@ -491,6 +515,22 @@ pub struct SbomDocument {
     /// Direct first-level dependency refs of the root application component.
     #[serde(default)]
     pub root_dependencies: Vec<String>,
+    /// Whether [`Self::root_dependencies`] lists every direct dependency. `None` when an SBOM read
+    /// from a file does not say; reports of older versions have none either.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_completeness: Option<Completeness>,
+    /// Completeness of [`Component::dependencies`] by component ref. A component Ward scanned
+    /// itself and that has no entry is [`Completeness::Unknown`].
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub dependency_completeness: std::collections::BTreeMap<String, Completeness>,
+    /// Refs of what an SBOM file lists besides its components and that can be depended on too:
+    /// CycloneDX services, SPDX 3 AI and dataset packages.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub other_refs: std::collections::BTreeSet<String>,
+    /// Refs of the files and snippets in an SPDX file. A package may depend on them, but they do
+    /// not show which packages it needs.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub file_refs: std::collections::BTreeSet<String>,
     /// File declaring each component (by PURL), relative to the scanned directory.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub sources: std::collections::BTreeMap<String, String>,
@@ -535,6 +575,10 @@ impl Default for SbomDocument {
             metadata: SbomMetadata::default(),
             components: Vec::new(),
             root_dependencies: Vec::new(),
+            root_completeness: None,
+            dependency_completeness: std::collections::BTreeMap::new(),
+            other_refs: std::collections::BTreeSet::new(),
+            file_refs: std::collections::BTreeSet::new(),
             sources: std::collections::BTreeMap::new(),
             unread_inputs: Vec::new(),
             unread_rpm_databases: Vec::new(),

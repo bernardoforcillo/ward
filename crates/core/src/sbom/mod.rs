@@ -9,7 +9,9 @@ pub mod spdx;
 pub mod spdx3;
 pub mod spdx_parse;
 
-pub use compliance::{Check, Profile, ProfileReport, compliance_warnings, profile_reports};
+pub use compliance::{
+    Check, Outcome, Profile, ProfileReport, compliance_warnings, profile_reports,
+};
 pub use cyclonedx::{
     bsi_compliance_warnings, load_cyclonedx_file, normalize_component, parse_cyclonedx,
     serialize_cyclonedx,

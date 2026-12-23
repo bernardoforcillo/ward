@@ -13,7 +13,9 @@
   {
     "bom_ref": "pkg:npm/@babel/core@7.0.0",
     "dependencies": [],
-    "hashes": {},
+    "hashes": {
+      "SHA-512": "000000"
+    },
     "licenses": [],
     "name": "@babel/core",
     "purl": "pkg:npm/@babel/core@7.0.0",
@@ -23,8 +25,12 @@
   },
   {
     "bom_ref": "pkg:npm/@mui/x@5.0.0",
-    "dependencies": [],
-    "hashes": {},
+    "dependencies": [
+      "pkg:npm/@babel/core@7.0.0"
+    ],
+    "hashes": {
+      "SHA-512": "041041"
+    },
     "licenses": [],
     "name": "@mui/x",
     "purl": "pkg:npm/@mui/x@5.0.0",
@@ -35,7 +41,9 @@
   {
     "bom_ref": "pkg:npm/foo@1.0.0",
     "dependencies": [],
-    "hashes": {},
+    "hashes": {
+      "SHA-512": "082082"
+    },
     "licenses": [],
     "name": "foo",
     "purl": "pkg:npm/foo@1.0.0",
@@ -46,7 +54,9 @@
   {
     "bom_ref": "pkg:npm/next@12.0.0",
     "dependencies": [],
-    "hashes": {},
+    "hashes": {
+      "SHA-512": "0c30c3"
+    },
     "licenses": [],
     "name": "next",
     "purl": "pkg:npm/next@12.0.0",
@@ -57,7 +67,9 @@
   {
     "bom_ref": "pkg:npm/react@17.0.2",
     "dependencies": [],
-    "hashes": {},
+    "hashes": {
+      "SHA-512": "104104"
+    },
     "licenses": [],
     "name": "react",
     "purl": "pkg:npm/react@17.0.2",

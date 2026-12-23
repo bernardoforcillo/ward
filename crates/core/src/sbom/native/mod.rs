@@ -36,7 +36,7 @@ pub mod vcpkg;
 pub mod zephyr;
 pub mod zig;
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -44,7 +44,8 @@ use std::path::{Path, PathBuf};
 use jiff::Timestamp;
 
 use crate::error::{Result, WardError};
-use crate::models::{Component, SbomDocument, SbomMetadata, SbomTool, UnreadInput};
+use crate::models::{Completeness, Component, SbomDocument, SbomMetadata, SbomTool, UnreadInput};
+use crate::sbom::cyclonedx::component_ref;
 use crate::sbom::native::arduino::{ArduinoLibraryParser, ArduinoSketchParser};
 use crate::sbom::native::binaries::{inspect_binary_file, is_executable_magic};
 use crate::sbom::native::cargo_lock::CargoLockParser;
@@ -116,6 +117,103 @@ pub trait LockfileParser: Send + Sync {
 
     /// Parse raw file contents into normalized [`Component`] records.
     fn parse(&self, content: &str) -> Vec<Component>;
+
+    /// Name of the manifest next to the lockfile that tells which packages are direct
+    /// dependencies, when the lockfile itself does not.
+    fn manifest(&self) -> Option<&'static str> {
+        None
+    }
+
+    /// Like [`Self::parse`], and say what the file proves about the dependency graph. `manifest`
+    /// is the content of the file named by [`Self::manifest`], if it exists.
+    fn parse_graph(&self, content: &str, manifest: Option<&str>) -> ParsedLockfile {
+        let _ = manifest;
+        ParsedLockfile {
+            components: self.parse(content),
+            ..ParsedLockfile::default()
+        }
+    }
+}
+
+/// Components of one file and what the file proves about their dependency graph.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ParsedLockfile {
+    /// Components the file lists.
+    pub components: Vec<Component>,
+    /// Refs of the packages the project itself depends on directly.
+    pub root_dependencies: Vec<String>,
+    /// Whether `root_dependencies` lists all of them.
+    pub root_completeness: Completeness,
+    /// Whether the file records every direct dependency of each component.
+    pub completeness: Completeness,
+    /// Refs of components with a recorded dependency that is not among the components.
+    pub incomplete: BTreeSet<String>,
+    /// Project name and version, when the file states them.
+    pub project: Option<(String, Option<String>)>,
+}
+
+/// Direct dependencies of a project, collected while resolving names to components.
+#[derive(Debug, Default)]
+pub(crate) struct Roots {
+    refs: Vec<String>,
+    seen: HashSet<String>,
+    /// A declared dependency is not among the components.
+    missing: bool,
+}
+
+impl Roots {
+    pub(crate) fn add(&mut self, target: Option<&str>) {
+        match target {
+            Some(id) if self.seen.insert(id.to_string()) => self.refs.push(id.to_string()),
+            Some(_) => {}
+            None => self.missing = true,
+        }
+    }
+}
+
+impl ParsedLockfile {
+    /// Result for a file with declared `roots`. Without them, a component nothing depends on must
+    /// be a direct dependency if the file records all edges, but there may be more: a direct
+    /// dependency can also be a transitive one.
+    pub(crate) fn new(
+        components: Vec<Component>,
+        completeness: Completeness,
+        incomplete: BTreeSet<String>,
+        roots: Option<Roots>,
+    ) -> Self {
+        let (root_dependencies, root_completeness) = match roots {
+            Some(roots) if roots.missing && roots.refs.is_empty() => {
+                (Vec::new(), Completeness::Unknown)
+            }
+            Some(roots) if roots.missing => (roots.refs, Completeness::Incomplete),
+            Some(roots) => (roots.refs, Completeness::Complete),
+            None if completeness == Completeness::Unknown => (Vec::new(), Completeness::Unknown),
+            None => {
+                let used: HashSet<&str> = components
+                    .iter()
+                    .flat_map(|c| c.dependencies.iter().map(String::as_str))
+                    .collect();
+                let mut roots = Roots::default();
+                for id in components.iter().map(component_ref) {
+                    if !used.contains(id.as_str()) {
+                        roots.add(Some(&id));
+                    }
+                }
+                match roots.refs.is_empty() {
+                    true => (Vec::new(), Completeness::Unknown),
+                    false => (roots.refs, Completeness::Incomplete),
+                }
+            }
+        };
+        Self {
+            components,
+            root_dependencies,
+            root_completeness,
+            completeness,
+            incomplete,
+            project: None,
+        }
+    }
 }
 
 /// Pure-Rust SBOM scanner aggregating lockfiles, OS packages, compiled binaries, and OCI/Docker images.
@@ -188,6 +286,65 @@ struct Collected {
     recognized: usize,
     /// Canonical paths of requirements files read through `-r`.
     included: HashSet<PathBuf>,
+    completeness: BTreeMap<String, Completeness>,
+    roots: Vec<String>,
+    /// What each file that lists components, or proves that there are none, says about the roots.
+    root_statements: Vec<Completeness>,
+    /// Project name and version from a lockfile in the scanned directory itself.
+    project: Option<(String, Option<String>)>,
+}
+
+impl Collected {
+    fn add_parsed(&mut self, parsed: ParsedLockfile, in_project_dir: bool) {
+        if !parsed.components.is_empty() || parsed.root_completeness == Completeness::Complete {
+            self.root_statements.push(parsed.root_completeness);
+        }
+        if parsed.completeness != Completeness::Unknown {
+            for id in parsed.components.iter().map(component_ref) {
+                let own = match parsed.incomplete.contains(&id) {
+                    true => Completeness::Incomplete,
+                    false => parsed.completeness,
+                };
+                let known = self.completeness.entry(id).or_default();
+                *known = known.merge(own);
+            }
+        }
+        self.roots.extend(parsed.root_dependencies);
+        self.components.extend(parsed.components);
+        if in_project_dir && self.project.is_none() {
+            self.project = parsed.project;
+        }
+    }
+
+    /// Direct dependencies of the whole target: complete only if every file says so.
+    fn root_graph(&self) -> (Vec<String>, Completeness) {
+        let mut roots = Roots::default();
+        for id in &self.roots {
+            roots.add(Some(id));
+        }
+        let all_complete = self.unread.is_empty()
+            && !self.root_statements.is_empty()
+            && self
+                .root_statements
+                .iter()
+                .all(|c| *c == Completeness::Complete);
+        let completeness = match (all_complete, roots.refs.is_empty()) {
+            (true, _) => Completeness::Complete,
+            (false, true) => Completeness::Unknown,
+            (false, false) => Completeness::Incomplete,
+        };
+        (roots.refs, completeness)
+    }
+}
+
+/// Record that dependencies may be missing which no component stands for.
+pub(crate) fn mark_roots_incomplete(document: &mut SbomDocument) {
+    if document.root_completeness == Some(Completeness::Complete) {
+        document.root_completeness = Some(match document.root_dependencies.is_empty() {
+            true => Completeness::Unknown,
+            false => Completeness::Incomplete,
+        });
+    }
 }
 
 fn parse_cargo_toml_root_metadata(content: &str) -> (Option<String>, Option<String>) {
@@ -566,6 +723,9 @@ impl NativeSbomScanner {
                     .warnings
                     .push("No supported dependency files were found.".to_string());
             }
+            if !document.warnings.is_empty() {
+                mark_roots_incomplete(&mut document);
+            }
         }
         Ok(document)
     }
@@ -627,12 +787,16 @@ impl NativeSbomScanner {
         } else {
             self.walk_dir(root, root, excluded_dirs, &mut found);
         }
+        let (root_dependencies, mut root_completeness) = found.root_graph();
         let Collected {
             components: raw_components,
             sources,
             unread: mut unread_inputs,
             recognized,
             included: read,
+            completeness: dependency_completeness,
+            project: locked_project,
+            ..
         } = found;
         included.extend(read);
         unread_inputs.sort_by(|a, b| a.path.cmp(&b.path));
@@ -650,6 +814,16 @@ impl NativeSbomScanner {
             if components.is_empty() {
                 image.unread_inputs.extend(unread_inputs);
                 return Ok((image, recognized + 1));
+            }
+            let image_is_empty = image.components.is_empty()
+                && image.unread_inputs.is_empty()
+                && image.warnings.is_empty();
+            if !image_is_empty && root_completeness == Completeness::Complete {
+                // The image's packages are not attributed to a direct dependency.
+                root_completeness = match root_dependencies.is_empty() {
+                    true => Completeness::Unknown,
+                    false => Completeness::Incomplete,
+                };
             }
             components.extend(image.components);
             components = util::resolve_and_deduplicate_components(components);
@@ -674,11 +848,15 @@ impl NativeSbomScanner {
         let project_name = (root.is_file() && manifest_version.is_some())
             .then(|| crate::workspace::folder_name(&project_dir(root).to_string_lossy()));
 
+        let (locked_name, locked_version) = locked_project
+            .filter(|_| manifest_version.is_none())
+            .map_or((None, None), |(name, version)| (Some(name), version));
+
         let document = SbomDocument {
             metadata: SbomMetadata {
                 timestamp: Some(Timestamp::now()),
-                name: manifest_name.or(project_name).or(dir_name),
-                version: manifest_version,
+                name: manifest_name.or(locked_name).or(project_name).or(dir_name),
+                version: manifest_version.or(locked_version),
                 component_type: "application".to_string(),
                 author: None,
                 supplier: None,
@@ -690,6 +868,9 @@ impl NativeSbomScanner {
                 lifecycle: Some("pre-build".to_string()),
             },
             components,
+            root_dependencies,
+            root_completeness: Some(root_completeness),
+            dependency_completeness,
             sources,
             unread_inputs,
             unread_rpm_databases,
@@ -764,24 +945,28 @@ impl NativeSbomScanner {
         let matching = matching_parsers(&self.parsers, path);
         if !matching.is_empty() {
             found.recognized += 1;
-            let mut unread = |reason: &str| {
-                found
-                    .unread
-                    .push(UnreadInput::new(&input_label(root, path), reason));
-            };
+            let label = input_label(root, path);
             let input = match inputs::read_input(path) {
                 Ok(input) => input,
-                Err(reason) => return unread(&reason),
+                Err(reason) => {
+                    found.unread.push(UnreadInput::new(&label, &reason));
+                    return;
+                }
             };
             let start_len = found.components.len();
+            let in_project_dir = path == root || path.parent() == Some(root);
             for parser in matching {
-                found.components.extend(parser.parse(&input.text));
+                let manifest = parser
+                    .manifest()
+                    .and_then(|name| inputs::read_text(&path.with_file_name(name)).ok());
+                let parsed = parser.parse_graph(&input.text, manifest.as_deref());
+                found.add_parsed(parsed, in_project_dir);
             }
             let parsed = &mut found.components[start_len..];
             if let Some(reason) = input.problem.or_else(|| inputs::find_undecodable(parsed)) {
-                unread(&reason);
+                found.unread.push(UnreadInput::new(&label, &reason));
             }
-            // Enrich Go modules with SHA-256 hashes from sibling `go.sum` when present.
+            // Enrich Go modules with the hashes of a sibling `go.sum` when present.
             if path.file_name().and_then(|n| n.to_str()) == Some("go.mod")
                 && let Ok(sum_content) = inputs::read_text(&path.with_file_name("go.sum"))
             {
@@ -790,7 +975,8 @@ impl NativeSbomScanner {
                     if let Some(ver) = &comp.version
                         && let Some(hash) = sum_map.get(&(comp.name.clone(), ver.clone()))
                     {
-                        comp.hashes.insert("SHA-256".to_string(), hash.clone());
+                        comp.properties
+                            .insert(go_mod::MODULE_HASH_PROP.to_string(), hash.clone());
                     }
                 }
             }
@@ -812,11 +998,12 @@ impl NativeSbomScanner {
             return;
         }
         found.recognized += 1;
-        found.components.extend(inspect_binary_file(
-            path,
-            meta.len(),
-            MAX_BINARY_INSPECT_BYTES,
-        ));
+        let components = inspect_binary_file(path, meta.len(), MAX_BINARY_INSPECT_BYTES);
+        let parsed = ParsedLockfile {
+            components,
+            ..ParsedLockfile::default()
+        };
+        found.add_parsed(parsed, false);
     }
 }
 

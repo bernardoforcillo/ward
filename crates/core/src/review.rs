@@ -1,5 +1,6 @@
 //! Offline comparison of Ward JSON scans. Keep project identity in monorepos.
-use crate::models::{ScanResult, VulnMatch};
+use crate::models::{CveStatus, ScanResult, VulnMatch};
+use crate::providers::match_cves;
 use crate::workspace::WorkspaceScanResult;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -87,6 +88,60 @@ pub struct Finding<'a> {
     pub project: &'a str,
     /// Full advisory metadata.
     pub finding: &'a VulnMatch,
+    /// In [`Review::newly_exploited`], the CVEs that are new there when the advisory covers
+    /// several. Empty for a single CVE, whose status is that of the finding.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub newly_exploited_cves: Vec<&'a CveStatus>,
+}
+
+impl<'a> Finding<'a> {
+    fn new(key: &Key<'a>, finding: &'a VulnMatch) -> Self {
+        Self {
+            project: key.0,
+            finding,
+            newly_exploited_cves: Vec::new(),
+        }
+    }
+}
+
+fn is_exploited(cve: &CveStatus) -> bool {
+    cve.in_kev || cve.in_euvd_kev
+}
+
+/// Whether the baseline finding `before` already reported `cve` as exploited.
+fn was_exploited(before: &VulnMatch, cve: &str) -> bool {
+    if before.cves.is_empty() {
+        // Without a status per CVE, that of the finding counts for every CVE it names.
+        let named = match_cves(before);
+        return before.is_exploited()
+            && (named.is_empty() || named.iter().any(|id| id.eq_ignore_ascii_case(cve)));
+    }
+    before
+        .cves
+        .iter()
+        .any(|c| c.cve_id.eq_ignore_ascii_case(cve) && is_exploited(c))
+}
+
+/// Whether `now` is exploited in a way the baseline finding `before` was not, and by which of its
+/// CVEs. One advisory may cover several, and each can become exploited on its own.
+fn newly_exploited<'a>(
+    now: &'a VulnMatch,
+    before: Option<&VulnMatch>,
+) -> Option<Vec<&'a CveStatus>> {
+    let exploited: Vec<_> = now.cves.iter().filter(|c| is_exploited(c)).collect();
+    if exploited.is_empty() {
+        // A single CVE, or a flag that does not say which CVE it is about.
+        let known = before.is_some_and(|before| match &now.cve_id {
+            Some(cve) if now.cves.is_empty() => was_exploited(before, cve),
+            _ => before.is_exploited(),
+        });
+        return (now.is_exploited() && !known).then(Vec::new);
+    }
+    let new: Vec<_> = exploited
+        .into_iter()
+        .filter(|c| !before.is_some_and(|before| was_exploited(before, &c.cve_id)))
+        .collect();
+    (!new.is_empty()).then_some(new)
 }
 
 /// Summary of the current inventory, optionally relative to a baseline.
@@ -116,6 +171,10 @@ pub struct Review<'a> {
     pub removed_components: Option<usize>,
     /// New project, package and license associations.
     pub added_licenses: Vec<Key<'a>>,
+    /// Exploited now (CISA KEV or ENISA EUVD), but absent from the baseline or not exploited
+    /// there, judged for each CVE of an advisory that covers several. Empty without a baseline. A trigger for triage, not proof of exploitation in the
+    /// scanned product.
+    pub newly_exploited: Vec<Finding<'a>>,
     /// Current matches, limited to additions if comparing.
     pub changes: Vec<Finding<'a>>,
     /// No longer observed. This alone does not establish remediation.
@@ -130,20 +189,26 @@ pub fn review<'a>(current: &'a Report, base: Option<&'a Report>) -> Review<'a> {
         .matches
         .iter()
         .filter(|(k, _)| !old.matches.contains_key(*k))
-        .map(|(key, m)| Finding {
-            project: key.0,
-            finding: m,
-        })
+        .map(|(key, m)| Finding::new(key, m))
         .collect();
     changes.sort_by_key(|row| !row.finding.is_exploited());
+    let newly_exploited = now
+        .matches
+        .iter()
+        .filter(|_| base.is_some())
+        .filter_map(|(key, m)| {
+            let cves = newly_exploited(m, old.matches.get(key).copied())?;
+            Some(Finding {
+                newly_exploited_cves: cves,
+                ..Finding::new(key, m)
+            })
+        })
+        .collect();
     let removed = old
         .matches
         .iter()
         .filter(|(k, _)| !now.matches.contains_key(*k))
-        .map(|(key, m)| Finding {
-            project: key.0,
-            finding: m,
-        })
+        .map(|(key, m)| Finding::new(key, m))
         .collect();
     Review {
         components: now.components.len(),
@@ -162,7 +227,105 @@ pub fn review<'a>(current: &'a Report, base: Option<&'a Report>) -> Review<'a> {
         } else {
             vec![]
         },
+        newly_exploited,
         changes,
         removed,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    fn report(matches: Value) -> Report {
+        serde_json::from_value(json!({
+            "target": ".", "scanned_at": "2026-01-01T00:00:00Z", "sbom": {}, "matches": matches,
+        }))
+        .expect("report")
+    }
+
+    fn newly(current: &Report, base: Option<&Report>) -> Vec<String> {
+        review(current, base)
+            .newly_exploited
+            .iter()
+            .filter_map(|row| row.finding.osv_id.clone())
+            .collect()
+    }
+
+    #[test]
+    fn a_known_finding_that_becomes_exploited_is_a_change() {
+        let base = report(json!([
+            {"purl": "pkg:npm/a@1.0.0", "osv_id": "KEV-FLIP"},
+            {"purl": "pkg:npm/a@1.0.0", "osv_id": "EUVD-FLIP"},
+            {"purl": "pkg:npm/a@1.0.0", "osv_id": "KNOWN", "in_kev": true},
+            {"purl": "pkg:npm/a@1.0.0", "osv_id": "QUIET"},
+        ]));
+        let current = report(json!([
+            {"purl": "pkg:npm/a@1.0.0", "osv_id": "KEV-FLIP", "in_kev": true},
+            {"purl": "pkg:npm/a@1.0.0", "osv_id": "EUVD-FLIP", "in_euvd_kev": true},
+            // Exploited before; a second source does not make it new.
+            {"purl": "pkg:npm/a@1.0.0", "osv_id": "KNOWN", "in_kev": true, "in_euvd_kev": true},
+            {"purl": "pkg:npm/a@1.0.0", "osv_id": "QUIET"},
+            {"purl": "pkg:npm/a@1.0.0", "osv_id": "NEW", "in_kev": true},
+        ]));
+        assert_eq!(
+            newly(&current, Some(&base)),
+            ["EUVD-FLIP", "KEV-FLIP", "NEW"]
+        );
+        // Only the new finding is absent from the baseline.
+        assert_eq!(review(&current, Some(&base)).changes.len(), 1);
+        assert!(newly(&current, Some(&current)).is_empty());
+        assert!(newly(&current, None).is_empty());
+    }
+
+    #[test]
+    fn each_cve_of_an_advisory_can_become_exploited() {
+        let dsa = |cves: &[(&str, bool)]| {
+            let status: Vec<_> = cves
+                .iter()
+                .map(|(id, kev)| json!({"cve_id": id, "in_kev": kev}))
+                .collect();
+            json!({
+                "purl": "pkg:deb/debian/x@1", "osv_id": "DSA-1", "cve_id": cves[0].0,
+                "upstream": cves.iter().map(|(id, _)| id).collect::<Vec<_>>(),
+                "in_kev": cves.iter().any(|(_, kev)| *kev),
+                "cves": if cves.len() > 1 { status } else { vec![] },
+            })
+        };
+        let new = |now: &Value, before: &Value| -> Option<Vec<String>> {
+            let (now, before) = (report(json!([now])), report(json!([before])));
+            let review = review(&now, Some(&before));
+            let row = review.newly_exploited.first()?;
+            Some(
+                row.newly_exploited_cves
+                    .iter()
+                    .map(|c| c.cve_id.clone())
+                    .collect(),
+            )
+        };
+        let (one, two) = ("CVE-2024-0001", "CVE-2024-0002");
+        let first = dsa(&[(one, true), (two, false)]);
+        let both = dsa(&[(one, true), (two, true)]);
+        assert_eq!(new(&both, &first), Some(vec![two.to_string()]));
+        assert_eq!(new(&both, &both), None);
+        assert_eq!(new(&first, &both), None);
+        // The advisory covered one CVE at the time of one of the scans.
+        assert_eq!(
+            new(&both, &dsa(&[(one, true)])),
+            Some(vec![two.to_string()])
+        );
+        assert_eq!(new(&dsa(&[(two, true)]), &first), Some(vec![]));
+        assert_eq!(new(&dsa(&[(one, true)]), &first), None);
+        // A baseline that names both CVEs without a status for each.
+        let mut old = both.clone();
+        old["cves"] = json!([]);
+        assert_eq!(new(&both, &old), None);
+        // An exploitation flag that names no CVE.
+        let quiet = dsa(&[(one, false), (two, false)]);
+        let mut flagged = quiet.clone();
+        flagged["in_euvd_kev"] = json!(true);
+        assert_eq!(new(&flagged, &quiet), Some(vec![]));
+        assert_eq!(new(&flagged, &flagged), None);
     }
 }

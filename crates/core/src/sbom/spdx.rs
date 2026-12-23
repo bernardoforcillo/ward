@@ -9,12 +9,12 @@ use jiff::Timestamp;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::models::{Component, SbomDocument};
+use crate::models::{Completeness, Component, SbomDocument, SbomEntity};
 use crate::sbom::cyclonedx::{
-    component_ref, effective_root_dependencies, infer_component_supplier, is_unknown_license,
-    is_valid_hash, spdx_license_expression,
+    archive_url, bsi_properties, component_ref, is_left_out, is_unknown_license, is_valid_hash,
+    spdx_license_expression, stated_completeness, stated_root_completeness, written_completeness,
 };
-use crate::sbom::native::util::encode_hex;
+use crate::sbom::native::util::{FILENAME_PROP, encode_hex};
 
 fn spdx_id(name: &str, version: Option<&str>) -> String {
     let base = format!("{name}-{}", version.unwrap_or("unknown"));
@@ -101,6 +101,19 @@ fn spdx_checksum_algorithm(alg: &str) -> Option<&'static str> {
     }
 }
 
+/// `Organization: ACME (a@b.c)`, or SPDX's way to say that nobody is known.
+fn spdx_supplier(entity: Option<&SbomEntity>) -> String {
+    match entity {
+        Some(SbomEntity {
+            name,
+            email: Some(email),
+            ..
+        }) => format!("Organization: {name} ({email})"),
+        Some(entity) => format!("Organization: {}", entity.name),
+        None => "NOASSERTION".to_string(),
+    }
+}
+
 /// Convert a normalized [`SbomDocument`] into an SPDX 2.3 JSON object including
 /// root `DESCRIBES` and package `DEPENDS_ON` relationships, `checksums`, and full license expressions.
 pub fn cyclonedx_to_spdx(document: &SbomDocument) -> Value {
@@ -120,6 +133,10 @@ pub fn cyclonedx_to_spdx(document: &SbomDocument) -> Value {
     if let Some(ver) = &document.metadata.version {
         root_pkg.insert("versionInfo".to_string(), json!(ver));
     }
+    root_pkg.insert(
+        "supplier".to_string(),
+        json!(spdx_supplier(document.metadata.supplier.as_ref())),
+    );
     packages.push(Value::Object(root_pkg));
 
     let ids = spdx_ids(&document.components);
@@ -136,7 +153,11 @@ pub fn cyclonedx_to_spdx(document: &SbomDocument) -> Value {
         let mut pkg = Map::new();
         pkg.insert("name".to_string(), json!(component.name));
         pkg.insert("SPDXID".to_string(), json!(comp_spdx_id));
-        pkg.insert("downloadLocation".to_string(), json!("NOASSERTION"));
+        let location = archive_url(component).unwrap_or_else(|| "NOASSERTION".to_string());
+        pkg.insert("downloadLocation".to_string(), json!(location));
+        if let Some(filename) = bsi_properties(document, component).get(FILENAME_PROP) {
+            pkg.insert("packageFileName".to_string(), json!(filename));
+        }
         pkg.insert("filesAnalyzed".to_string(), json!(false));
         if let Some(version) = &component.version {
             pkg.insert("versionInfo".to_string(), json!(version));
@@ -169,12 +190,10 @@ pub fn cyclonedx_to_spdx(document: &SbomDocument) -> Value {
         if !checksums.is_empty() {
             pkg.insert("checksums".to_string(), Value::Array(checksums));
         }
-        let supplier = infer_component_supplier(component);
-        let supplier_str = match &supplier.email {
-            Some(email) => format!("Organization: {} ({email})", supplier.name),
-            None => format!("Organization: {}", supplier.name),
-        };
-        pkg.insert("supplier".to_string(), json!(supplier_str));
+        pkg.insert(
+            "supplier".to_string(),
+            json!(spdx_supplier(component.supplier.as_ref())),
+        );
         let license_expr = match combined_license(&component.licenses) {
             Ok(Some(expression)) => {
                 custom_licenses.extend(
@@ -201,18 +220,51 @@ pub fn cyclonedx_to_spdx(document: &SbomDocument) -> Value {
         "relatedSpdxElement": root_spdx_id,
     })];
 
-    let mut edges: Vec<(&str, &str)> = Vec::new();
-    for root_dep in effective_root_dependencies(document) {
-        if let Some(target_id) = ref_to_spdx_id.get(&root_dep) {
-            edges.push((&root_spdx_id, target_id));
-        }
-    }
-    for (component, from_id) in document.components.iter().zip(&ids) {
-        for dep_ref in &component.dependencies {
-            if let Some(to_id) = ref_to_spdx_id.get(dep_ref) {
-                edges.push((from_id, to_id));
+    // A dependency of the product that the source names but does not list must not get lost: the
+    // edge leads nowhere here, too.
+    let missing: Vec<String> = document
+        .root_dependencies
+        .iter()
+        .filter(|r| !ref_to_spdx_id.contains_key(*r) && !is_left_out(document, r))
+        .map(|r| {
+            let digest = encode_hex(&Sha256::digest(r.as_bytes()));
+            let mut id = format!("SPDXRef-missing-{}", &digest[..12]);
+            while ids.contains(&id) {
+                id.push('-');
             }
-        }
+            id
+        })
+        .collect();
+    let mut edges: Vec<(&str, &str)> = missing
+        .iter()
+        .map(|to| (root_spdx_id.as_str(), to.as_str()))
+        .collect();
+    let root = (
+        root_spdx_id.as_str(),
+        &document.root_dependencies,
+        stated_root_completeness(document),
+    );
+    let own = document.components.iter().zip(&ids).map(|(component, id)| {
+        (
+            id.as_str(),
+            &component.dependencies,
+            stated_completeness(document, component),
+        )
+    });
+    for (from, refs, completeness) in std::iter::once(root).chain(own) {
+        let known: Vec<&str> = refs
+            .iter()
+            .filter_map(|r| ref_to_spdx_id.get(r).copied())
+            .collect();
+        let is_known = |r: &str| ref_to_spdx_id.contains_key(r);
+        let completeness = written_completeness(document, refs, completeness, is_known);
+        // SPDX 2.3 has no field for completeness, but these two values say what is not listed.
+        let statement = match completeness {
+            Some(Completeness::Complete) => known.is_empty().then_some("NONE"),
+            Some(Completeness::Incomplete | Completeness::Unknown) => Some("NOASSERTION"),
+            None => None,
+        };
+        edges.extend(known.into_iter().chain(statement).map(|to| (from, to)));
     }
     let mut seen = HashSet::new();
     for (from, to) in edges {
@@ -234,11 +286,7 @@ pub fn cyclonedx_to_spdx(document: &SbomDocument) -> Value {
 
     let mut creators = vec![format!("Tool: ward-{}", env!("CARGO_PKG_VERSION"))];
     if let Some(author) = &document.metadata.author {
-        let entry = match &author.email {
-            Some(email) => format!("Organization: {} ({email})", author.name),
-            None => format!("Organization: {}", author.name),
-        };
-        creators.push(entry);
+        creators.push(spdx_supplier(Some(author)));
     }
 
     let mut out = json!({
@@ -311,9 +359,19 @@ mod tests {
         let out = cyclonedx_to_spdx(&doc);
         let packages = strings(&out, "packages", "SPDXID");
         assert_eq!(packages.iter().collect::<HashSet<_>>().len(), 3);
-        // DESCRIBES, root -> npm (once), npm -> cargo.
+        // DESCRIBES, root -> npm (once), npm -> cargo; each list may lack something.
         let targets = strings(&out, "relationships", "relatedSpdxElement");
-        assert_eq!(targets, ["SPDXRef-Root", ids[0].as_str(), ids[1].as_str()]);
+        assert_eq!(
+            targets,
+            [
+                "SPDXRef-Root",
+                ids[0].as_str(),
+                "NOASSERTION",
+                ids[1].as_str(),
+                "NOASSERTION",
+                "NOASSERTION"
+            ]
+        );
     }
 
     #[test]

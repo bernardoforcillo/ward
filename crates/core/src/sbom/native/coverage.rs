@@ -144,7 +144,10 @@ fn pyproject_declares(text: &str) -> bool {
     toml_section_has_keys(text, |s| {
         s == "project.optional-dependencies"
             || s == "dependency-groups"
-            || (s.starts_with("tool.") && s.ends_with("dependencies"))
+            // `[tool.poetry.dependencies]`, or a table per dependency below it.
+            || (s.starts_with("tool.")
+                && (s.ends_with("dependencies")
+                    || s.contains("dependencies.") && !s.ends_with("dependencies.python")))
     }) || toml_entries(text)
         .any(|(section, key, value)| section == "project" && key == "dependencies" && value != "[]")
 }
@@ -496,6 +499,10 @@ mod tests {
                 ("skip/package.json", DEPS),
                 ("node_modules/x/package.json", DEPS),
                 (
+                    "poetry/pyproject.toml",
+                    "[tool.poetry.dependencies.requests]\nversion = \"^2\"\n",
+                ),
+                (
                     "py/pyproject.toml",
                     "[project]\nname = \"x\"\ndependencies = [\n  \"django\",\n]\n",
                 ),
@@ -510,6 +517,7 @@ mod tests {
         assert_eq!(found.len(), 3, "{found:?}");
         assert!(found.iter().any(|w| w.contains("for: a/package.json. Add")));
         assert!(found.iter().any(|w| w.contains("py/pyproject.toml")));
+        assert!(found.iter().any(|w| w.contains("poetry/pyproject.toml")));
         assert!(found.iter().any(|w| w.contains("net/App.csproj")));
     }
 

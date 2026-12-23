@@ -194,6 +194,28 @@ pub enum Commands {
     /// Work with existing SBOM files: `lint` against compliance profiles, `verify` signatures.
     #[command(subcommand)]
     Sbom(SbomCommand),
+    /// Work with evidence bundles written by `ward scan --bundle`.
+    #[command(subcommand)]
+    Bundle(BundleCommand),
+}
+
+/// `ward bundle <command>`: operations on an evidence bundle.
+#[derive(Debug, Subcommand)]
+pub enum BundleCommand {
+    /// Check a bundle: every listed file is present and unchanged, nothing was added, and the
+    /// signatures are valid. Exits 1 when a check fails.
+    Verify(BundleVerifyArgs),
+}
+
+/// Arguments for `ward bundle verify`.
+#[derive(Debug, Args)]
+pub struct BundleVerifyArgs {
+    /// Bundle directory that holds `manifest.json`.
+    pub dir: PathBuf,
+
+    /// Trusted Ed25519 public key (SPKI PEM). The manifest must be signed by this key.
+    #[arg(long = "public-key")]
+    pub public_key: Option<PathBuf>,
 }
 
 /// `ward sbom <command>`: operations on SBOM files that are not scans.
@@ -310,8 +332,9 @@ pub struct OutputArgs {
     )]
     pub outputs: Vec<OutputSpec>,
 
-    /// Write an evidence bundle to DIR: SBOM (CycloneDX and SPDX 3.0.1), VEX (CycloneDX and CSAF)
-    /// and a `manifest.json` with the SHA-256 of each file. With a key set, CycloneDX files are signed and the CSAF file and manifest get a `.sig` file.
+    /// Write an evidence bundle to DIR: SBOM (CycloneDX and SPDX 3.0.1), VEX (CycloneDX and, when
+    /// there are findings, CSAF), the Ward JSON result, copies of the `--vex` files and a
+    /// `manifest.json` with the SHA-256 of each file. Check it later with `ward bundle verify`. With a key set, CycloneDX files are signed and the CSAF file and manifest get a `.sig` file.
     #[arg(long, help_heading = "Output")]
     pub bundle: Option<PathBuf>,
     /// Save this verified scan in the configured check history and print its check ID on stderr.

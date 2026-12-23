@@ -10,7 +10,7 @@ use std::path::Path;
 use serde_json::Value;
 
 use crate::models::Component;
-use crate::sbom::native::javascript::strip_jsonc;
+use crate::sbom::native::javascript::{pnpm_problem, strip_jsonc};
 
 /// Decoded text of a dependency file, with the reason it may be incomplete.
 pub(crate) struct Input {
@@ -138,6 +138,9 @@ fn find_problem(name: &str, text: &str, valid: bool) -> Option<String> {
     // Installed Python packages in an image.
     if matches!(name, "METADATA" | "PKG-INFO") {
         return metadata_problem(text);
+    }
+    if name == "pnpm-lock.yaml" {
+        return pnpm_problem(text);
     }
     if name == "pom.xml" {
         return xml_problem(text).map(|p| format!("invalid XML: {p}"));

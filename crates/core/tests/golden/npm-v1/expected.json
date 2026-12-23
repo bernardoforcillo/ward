@@ -27,6 +27,10 @@
     "hashes": {},
     "licenses": [],
     "name": "express",
+    "properties": {
+      "bsi:component:filename": "express-4.18.2.tgz",
+      "ward:download_url": "https://registry.npmjs.org/express/-/express-4.18.2.tgz"
+    },
     "purl": "pkg:npm/express@4.18.2",
     "skipped_reason": null,
     "type": "library",

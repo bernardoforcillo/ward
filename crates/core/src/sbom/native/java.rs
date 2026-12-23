@@ -1,11 +1,12 @@
 //! Pure-Rust parsers for Java Maven `pom.xml` and Gradle `gradle.lockfile`.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use crate::models::Component;
-use crate::sbom::native::LockfileParser;
+use crate::models::{Completeness, Component};
+use crate::sbom::cyclonedx::component_ref;
+use crate::sbom::native::{LockfileParser, ParsedLockfile, Roots};
 use crate::sbom::purl::normalize_purl;
 
 fn make_maven_component(group: &str, artifact: &str, version: &str) -> Component {
@@ -222,32 +223,64 @@ impl LockfileParser for MavenPomParser {
     }
 
     fn parse(&self, content: &str) -> Vec<Component> {
-        let mut out = Vec::new();
-        let content = &*strip_spans(content, "<!--", "-->");
-        let props = collect_pom_properties(content);
-        let mut rest = content;
-        while let Some(start) = rest.find("<dependency>") {
-            let after_open = &rest[start + "<dependency>".len()..];
-            let Some(end) = after_open.find("</dependency>") else {
-                break;
-            };
-            // An exclusion has its own <groupId> and <artifactId>.
-            let block = strip_spans(&after_open[..end], "<exclusions>", "</exclusions>");
-            if let (Some(group), Some(artifact)) = (
-                extract_xml_tag(&block, "groupId"),
-                extract_xml_tag(&block, "artifactId"),
-            ) {
-                out.push(maven_dependency(
-                    &group,
-                    &artifact,
-                    extract_xml_tag(&block, "version"),
-                    &props,
-                ));
-            }
-            rest = &after_open[end + "</dependency>".len()..];
-        }
-        out
+        let content = strip_spans(content, "<!--", "-->");
+        pom_dependencies(&content, &collect_pom_properties(&content))
     }
+
+    fn parse_graph(&self, content: &str, _manifest: Option<&str>) -> ParsedLockfile {
+        let content = strip_spans(content, "<!--", "-->");
+        let props = collect_pom_properties(&content);
+        // Managed, plugin and profile dependencies are listed, but the project may not use them.
+        let mut own = content.clone();
+        for block in ["dependencyManagement", "build", "profiles"] {
+            let stripped = strip_spans(&own, &format!("<{block}>"), &format!("</{block}>"));
+            own = Cow::Owned(stripped.into_owned());
+        }
+        let mut roots = Roots::default();
+        for comp in pom_dependencies(&own, &props) {
+            roots.add(Some(&component_ref(&comp)));
+        }
+        // A parent, a module or a profile can add dependencies this file does not show.
+        if ["<parent>", "<modules>", "<profiles>"]
+            .iter()
+            .any(|tag| content.contains(tag))
+        {
+            roots.add(None);
+        }
+        ParsedLockfile::new(
+            pom_dependencies(&content, &props),
+            Completeness::Unknown,
+            BTreeSet::new(),
+            Some(roots),
+        )
+    }
+}
+
+/// Every `<dependency>` in `content`, wherever it is.
+fn pom_dependencies(content: &str, props: &BTreeMap<String, String>) -> Vec<Component> {
+    let mut out = Vec::new();
+    let mut rest = content;
+    while let Some(start) = rest.find("<dependency>") {
+        let after_open = &rest[start + "<dependency>".len()..];
+        let Some(end) = after_open.find("</dependency>") else {
+            break;
+        };
+        // An exclusion has its own <groupId> and <artifactId>.
+        let block = strip_spans(&after_open[..end], "<exclusions>", "</exclusions>");
+        if let (Some(group), Some(artifact)) = (
+            extract_xml_tag(&block, "groupId"),
+            extract_xml_tag(&block, "artifactId"),
+        ) {
+            out.push(maven_dependency(
+                &group,
+                &artifact,
+                extract_xml_tag(&block, "version"),
+                props,
+            ));
+        }
+        rest = &after_open[end + "</dependency>".len()..];
+    }
+    out
 }
 
 /// Parses Gradle `gradle.lockfile` (`group:artifact:version=configs`).

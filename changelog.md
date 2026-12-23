@@ -12,7 +12,7 @@ All notable changes to this project will be documented here.
   license changes, coverage gaps and fixed releases from matching OSV SemVer ranges.
 - GitHub job summaries, numeric Action outputs, optional Markdown and CycloneDX files,
   example pull request and GitLab pipelines, a Rust benchmark runner and a read-only MCP server.
-- `ward set-baseline` accepts a check ID from `ward history`, also with the S3 backend. `--save-check` prints the ID of the saved check on `stderr`.
+- `ward set-baseline` accepts a check ID from `ward history`, also with the S3 backend. `--save-check` prints the ID of the saved check on `stderr` and records the Git commit, also without the `git` program.
 - `ward review` and the MCP tools `ward_summary` and `ward_findings` name the loaded report and baseline with target and scan time. `ward_summary` returns `newer_check_available`.
 - SPDX 2.3 and 3.0.1 JSON files can be scanned, like CycloneDX files.
 - `npm-shrinkwrap.json` is read.
@@ -24,6 +24,31 @@ All notable changes to this project will be documented here.
 - Warnings when an archive, OCI layout or multi-platform image holds several images and only one is
   scanned, when an image contains an RPM database or manifest, when an image contains a lockfile in
   an unsupported format, and when a lockfile inside a third-party package is skipped.
+- `ward review`, the GitHub output `newly-exploited` and MCP report findings that became exploited
+  (CISA KEV or ENISA EUVD) since the baseline, also when the finding itself is not new. Each CVE of an
+  advisory is compared on its own, and `newly_exploited_cves` names the new ones when the advisory
+  covers several.
+- `ward bundle verify DIR` checks the hashes and signatures of an evidence bundle and reports missing,
+  extra and changed files. A file that Ward signed in a bundle without a manifest signature, or signed
+  with another key than the manifest, is reported too.
+- The evidence bundle contains the Ward JSON result and copies of the applied `--vex` files. Its
+  manifest names the product, the Git commit and the documents left out. The commit is read
+  from the repository files, also without the `git` program, and Ward says when it cannot be read.
+- The table, Markdown, SARIF and CycloneDX VEX output show the fixed version when Ward knows it.
+- Direct dependencies are read from npm (v2/v3), pnpm, Yarn, Bun, Cargo, Go, Bundler, Composer, Poetry,
+  uv, NuGet, pub and Maven files. Yarn Classic, Composer and Poetry also need the manifest next to the
+  lockfile.
+- SBOMs state how complete the dependencies are: CycloneDX `compositions`, SPDX 3 `completeness`, and
+  `NONE` or `NOASSERTION` in SPDX 2.3. A converted SBOM states only what its source states.
+- SPDX 3 output has a `software_File` with the file name, SHA-512 and BSI properties for each component
+  whose file name is known, and names the creator in `originatedBy`, as BSI TR-03183-2 maps them.
+- pnpm lockfiles give integrity hashes and dependency edges, Yarn lockfiles dependency edges.
+- pnpm lockfile version 13.
+- The `bsi` profile checks format version, SPDX license ids, contact of author, product creator and
+  component creators, file name, BSI properties and stated completeness of BSI TR-03183-2 v2.1.0, and
+  reads the fields where the TR maps them, in CycloneDX and SPDX 3. License strings in a file are
+  checked as they stand.
+- `ward sbom lint` prints notes for checks that could not be evaluated.
 
 ### Changed
 - `Wrote ...` messages of `--output` are printed on `stderr` instead of `stdout`.
@@ -55,6 +80,43 @@ All notable changes to this project will be documented here.
   group are treated the same way.
 - Workspace scans load and refresh the CISA KEV catalog once instead of once per project, and look up each CVE once per enrichment source. License, EUVD and NVD lookups reuse their connections.
 - `ward-core`: `NvdEnricher` and `EpssEnricher` are created with `default()`, `KevIndex::entries` is an `Arc`, `VulnMatch` has the field `score_incomplete`, and `fetch_epss_batch_counted` is replaced by `fetch_epss_batch_reporting`, which returns the CVEs that failed.
+- A scan without findings writes no OpenVEX or CSAF document, and a regular file from an earlier scan at
+  the same `--output` path is removed. A file behind a link stays, and Ward says so. The bundle then has
+  no `vex.csaf.json`.
+- `ward scan` exits with code 2 when an `--output` file is also read with `--vex`. Before, the triage
+  file was overwritten.
+- Markdown tables have a `Fix` column.
+- Unknown author, supplier, product version and dependencies are left out of SBOMs instead of being
+  filled with placeholders, and are listed in the property `ward:unknown`. CycloneDX VEX leaves out an
+  unknown product version too. Placeholders in files of older versions read as missing,
+  and the guessed direct dependencies in their SPDX files as unknown. Profile scores
+  of Ward's own SBOMs drop.
+- The top-level dependency check of `cra` and `ntia` can fail; it is not evaluated when the SBOM does
+  not show which dependencies are direct. The components the product contains (SPDX `contains`, nested
+  CycloneDX components) count as its list when it names no dependencies. Services and files are valid
+  targets, but files alone are no list, neither here nor in the check for transitive dependencies.
+- A missing PURL no longer fails the `bsi` profile. Hash checks require a well-formed digest.
+- CycloneDX `distribution` references point to the package archive; registry pages are `website`
+  references.
+- File names in `bsi:component:filename` come from the lockfile, or are left out when they are not
+  certain. This includes packages for which only builds for several platforms are locked. Derived BSI
+  values are listed in `ward:bsi:inferred`.
+- When a Poetry, uv or Bundler lockfile lists several files for a version, file name, hash and download
+  location are those of the source archive, the universal wheel or the plain gem. If only builds for
+  several platforms are locked, they are listed in `ward:platform_files` instead.
+- Go and NuGet components no longer carry the `go.sum` and `contentHash` values as SHA-256 and SHA-512,
+  because these do not match the published file. They are the properties `go:h1` and
+  `nuget:contentHash`. Such components now fail the hash checks of `cisa` and `certin`, and NuGet
+  packages the SHA-512 check of `bsi`, unless `--enrich hashes` adds a hash (Go only).
+- PlatformIO libraries and platforms from Git or a URL are listed as skipped components instead of
+  being left out.
+- `ward-core`: `bundle::write_bundle` takes a `Bundle`; new `bundle::git_head`. `review::Finding` has the
+  field `newly_exploited_cves`. `format_payload` and `format_workspace_payload`
+  fail for OpenVEX and CSAF when there are no findings.
+- `ward-core`: new `Completeness`, `ParsedLockfile`, `LockfileParser::parse_graph`,
+  `compliance::evaluate` and `Outcome`; `SbomDocument` has `root_completeness`,
+  `dependency_completeness`, `other_refs` and `file_refs`, `ProfileReport` has `notes`.
+  `parse_go_sum` returns the `h1:` value as written and leaves out `/go.mod` lines.
 
 ### Fixed
 - `ward report` after a monorepo scan rendered only the last project, so a VEX made this way missed findings and pointed at another SBOM. It now renders the whole scan. Run `ward scan` again after upgrading: a workspace scan cached by an earlier version still shows one project.
@@ -98,7 +160,7 @@ All notable changes to this project will be documented here.
 - SARIF messages escape links and neutralize control characters in package names, versions and advisory summaries.
 - A VEX statement on one CVE no longer suppresses a distribution advisory that covers several CVEs. All of them, or the advisory itself, must be covered; statements from several `--vex` files count together.
 - Scanning an SPDX or CycloneDX file checks the package the document describes when it says nothing
-  about its dependencies. Otherwise that package is the product: it is not looked up, and a warning
+  definite about its dependencies. Otherwise that package is the product: it is not looked up, and a warning
   names it. Both were silent before.
 - Development, optional and peer dependencies in SPDX files, as `npm sbom` writes them, are read as
   dependencies.
@@ -116,11 +178,30 @@ All notable changes to this project will be documented here.
 - `--enrich nvd`, `euvd` and `epss` use the highest score among the CVEs of an advisory instead of the score of the first one. Findings with a CVE that has no known score carry `score_incomplete` in JSON, and `--fail-on critical|high` warns about them.
 - Table and Markdown reports no longer call a scan clean when the CISA KEV catalog is outdated.
 - `--save-check` prints a warning when the check is not stored because the scan is incomplete, also with `--quiet`.
+- OpenVEX and CSAF documents of a scan without findings, also in the evidence bundle, did not match
+  their schemas.
+- Links to scoped npm packages were broken.
+- An SBOM written by Ward passed profile checks that its own scan had failed.
+- Unknown dependencies were written as "no dependencies".
+- A direct dependency that is also a transitive one was missing from the root.
+- npm workspace members without a `name` and uv projects without a version were dropped.
+- `uv.lock`: dependencies listed after one with an extra were dropped.
+- `pnpm-lock.yaml` with several documents: the packages of a version 13 document were not checked and
+  its section names appeared as npm packages. Unsupported lockfile versions are now reported as not read
+  (exit code 2).
+- License, author and repository of an installed or vendored npm, Python or Cargo package were also
+  written on other locked versions of it.
+- Converting an SPDX file added derived BSI properties that the source does not state.
+- `ward sbom lint` accepted a blank product name or version.
+- `--spec-version 1.7`, and a missing serial number, broke the signature that a scanned CycloneDX SBOM
+  carries. The output now drops the signature when the version changes and adds no serial number.
 
 ### Security
 - Control characters in package names, paths, licenses and advisory text are replaced in terminal output, so a scanned repository can no longer send escape codes or forge CI log commands. Markdown reports no longer pass on HTML or links from such values.
 - `ward sbom verify` accepted a signed SBOM altered with duplicate JSON keys. Such documents are now rejected.
 - `ward review` and `ward mcp` ignore files in the check history that Ward did not name or that are dated in the future, so a planted file cannot outrank every real check.
+- Credentials in Composer source URLs and in URLs of package metadata were written to SBOMs. User names
+  and passwords are now removed from every URL.
 - Manifests and layers of remote images and OCI layouts are verified against their digests and
   sizes, and `docker save` layers against the image config.
 - Image digests are validated, so an OCI layout can no longer make Ward read files outside it or

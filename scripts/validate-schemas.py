@@ -25,6 +25,8 @@ SCHEMAS = {
     "cryptography-defs.schema.json": CDX + "cryptography-defs.schema.json",
     "spdx3.schema.json": "https://spdx.org/schema/3.0.1/spdx-json-schema.json",
     "csaf.schema.json": "https://docs.oasis-open.org/csaf/csaf/v2.0/csaf_json_schema.json",
+    "openvex.schema.json": "https://raw.githubusercontent.com/openvex/spec/main/openvex_json_schema.json",
+    "spdx23.schema.json": "https://raw.githubusercontent.com/spdx/spdx-spec/support/v2.3/schemas/spdx-schema.json",
     "spdx3-context.jsonld": "https://spdx.org/rdf/3.0.1/spdx-context.jsonld",
     "spdx3-model.ttl": "https://spdx.org/rdf/3.0.1/spdx-model.ttl",
 }
@@ -36,7 +38,16 @@ CHECKS = [
     ("sbom.cdx17.json", "bom-1.7.schema.json"),
     ("vex.cdx17.json", "bom-1.7.schema.json"),
     ("sbom.spdx3.json", "spdx3.schema.json"),
+    ("sbom.spdx.json", "spdx23.schema.json"),
     ("vex.csaf.json", "csaf.schema.json"),
+    ("vex.openvex.json", "openvex.schema.json"),
+    # A scan without components and findings. It has no CSAF and OpenVEX document.
+    ("empty-sbom.cdx.json", "bom-1.6.schema.json"),
+    ("empty-vex.cdx.json", "bom-1.6.schema.json"),
+    ("empty-sbom.cdx17.json", "bom-1.7.schema.json"),
+    ("empty-vex.cdx17.json", "bom-1.7.schema.json"),
+    ("empty-sbom.spdx3.json", "spdx3.schema.json"),
+    ("empty-sbom.spdx.json", "spdx23.schema.json"),
 ]
 
 
@@ -102,7 +113,7 @@ def main() -> int:
             ),
             key=lambda e: list(e.path),
         )
-        print(f"{doc_name:20} vs {schema_name:24} {len(errors)} error(s)")
+        print(f"{doc_name:22} vs {schema_name:24} {len(errors)} error(s)")
         for e in errors[:10]:
             print(f"    {'/'.join(map(str, e.path)) or '<root>'}: {e.message[:200]}")
         failed |= bool(errors)

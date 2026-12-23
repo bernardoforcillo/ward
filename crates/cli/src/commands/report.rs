@@ -4,13 +4,15 @@ use std::process::ExitCode;
 
 use ward_core::cache::Cache;
 use ward_core::models::OutputFormat;
-use ward_core::report::{format_payload, format_workspace_payload};
+use ward_core::report::{format_payload, format_workspace_payload, requires_findings};
 use ward_core::review::Report;
 use ward_core::sanitize::terminal;
 use ward_core::sbom::bsi_compliance_warnings;
 
 use crate::cli::{LogArgs, ReportArgs};
-use crate::commands::{apply_cdx_version, exit_with, is_signable, load_sign_key, sign_payload};
+use crate::commands::{
+    apply_cdx_version, exit_with, is_signable, load_sign_key, no_findings_message, sign_payload,
+};
 use crate::{guide, render};
 
 /// Execute `ward report`: render the whole last scan, single-target or workspace.
@@ -42,6 +44,28 @@ pub fn run(args: ReportArgs, log: LogArgs) -> ExitCode {
             Report::Single(scan) => render::print_table(scan),
             Report::Workspace(ws) => render::print_workspace_table(ws),
         }
+        return ExitCode::SUCCESS;
+    }
+
+    let (findings, components, unverified, unread) = match &report {
+        Report::Single(scan) => (
+            scan.matches.len(),
+            scan.sbom.components.len(),
+            scan.unverified_components.len(),
+            scan.sbom.unread_inputs.len(),
+        ),
+        Report::Workspace(ws) => (
+            ws.projects.iter().map(|p| p.result.matches.len()).sum(),
+            ws.summary.total_components,
+            ws.summary.total_unverified,
+            ws.all_unread_inputs().len(),
+        ),
+    };
+    if requires_findings(format) && findings == 0 {
+        eprintln!(
+            "ward: {}.",
+            no_findings_message(format, components, unverified, unread)
+        );
         return ExitCode::SUCCESS;
     }
 

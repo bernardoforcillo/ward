@@ -42,7 +42,7 @@ jobs:
       - run: pip install jsonschema referencing pyshacl rdflib
       - name: Export every format from a fixed scan
         run: WARD_SCHEMA_EXPORT_DIR="$RUNNER_TEMP/export" cargo test -p ward-core --test schema_export
-      - name: Validate against the official CycloneDX 1.6/1.7, SPDX 3.0.1 and CSAF 2.0 schemas
+      - name: Validate against the official CycloneDX 1.6/1.7, SPDX 2.3, SPDX 3.0.1, CSAF 2.0 and OpenVEX schemas
         run: python3 scripts/validate-schemas.py "$RUNNER_TEMP/export" "$RUNNER_TEMP/schemas"
 
   action:

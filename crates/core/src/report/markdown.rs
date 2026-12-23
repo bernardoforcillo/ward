@@ -1,7 +1,7 @@
 //! Markdown report rendering for single-target and workspace scans (PR/MR comments).
 
 use crate::models::{ScanResult, UnreadInput};
-use crate::report::DISCLAIMER;
+use crate::report::{DISCLAIMER, fixed_in};
 use crate::sanitize::markdown_code;
 use crate::workspace::WorkspaceScanResult;
 
@@ -123,10 +123,10 @@ pub fn render_markdown(result: &ScanResult) -> String {
             .any(|m| m.epss.is_some() || m.euvd_id.is_some());
         if has_enrichment {
             lines.push(
-                "| Package | Version | ID | Severity | EPSS | EUVD | Exploited (KEV/EUVD) |"
+                "| Package | Version | ID | Severity | EPSS | EUVD | Exploited (KEV/EUVD) | Fix |"
                     .to_string(),
             );
-            lines.push("|---|---|---|---|---|---|---|".to_string());
+            lines.push("|---|---|---|---|---|---|---|---|".to_string());
             for m in &result.matches {
                 let pkg = markdown_code(m.component_name.as_deref().unwrap_or(&m.purl));
                 let ver = markdown_code(m.component_version.as_deref().unwrap_or(""));
@@ -138,20 +138,26 @@ pub fn render_markdown(result: &ScanResult) -> String {
                     .unwrap_or_default();
                 let euvd = markdown_code(m.euvd_id.as_deref().unwrap_or(""));
                 let exploited = exploited_badge(m.in_kev, m.in_euvd_kev);
+                let fix = markdown_code(&fixed_in(m));
                 lines.push(format!(
-                    "| {pkg} | {ver} | {id} | {sev} | {epss} | {euvd} | {exploited} |"
+                    "| {pkg} | {ver} | {id} | {sev} | {epss} | {euvd} | {exploited} | {fix} |"
                 ));
             }
         } else {
-            lines.push("| Package | Version | ID | Severity | Exploited (KEV/EUVD) |".to_string());
-            lines.push("|---|---|---|---|---|".to_string());
+            lines.push(
+                "| Package | Version | ID | Severity | Exploited (KEV/EUVD) | Fix |".to_string(),
+            );
+            lines.push("|---|---|---|---|---|---|".to_string());
             for m in &result.matches {
                 let pkg = markdown_code(m.component_name.as_deref().unwrap_or(&m.purl));
                 let ver = markdown_code(m.component_version.as_deref().unwrap_or(""));
                 let id = markdown_code(m.cve_id.as_deref().or(m.osv_id.as_deref()).unwrap_or(""));
                 let sev = markdown_code(m.severity.as_deref().unwrap_or(""));
                 let exploited = exploited_badge(m.in_kev, m.in_euvd_kev);
-                lines.push(format!("| {pkg} | {ver} | {id} | {sev} | {exploited} |"));
+                let fix = markdown_code(&fixed_in(m));
+                lines.push(format!(
+                    "| {pkg} | {ver} | {id} | {sev} | {exploited} | {fix} |"
+                ));
             }
         }
     }
@@ -230,9 +236,10 @@ pub fn render_workspace_markdown(result: &WorkspaceScanResult) -> String {
         ));
     } else {
         lines.push(
-            "| Project | Package | Version | ID | Severity | Exploited (KEV/EUVD) |".to_string(),
+            "| Project | Package | Version | ID | Severity | Exploited (KEV/EUVD) | Fix |"
+                .to_string(),
         );
-        lines.push("|---|---|---|---|---|---|".to_string());
+        lines.push("|---|---|---|---|---|---|---|".to_string());
         for p in &result.projects {
             for m in &p.result.matches {
                 let pkg = markdown_code(m.component_name.as_deref().unwrap_or(&m.purl));
@@ -240,8 +247,9 @@ pub fn render_workspace_markdown(result: &WorkspaceScanResult) -> String {
                 let id = markdown_code(m.cve_id.as_deref().or(m.osv_id.as_deref()).unwrap_or(""));
                 let sev = markdown_code(m.severity.as_deref().unwrap_or(""));
                 let exploited = exploited_badge(m.in_kev, m.in_euvd_kev);
+                let fix = markdown_code(&fixed_in(m));
                 lines.push(format!(
-                    "| {} | {pkg} | {ver} | {id} | {sev} | {exploited} |",
+                    "| {} | {pkg} | {ver} | {id} | {sev} | {exploited} | {fix} |",
                     markdown_code(&p.relative_path)
                 ));
             }

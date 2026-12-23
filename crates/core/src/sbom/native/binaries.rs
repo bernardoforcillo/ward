@@ -7,6 +7,7 @@ use flate2::read::ZlibDecoder;
 use serde_json::Value;
 
 use crate::models::Component;
+use crate::sbom::native::util::without_userinfo;
 use crate::sbom::purl::normalize_purl;
 
 /// Return `true` if `bytes` begins with ELF, PE, or Mach-O executable magic bytes.
@@ -370,7 +371,8 @@ fn parse_auditable_json(json_bytes: &[u8]) -> Vec<Component> {
             .get("source")
             .and_then(Value::as_str)
             .unwrap_or("crates.io");
-        let registry = matches!(source, "crates.io" | "registry");
+        let source = without_userinfo(source);
+        let registry = matches!(source.as_str(), "crates.io" | "registry");
         let purl = if registry {
             normalize_purl(Some(&format!("pkg:cargo/{name}@{version}")))
         } else {
@@ -386,7 +388,7 @@ fn parse_auditable_json(json_bytes: &[u8]) -> Vec<Component> {
             Some(format!("non-registry crate source `{source}`"))
         };
         let mut properties = BTreeMap::new();
-        properties.insert("cargo:source".to_string(), source.to_string());
+        properties.insert("cargo:source".to_string(), source);
         let deps = pkg
             .get("dependencies")
             .and_then(Value::as_array)

@@ -9,8 +9,8 @@ pub mod vex;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::error::Result;
-use crate::models::{OutputFormat, ScanResult};
+use crate::error::{Result, WardError};
+use crate::models::{OutputFormat, ScanResult, VulnMatch};
 use crate::sbom::{cyclonedx_to_spdx, serialize_cyclonedx, serialize_spdx3};
 use crate::workspace::WorkspaceScanResult;
 
@@ -24,6 +24,32 @@ pub use vex::{render_vex, render_workspace_vex};
 pub const DISCLAIMER: &str = "\
 CRA Art. 14 notice: Exploited (KEV/EUVD) matches are triage candidates, not legal awareness — \
 notification deadlines begin only after human assessment.";
+
+/// Whether `fmt` can only be written when there is a finding: the OpenVEX and CSAF schemas
+/// require at least one statement, so a scan without findings has no valid document.
+pub fn requires_findings(fmt: OutputFormat) -> bool {
+    matches!(fmt, OutputFormat::Openvex | OutputFormat::CsafVex)
+}
+
+fn check_findings(fmt: OutputFormat, findings: usize) -> Result<()> {
+    if requires_findings(fmt) && findings == 0 {
+        return Err(WardError::Config(format!(
+            "no findings, so there is no {} statement to write",
+            fmt.as_str()
+        )));
+    }
+    Ok(())
+}
+
+/// The releases the advisory lists as fixed, or a note that Ward has none. Ward does not read
+/// every kind of version range, so a missing hint does not mean that no fix exists.
+pub fn fixed_in(m: &VulnMatch) -> String {
+    if m.fixed_versions.is_empty() {
+        "fix unknown".to_string()
+    } else {
+        format!("fixed in {}", m.fixed_versions.join(", "))
+    }
+}
 
 /// Infer an [`OutputFormat`] from an output file's extension.
 ///
@@ -40,7 +66,10 @@ pub fn infer_format_from_path(path: &Path) -> Option<OutputFormat> {
 }
 
 /// Serialize a [`ScanResult`] into the requested output format.
+///
+/// Fails for a scan without findings when the format [`requires_findings`].
 pub fn format_payload(result: &ScanResult, fmt: OutputFormat) -> Result<String> {
+    check_findings(fmt, result.matches.len())?;
     let text = match fmt {
         OutputFormat::Table => String::new(),
         OutputFormat::Json => serde_json::to_string_pretty(result)?,
@@ -71,7 +100,13 @@ pub fn write_output(result: &ScanResult, fmt: OutputFormat, path: &Path) -> Resu
 }
 
 /// Serialize a [`WorkspaceScanResult`] into JSON, unified CycloneDX, unified SPDX 2.3, SARIF 2.1.0, or Markdown.
+///
+/// Fails for a scan without findings when the format [`requires_findings`].
 pub fn format_workspace_payload(result: &WorkspaceScanResult, fmt: OutputFormat) -> Result<String> {
+    check_findings(
+        fmt,
+        result.projects.iter().map(|p| p.result.matches.len()).sum(),
+    )?;
     let text = match fmt {
         OutputFormat::Table => String::new(),
         OutputFormat::Json => serde_json::to_string_pretty(result)?,

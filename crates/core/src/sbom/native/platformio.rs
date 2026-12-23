@@ -3,15 +3,62 @@
 use std::path::Path;
 
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use crate::models::{Component, SbomEntity};
 use crate::sbom::native::LockfileParser;
-use crate::sbom::native::util::{dep_placeholder, make_library_component, push_unique};
+use crate::sbom::native::util::{
+    dep_placeholder, encode_hex, make_library_component, make_skipped_component, push_unique,
+    without_userinfo,
+};
+
+/// Name of the library at `url` (without its scheme): the repository, also of an archive that a
+/// forge makes of it, and otherwise the file.
+fn name_from_url(url: &str) -> &str {
+    let path = url.split(['#', '?']).next().unwrap_or(url);
+    let parts: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
+    let repository = match parts.as_slice() {
+        [
+            _host,
+            _owner,
+            repo,
+            "archive" | "zipball" | "tarball",
+            _,
+            ..,
+        ] => Some(*repo),
+        [_host, _owner, repo, "releases", "download", _, ..] => Some(*repo),
+        // GitLab, where the repository may be in nested groups.
+        _ => parts
+            .windows(3)
+            .find(|part| part[1] == "-" && matches!(part[2], "archive" | "releases"))
+            .map(|part| part[0]),
+    };
+    let name = repository.or_else(|| parts.last().copied()).unwrap_or(url);
+    let name = name.split('@').next().filter(|n| !n.is_empty());
+    name.unwrap_or(url).trim().trim_end_matches(".git")
+}
 
 fn parse_pio_dep(entry: &str) -> Option<Component> {
     let cleaned = entry.split(';').next()?.trim().trim_matches(['"', '\'']);
-    if cleaned.is_empty() || cleaned.starts_with("http://") || cleaned.starts_with("https://") {
+    if cleaned.is_empty() {
         return None;
+    }
+    // `https://...`, `git+https://...` or `Name=https://...`.
+    if let Some((scheme, url)) = without_userinfo(cleaned).split_once("://") {
+        let (name, scheme) = match scheme.split_once('=') {
+            Some((name, scheme)) => (name.trim(), scheme.trim()),
+            None => (name_from_url(url), scheme),
+        };
+        let reason = match scheme {
+            "file" | "symlink" => "local package, not a PlatformIO registry release",
+            _ => "installed from Git or a URL, not the PlatformIO registry",
+        };
+        let mut component = make_skipped_component("platformio", name, None, reason);
+        // Two sources can have the same name. The hash tells them apart without writing down a
+        // local path or a token in the query.
+        let digest = encode_hex(&Sha256::digest(url.as_bytes()));
+        component.bom_ref = Some(format!("platformio:{}:{}", component.name, &digest[..12]));
+        return Some(component);
     }
     let (name_part, ver_part) = cleaned.split_once('@')?;
     let name = name_part.trim();
@@ -164,7 +211,7 @@ impl LockfileParser for PlatformIoLibraryJsonParser {
                         url: obj
                             .get("url")
                             .and_then(Value::as_str)
-                            .map(|s| s.trim().to_string())
+                            .map(|s| without_userinfo(s.trim()))
                             .filter(|s| !s.is_empty()),
                     });
                 }
@@ -217,5 +264,71 @@ impl LockfileParser for PlatformIoLibraryJsonParser {
         }
 
         vec![comp]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn libraries_from_a_url_stay_visible_without_its_credentials() {
+        let comps = PlatformIoParser.parse(
+            "[env:a]\nplatform = https://u:SECRET@git.corp/p/platform-x.git#v1\nlib_deps =\n    \
+             git+https://SECRET@git.corp/o/lib.git@1.0\n    Mine=https://u:SECRET@git.corp/o/m.zip\n    \
+             symlink://../local\n    bblanchon/ArduinoJson@^7.0.0\n",
+        );
+        let names: Vec<&str> = comps.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "platform-x",
+                "lib",
+                "Mine",
+                "local",
+                "bblanchon/ArduinoJson"
+            ]
+        );
+        assert!(comps[..4].iter().all(|c| c.purl.is_none()));
+        assert!(!format!("{comps:?}").contains("SECRET"));
+    }
+
+    #[test]
+    fn libraries_from_archives_are_named_after_the_repository_and_not_merged() {
+        let urls = [
+            "https://github.com/me-no-dev/ESPAsyncWebServer/archive/refs/heads/master.zip",
+            "https://github.com/me-no-dev/AsyncTCP/archive/refs/heads/master.zip",
+            "https://github.com/tasmota/platform-espressif32/releases/download/v1/p.zip",
+            "https://gitlab.com/group/sub/lib/-/archive/main/lib-main.zip",
+            "https://a.example/files/master.zip",
+            "https://b.example/files/master.zip",
+            "https://github.com/one/fork.git#v1",
+            "https://github.com/two/fork.git",
+            "https://github.com/x/spaced.git @ 1.2.0",
+            "https://github.com/me-no-dev/AsyncTCP/archive/refs/heads/master.zip",
+            "Mine=https://",
+        ];
+        let comps = PlatformIoParser.parse(&format!(
+            "[env:a]\nlib_deps =\n    {}\n",
+            urls.join("\n    ")
+        ));
+        assert_eq!(comps.len(), urls.len());
+        let comps = crate::sbom::native::util::resolve_and_deduplicate_components(comps);
+        let names: Vec<&str> = comps.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "ESPAsyncWebServer",
+                "AsyncTCP",
+                "platform-espressif32",
+                "lib",
+                "master.zip",
+                "master.zip",
+                "fork",
+                "fork",
+                "spaced",
+                "Mine"
+            ]
+        );
     }
 }

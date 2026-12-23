@@ -8,8 +8,120 @@ use crate::sbom::purl::normalize_purl;
 /// Internal property key carrying a discovered VCS repository URL into CycloneDX `externalReferences`.
 pub(crate) const VCS_URL_PROP: &str = "ward:vcs_url";
 
-/// Normalize a VCS repository URL (strip `git+` / `scm:git:` prefixes and trailing `.git`).
+/// Internal property key carrying the public download URL a lockfile names for a package. Empty when
+/// the package comes from a registry that is not public, so no public URL may be assumed.
+pub(crate) const DOWNLOAD_URL_PROP: &str = "ward:download_url";
+
+/// BSI TR-03183-2 property with the actual file name of a component.
+pub(crate) const FILENAME_PROP: &str = "bsi:component:filename";
+
+/// Property listing the builds of a release for different platforms, when the lockfile names several
+/// and none that stands for the release as such: which one a product contains is not known.
+pub(crate) const PLATFORM_FILES_PROP: &str = "ward:platform_files";
+
+/// Registry hosts whose archive URLs may be published in an SBOM.
+const PUBLIC_ARCHIVE_HOSTS: [&str; 4] = [
+    "registry.npmjs.org",
+    "registry.yarnpkg.com",
+    "files.pythonhosted.org",
+    "rubygems.org",
+];
+
+/// The file name in an archive URL, and the URL without credentials, query and fragment, which is
+/// empty when the host is not a public registry. `None` when `raw_url` is not a URL.
+fn split_archive_url(raw_url: &str) -> Option<(String, &str)> {
+    let url = raw_url.split(['?', '#']).next().unwrap_or("").trim();
+    let (scheme, rest) = url.split_once("://")?;
+    let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let host = authority.rsplit('@').next().unwrap_or("");
+    let is_public = scheme == "https" && PUBLIC_ARCHIVE_HOSTS.contains(&host);
+    let public_url = match is_public {
+        true => format!("https://{host}/{path}"),
+        false => String::new(),
+    };
+    Some((public_url, path.rsplit('/').next().unwrap_or("")))
+}
+
+/// Remember the archive a lockfile names for `comp`: its file name, and its URL without
+/// credentials, query and fragment when the host is a public registry.
+pub(crate) fn record_archive(comp: &mut Component, raw_url: &str) {
+    if let Some((public_url, file)) = split_archive_url(raw_url) {
+        comp.properties
+            .insert(DOWNLOAD_URL_PROP.to_string(), public_url);
+        record_filename(comp, file);
+    }
+}
+
+fn is_file_name(name: &str) -> bool {
+    name.contains('.') && !name.contains(['/', '\\']) && !name.contains(char::is_control)
+}
+
+/// Remember the builds for different platforms a lockfile lists for `comp`, given as URL or file
+/// name with the SHA-256 it states, without calling any of them the file of the component.
+pub(crate) fn record_platform_files<'a>(
+    comp: &mut Component,
+    files: impl IntoIterator<Item = (&'a str, Option<&'a str>)>,
+) {
+    let mut listed = Vec::new();
+    for (archive, sha256) in files {
+        let file = match split_archive_url(archive) {
+            Some((public_url, file)) => {
+                if public_url.is_empty() {
+                    mark_private_registry(comp);
+                }
+                file
+            }
+            None => archive,
+        };
+        if is_file_name(file) {
+            listed.push(match sha256 {
+                Some(hash) => format!("{file} sha256:{hash}"),
+                None => file.to_string(),
+            });
+        }
+    }
+    if !listed.is_empty() {
+        comp.properties
+            .insert(PLATFORM_FILES_PROP.to_string(), listed.join("; "));
+    }
+}
+
+/// Remember the archive file name a lockfile gives for `comp`.
+pub(crate) fn record_filename(comp: &mut Component, name: &str) {
+    if is_file_name(name) {
+        comp.properties
+            .insert(FILENAME_PROP.to_string(), name.to_string());
+    }
+}
+
+/// Remember that `comp` comes from a registry that is not public.
+pub(crate) fn mark_private_registry(comp: &mut Component) {
+    comp.properties
+        .insert(DOWNLOAD_URL_PROP.to_string(), String::new());
+}
+
+/// `text` without the user name and password of every URL in it. Whatever a parser copies from a
+/// file may end up in an SBOM, which is made to be handed on.
+pub(crate) fn without_userinfo(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find("://") {
+        let (scheme, after) = rest.split_at(at + 3);
+        out.push_str(scheme);
+        let ends_authority = |c: char| {
+            c.is_whitespace() || matches!(c, '/' | '?' | '#' | '"' | '\'' | '`' | '<' | '>' | ')')
+        };
+        let authority = &after[..after.find(ends_authority).unwrap_or(after.len())];
+        rest = &after[authority.rfind('@').map_or(0, |at| at + 1)..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Normalize a VCS repository URL: without credentials, `git+` / `scm:git:` prefixes and trailing
+/// `.git`.
 pub(crate) fn normalize_vcs_url(raw: &str) -> Option<String> {
+    let raw = without_userinfo(raw);
     let mut s = raw.trim();
     for prefix in ["git+", "scm:git:"] {
         if let Some(rest) = s.strip_prefix(prefix) {
@@ -26,8 +138,8 @@ pub(crate) fn normalize_vcs_url(raw: &str) -> Option<String> {
     None
 }
 
-/// Browsable form of a Git dependency URL: like [`normalize_vcs_url`], but without the revision
-/// and without any credentials embedded in the lockfile.
+/// Browsable form of a Git dependency URL in a lockfile: like [`normalize_vcs_url`], but without
+/// query and revision, which can hold a token too.
 pub(crate) fn public_vcs_url(raw: &str) -> Option<String> {
     let url = normalize_vcs_url(raw.split(['#', '?']).next()?)?;
     let (scheme, rest) = url.split_once("://")?;
@@ -39,6 +151,7 @@ pub(crate) fn public_vcs_url(raw: &str) -> Option<String> {
 
 /// Parse an author/maintainer string such as `"Name <email> (url)"`, `"Name <email>"`, or `"Name"`.
 pub(crate) fn parse_author_entity(raw: &str, fallback_url: Option<String>) -> Option<SbomEntity> {
+    let raw = without_userinfo(raw);
     let mut rest = raw.trim();
     if rest.is_empty() {
         return None;
@@ -79,7 +192,7 @@ pub(crate) fn parse_author_entity(raw: &str, fallback_url: Option<String>) -> Op
     Some(SbomEntity {
         name: name.to_string(),
         email,
-        url: extracted_url.or(fallback_url),
+        url: extracted_url.or(fallback_url.map(|url| without_userinfo(&url))),
     })
 }
 
@@ -275,25 +388,48 @@ pub(crate) fn make_skipped_component(
     version: Option<&str>,
     reason: &str,
 ) -> Component {
-    let version = version.filter(|v| !v.is_empty());
+    // A dependency from a URL may have nothing but that URL as its name.
+    let name = without_userinfo(name);
+    let version = version.filter(|v| !v.is_empty()).map(without_userinfo);
     let mut bom_ref = format!("{ecosystem}:{name}");
-    if let Some(v) = version {
+    if let Some(v) = &version {
         bom_ref.push('@');
         bom_ref.push_str(v);
     }
     Component {
         component_type: "library".to_string(),
         bom_ref: Some(bom_ref),
-        name: name.to_string(),
-        version: version.map(ToString::to_string),
+        name,
+        version,
         purl: None,
         supplier: None,
         licenses: Vec::new(),
         hashes: BTreeMap::new(),
         dependencies: Vec::new(),
         properties: BTreeMap::new(),
-        skipped_reason: Some(reason.to_string()),
+        skipped_reason: Some(without_userinfo(reason)),
     }
+}
+
+/// How many brackets of a TOML array are open after `line`, when `depth` were before it. Brackets
+/// inside strings and comments do not count.
+pub(crate) fn toml_array_depth(line: &str, mut depth: usize) -> usize {
+    let mut quote = None;
+    let mut escaped = false;
+    for c in line.chars() {
+        match (quote, c) {
+            _ if escaped => escaped = false,
+            (Some('"'), '\\') => escaped = true,
+            (Some(open), c) if c == open => quote = None,
+            (Some(_), _) => {}
+            (None, '"' | '\'') => quote = Some(c),
+            (None, '#') => break,
+            (None, '[') => depth += 1,
+            (None, ']') => depth = depth.saturating_sub(1),
+            (None, _) => {}
+        }
+    }
+    depth
 }
 
 /// Whether a component without PURL is code of the scanned project itself (a workspace member or a
@@ -382,6 +518,78 @@ mod tests {
             );
         }
         assert_eq!(public_vcs_url("../local"), None);
+    }
+
+    #[test]
+    fn no_text_taken_from_a_file_keeps_the_credentials_of_a_url() {
+        for (raw, clean) in [
+            ("https://u:SECRET@h/a.git", "https://h/a.git"),
+            ("git+https://SECRET@h", "git+https://h"),
+            (
+                "a (http://u:SECRET@h) b://SECRET@h?x",
+                "a (http://h) b://h?x",
+            ),
+            ("https://h/@s/p?mail=a@b", "https://h/@s/p?mail=a@b"),
+            ("Jo <jo@example.com>", "Jo <jo@example.com>"),
+            ("https://", "https://"),
+        ] {
+            assert_eq!(without_userinfo(raw), clean);
+        }
+        assert_eq!(
+            normalize_vcs_url("https://u:SECRET@h/a.git").as_deref(),
+            Some("https://h/a")
+        );
+        let author = |raw: &str| {
+            let url = Some("https://u:SECRET@h".to_string());
+            format!("{:?}", parse_author_entity(raw, url))
+        };
+        let skipped = make_skipped_component(
+            "npm",
+            "https://u:SECRET@h/a.tgz",
+            Some("https://SECRET@h"),
+            "from https://SECRET@h",
+        );
+        for text in [
+            author("A"),
+            author("A (https://u:SECRET@x)"),
+            format!("{skipped:?}"),
+        ] {
+            assert!(!text.contains("SECRET"), "{text}");
+        }
+    }
+
+    #[test]
+    fn toml_arrays_end_at_their_own_bracket() {
+        for (line, before, after) in [
+            ("dependencies = [", 0, 1),
+            (r#"{ name = "a", extra = ["b"] },"#, 1, 1),
+            (r#""a]\"]", # ]"#, 1, 1),
+            ("']',", 1, 1),
+            (r#"] # ["#, 1, 0),
+            ("]]", 1, 0),
+        ] {
+            assert_eq!(toml_array_depth(line, before), after, "{line}");
+        }
+    }
+
+    #[test]
+    fn recorded_archives_do_not_leak_private_urls_or_credentials() {
+        for (raw, url) in [
+            (
+                "https://user:tok@registry.npmjs.org/a/-/a-1.0.0.tgz?token=x#abc",
+                "https://registry.npmjs.org/a/-/a-1.0.0.tgz",
+            ),
+            ("https://npm.corp.example/a/-/a-1.0.0.tgz?token=x", ""),
+            (
+                "https://registry.npmjs.org@evil.example/a/-/a-1.0.0.tgz",
+                "",
+            ),
+        ] {
+            let mut comp = make_library_component("a", "1.0.0", "pkg:npm/a@1.0.0");
+            record_archive(&mut comp, raw);
+            assert_eq!(comp.properties[DOWNLOAD_URL_PROP], url, "{raw}");
+            assert_eq!(comp.properties[FILENAME_PROP], "a-1.0.0.tgz", "{raw}");
+        }
     }
 
     #[test]

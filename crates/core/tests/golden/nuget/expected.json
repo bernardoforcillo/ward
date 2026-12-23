@@ -2,11 +2,12 @@
   {
     "bom_ref": "pkg:nuget/Newtonsoft.Json@13.0.3",
     "dependencies": [],
-    "hashes": {
-      "SHA-512": "1eb0b9057765d3420ff73795fb467ce3c4163c0a02afd3f76c311982e23e8242dc04a00ec62c7fb4b1000070be52f0cd3efe1ad9dd7c94e45e1cc39a80f6becd"
-    },
+    "hashes": {},
     "licenses": [],
     "name": "Newtonsoft.Json",
+    "properties": {
+      "nuget:contentHash": "HrC5BXdl00IP9zeV+0Z848QWPAoCr9P3bDEZguI+gkLcBKAOxix/tLEAAHC+UvDNPv4a2d18lOReHMOagPa+zQ=="
+    },
     "purl": "pkg:nuget/Newtonsoft.Json@13.0.3",
     "skipped_reason": null,
     "type": "library",
@@ -15,11 +16,12 @@
   {
     "bom_ref": "pkg:nuget/Serilog@3.1.1",
     "dependencies": [],
-    "hashes": {
-      "SHA-512": "3fa1b8ff82adf5b4fadf96e1bb0757949d920aaaa7da7861e20a85a90b9e08eafd6cafdeed6f6597f2285f51dae9f3692f4181f6acaf2ee3b867c648c31fd413"
-    },
+    "hashes": {},
     "licenses": [],
     "name": "Serilog",
+    "properties": {
+      "nuget:contentHash": "P6G4/4Kt9bT635bhuwdXlJ2SCqqn2nhh4gqFqQueCOr9bK/e7W9ll/IoX1Ha6fNpL0GB9qyvLuO4Z8ZIwx/UEw=="
+    },
     "purl": "pkg:nuget/Serilog@3.1.1",
     "skipped_reason": null,
     "type": "library",
