@@ -526,6 +526,7 @@ pub fn record(
     let is_compared = report.is_some_and(|report| !report.not_looked_up());
     let status = match decision.status.as_str() {
         "not_affected" => Status::NotAffected,
+        "fixed" => Status::Fixed,
         _ => Status::Open,
     };
     let names_it = |m: &VulnMatch| names(id, m, status);

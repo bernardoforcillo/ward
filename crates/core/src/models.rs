@@ -685,7 +685,7 @@ impl VulnMatch {
     }
 
     /// Severity from 4 (critical) to 1 (low), or 0 when unknown or none.
-    pub(crate) fn severity_rank(&self) -> u8 {
+    pub fn severity_rank(&self) -> u8 {
         match self
             .severity
             .as_deref()
@@ -981,9 +981,10 @@ impl Coverage {
         }
     }
 
-    /// Whether every component that could be looked up has an answer and every input was read.
+    /// Whether there was something to look up, every such component has an answer and every input was
+    /// read.
     pub fn is_complete(&self) -> bool {
-        !self.not_looked_up && self.unverified == 0 && self.unread == 0
+        !self.not_looked_up && self.looked_up > 0 && self.unverified == 0 && self.unread == 0
     }
 
     /// Whether findings could be compared with a CISA KEV catalog that is recent enough.

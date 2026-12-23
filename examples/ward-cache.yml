@@ -62,6 +62,8 @@ jobs:
               raise SystemExit("Unexpected live WAL after scan")
           with sqlite3.connect(output, uri=True) as db:
               db.execute("ATTACH DATABASE 'file:ward-state/feeds.db?mode=ro&immutable=1' AS src")
+              version = db.execute("PRAGMA src.user_version").fetchone()[0]
+              db.execute(f"PRAGMA main.user_version = {version:d}")
               db.execute("CREATE TABLE kev_meta(id INTEGER PRIMARY KEY CHECK(id=1), fetched_at TEXT NOT NULL, catalog_json TEXT NOT NULL)")
               db.execute("CREATE TABLE osv_cache(purl TEXT PRIMARY KEY, fetched_at TEXT NOT NULL, vulns_json TEXT NOT NULL)")
               db.execute("CREATE TABLE osv_vulns(vuln_id TEXT PRIMARY KEY, fetched_at TEXT NOT NULL, vuln_json TEXT NOT NULL)")

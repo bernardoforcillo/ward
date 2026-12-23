@@ -10,8 +10,22 @@ permissions:
   contents: read
 
 jobs:
+  version:
+    name: Version matches the tag
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # The binaries, the images and the Action would otherwise report another version than the release.
+      - run: |
+          version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)"
+          test "v$version" = "$GITHUB_REF_NAME" || {
+            echo "The tag is $GITHUB_REF_NAME, but Cargo.toml has version $version" >&2
+            exit 1
+          }
+
   checks:
     name: Checks
+    needs: version
     uses: ./.github/workflows/ci.yml
 
   build:

@@ -1,5 +1,10 @@
 # Local scanner comparison
 
+This page has two separate runs with different builds and inputs, so their times cannot be compared with
+each other. The [27-sample benchmark](#27-sample-benchmark) is the later one, with the cache and SQLite
+changes, and the source of the numbers in the main readme. The first table below comes from a build before
+these changes.
+
 These measurements describe two small inputs on one Linux x86_64 machine.
 Each pipeline generated CycloneDX and checked vulnerabilities. Times are medians
 of five runs after a warm-up, excluding initial database downloads. They exclude

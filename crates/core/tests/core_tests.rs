@@ -2291,7 +2291,7 @@ fn sarif_points_each_finding_at_the_lockfile_that_declares_it() {
 fn markdown_lists_triaged_findings_apart() {
     let scan = serde_json::json!({
         "target": ".", "scanned_at": "2026-01-01T00:00:00Z",
-        "sbom": {"components": [{"name": "a"}]},
+        "sbom": {"components": [{"name": "a", "version": "1.0.0", "purl": "pkg:npm/a@1.0.0"}]},
         "matches": [{"purl": "pkg:npm/a@1.0.0", "osv_id": "OSV-1", "vex_status": "affected"}],
         "triaged": [{"purl": "pkg:npm/b@1.0.0", "osv_id": "OSV-2", "in_kev": true,
             "vex_status": "not_affected", "triage": {"impact_statement": "Not used."}}],

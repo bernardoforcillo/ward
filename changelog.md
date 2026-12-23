@@ -4,6 +4,27 @@ All notable changes to this project will be documented here.
 
 ## Unreleased
 
+### Upgrading from 0.3.3
+
+These changes can alter the result of an existing gate or script. Workflows that use the Action as `@v0` get
+them with the release, without a change of their own. The sections below have the details.
+
+- **More can fail `--fail-on`, also the default `kev`.** Ward reads more packages (RPM, Java archives and more
+  lockfiles) and fills in missing severities. Known malicious packages fail every threshold except `none`.
+  Assess new findings, and record what does not concern you with `ward vex add`.
+- **More scans exit with 2:** an unread lockfile or package list, a CISA KEV catalog over 7 days old that cannot
+  be refreshed, and a file target Ward does not recognize. `--allow-partial` accepts incomplete scans, but
+  not an unknown target or a missing KEV catalog.
+- **`ward.openvex.json` at the root of the scanned directory is applied automatically.** Pass `--no-vex` where you
+  do not trust the directory, such as for pull requests of others.
+- **Fewer files:** no OpenVEX or CSAF file without findings, and no SARIF or CycloneDX VEX file without findings
+  after a scan that was incomplete or had nothing to look up. Check that the file exists before you upload it.
+- **Numbers can be `null` in JSON** and empty in Action outputs when the scan could not know them. Do not read
+  that as 0.
+- **`Wrote ...` messages are on `stderr`**, no longer on `stdout`.
+- **PURLs of some packages changed** (Debian, Ubuntu, Alpine, PyPI, Swift and Hex). The first comparison with an
+  older baseline shows them as changed. Store a new baseline after the update.
+
 ### Added
 - Ward records whether a lockfile lists a package only for development or tests (npm, pnpm, Poetry, uv, Pipenv,
   PDM, Composer, Maven, Gradle, `packages.config` and Mix), in the property `ward:dependency:scope`. Runtime
@@ -158,11 +179,15 @@ All notable changes to this project will be documented here.
   outdated one, and none is known; findings when none is known and packages could not be verified or files not
   read; what is newly exploited or removed without a baseline; and all numbers of findings after `--sbom-only`.
   In the JSON of a monorepo this concerns `summary.total_matches` and `summary.total_kev_hits`.
-- After an incomplete scan without open findings Ward writes no SARIF file, and without any findings no
-  CycloneDX VEX, because both would read as clean and an uploaded empty SARIF file closes all alerts of code
-  scanning. A file of an earlier scan is removed, and `ward report` exits with code 2.
+- After a scan without open findings that was incomplete, or had no component to look up, Ward writes no SARIF
+  file, and without any findings no CycloneDX VEX, because both would read as clean and an uploaded empty SARIF
+  file closes all alerts of code scanning. A file of an earlier scan is removed, and `ward report` exits with code 2.
 - `in_kev` is `null` in SARIF and MCP for a finding that is not marked when there was no current CISA KEV
   catalog. The Action output `looked-up` is also `false` when no component could be verified.
+- When the current scan has nothing to look up, for example for a wrong target, `ward review` counts the findings
+  of the baseline as not checked again instead of no longer observed, and the numbers of findings are unknown.
+- `ward review` lists findings by severity after the exploited ones. The Markdown says how many it does not
+  show and how severe they are.
 - When OSV cannot be reached after all retries, the scan stops asking it instead of waiting again for every batch
   and project. What was not asked for stays unverified.
 - CycloneDX output sets `scope: excluded` for packages that the lockfiles list only for tests.
@@ -315,6 +340,11 @@ All notable changes to this project will be documented here.
   ones have are reported as not read (exit code 2) instead of being ignored or taking minutes.
 
 ### Fixed
+- VEX: `fixed` for an identifier that several CVEs share no longer marks all of them as fixed, and `ward vex add`
+  asks for the CVE. A later `affected` or `under_investigation` for a distribution advisory such as `DSA-…`
+  reopens a finding that an older statement ruled out.
+- The cache example for GitHub Actions keeps the cached OSV answers instead of losing them on every run.
+- The release workflow stops when the tag and the version in `Cargo.toml` differ.
 - A VEX statement on one CVE closed the finding of another CVE when the advisories list both as aliases, such as
   CVE-2022-31042 and CVE-2022-31043 of guzzle. Each CVE is now decided on its own, and `ward vex add` leaves
   out an alias that also names another vulnerability of the package. For a finding with several CVEs, a

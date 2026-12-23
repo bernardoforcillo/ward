@@ -551,7 +551,8 @@ fn match_counts(
 
 /// The completion line of a scan that found nothing, but did not check everything it should have.
 fn incomplete_note(what: &str, total: usize, coverage: &Coverage) -> Option<String> {
-    (total == 0 && !coverage.is_complete()).then(|| {
+    let is_incomplete = coverage.not_looked_up || coverage.unverified > 0 || coverage.unread > 0;
+    (total == 0 && is_incomplete).then(|| {
         format!(
             "[!] {what} incomplete: no matches found, but {}.",
             coverage.gaps().join(" and ")

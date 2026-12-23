@@ -14,6 +14,9 @@ use ward_core::sanitize::markdown_code;
 
 use super::checks::{Reports, in_file};
 
+/// Findings that a Markdown review lists, so that it fits into a comment.
+const SHOWN: usize = 25;
+
 pub(super) fn load(path: &Path) -> io::Result<Report> {
     let bytes = fs::read(path).map_err(|e| in_file(&path.display(), &e))?;
     parse(&path.display(), &bytes)
@@ -248,7 +251,7 @@ fn markdown(r: &Review<'_>, reports: &Reports, mut out: impl Write) -> io::Resul
             out,
             "### {label} (showing up to 25)\n\nProject | Package | Advisory | Severity | Exploited | OSV fixed releases\n---|---|---|---|---|---"
         )?;
-        for row in r.changes.iter().take(25) {
+        for row in r.changes.iter().take(SHOWN) {
             let m = row.finding;
             let fixes = if m.fixed_versions.is_empty() {
                 "—".to_string()
@@ -270,6 +273,29 @@ fn markdown(r: &Review<'_>, reports: &Reports, mut out: impl Write) -> io::Resul
                     "—"
                 },
                 fixes
+            )?;
+        }
+        if let Some(rest) = r.changes.get(SHOWN..).filter(|rest| !rest.is_empty()) {
+            let ranks = [
+                (4, "critical"),
+                (3, "high"),
+                (2, "medium"),
+                (1, "low"),
+                (0, "unknown"),
+            ];
+            let counts = ranks.map(|(rank, name)| {
+                let count = rest
+                    .iter()
+                    .filter(|r| r.finding.severity_rank() == rank)
+                    .count();
+                (count > 0).then(|| format!("{count} {name}"))
+            });
+            let counts: Vec<String> = counts.into_iter().flatten().collect();
+            writeln!(
+                out,
+                "\n{} more not shown: {}. `ward review --json` lists all.",
+                rest.len(),
+                counts.join(", ")
             )?;
         }
         writeln!(

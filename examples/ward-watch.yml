@@ -60,16 +60,22 @@ jobs:
               coverage="$coverage unread=$(ward sbom diff "$sbom" "$sbom" --format json |
                 sed -n 's/^ *"unread_components": \([0-9]*\).*/\1/p' | tail -n 1)"
               accepted="$(cat "releases/$name.accepted" 2> /dev/null || true)"
-              case "$coverage" in
-                'components='[1-9]*' skipped=0 unread=0' | "$accepted") ;;
-                *)
-                  {
-                    echo "$name: not everything was looked up ($coverage). Once a person has"
-                    echo "assessed that, write the text in brackets to releases/$name.accepted."
-                  } | tee -a "$GITHUB_STEP_SUMMARY" >&2
-                  complete=no
-                  ;;
-              esac
+              if grep -qx 'looked-up=false' "$counts"; then
+                echo "$name: no component could be looked up ($coverage)." |
+                  tee -a "$GITHUB_STEP_SUMMARY" >&2
+                complete=no
+              else
+                case "$coverage" in
+                  'components='[1-9]*' skipped=0 unread=0' | "$accepted") ;;
+                  *)
+                    {
+                      echo "$name: not everything was looked up ($coverage). Once a person has"
+                      echo "assessed that, write the text in brackets to releases/$name.accepted."
+                    } | tee -a "$GITHUB_STEP_SUMMARY" >&2
+                    complete=no
+                    ;;
+                esac
+              fi
             else
               echo 'Not reviewed: see the log.' >> "$GITHUB_STEP_SUMMARY"
               complete=no

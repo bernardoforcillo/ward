@@ -129,6 +129,8 @@ fn no_document(
     }
     if components == 0 {
         text.push_str(", no components checked");
+    } else if coverage.nothing_to_check() {
+        text.push_str(", no component could be looked up");
     }
     let name = fmt.as_str();
     Some(match reads_as_clean {

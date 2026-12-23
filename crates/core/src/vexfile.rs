@@ -486,16 +486,25 @@ impl VexInput {
                     && (names_no_other_cve(a) || has_no_cve && m.merged_advisories.is_empty())
         };
         // One that keeps the finding open counts for all its CVEs through any alias: only what closes
-        // a finding has to say which CVE it is about.
+        // a finding, or calls it fixed, has to say which CVE it is about.
         let aliases: HashSet<String> = [&m.euvd_id]
             .into_iter()
             .flatten()
             .chain(&m.aliases)
             .map(|id| id.to_ascii_lowercase())
             .collect();
+        // An advisory that is also about other problems counts when the statement names none of them.
+        let shared: HashSet<String> = m
+            .merged_advisories
+            .iter()
+            .map(|other| other.id.to_ascii_lowercase())
+            .collect();
+        let names_a_cve = |a: &Assertion| a.ids.iter().any(|id| id.starts_with("cve-"));
         let keeps_open = |a: &Assertion| {
-            a.status != Status::NotAffected
-                && a.ids.iter().any(|id| aliases.contains(id))
+            a.status == Status::Open
+                && a.ids
+                    .iter()
+                    .any(|id| aliases.contains(id) || shared.contains(id) && !names_a_cve(a))
                 && !a.ids.iter().any(|id| lower_cves.contains(id))
         };
         // Statements on the whole advisory, and those on single CVEs of it.
@@ -1332,5 +1341,60 @@ mod tests {
         assert_eq!(open_after("CVE-2024-1", &["DSA-1"]), ["CVE-2024-2"]);
         assert_eq!(open_after("DEBIAN-CVE-2024-2", &[]), ["CVE-2024-1"]);
         assert_eq!(open_after("CVE-2024-3", &["DSA-1"]).len(), 2);
+    }
+
+    #[test]
+    fn a_statement_on_a_shared_advisory_reopens_but_does_not_call_every_cve_fixed() {
+        let purl = "pkg:deb/debian/x@1";
+        // Open CVEs, and what is said about them, after statements in the order of their dates.
+        let after = |cves: &[&str], statements: &[(&str, &[&str], &str)]| {
+            let found = json!({
+                "purl": purl, "osv_id": "OSV-1", "cve_id": cves[0], "upstream": cves,
+                "cves": cves.iter().map(|id| json!({"cve_id": id})).collect::<Vec<_>>(),
+                "aliases": ["SHARED-1"], "merged_advisories": [{"id": "DSA-1", "covers_others": true}],
+            });
+            let statements: Vec<Value> = (1..)
+                .zip(statements)
+                .map(|(day, (name, aliases, status))| {
+                    json!({
+                        "vulnerability": {"name": name, "aliases": aliases}, "status": status,
+                        "timestamp": format!("2026-01-0{day}T00:00:00Z"),
+                        "justification": "vulnerable_code_not_present", "products": [{"@id": purl}],
+                    })
+                })
+                .collect();
+            let vex =
+                json!({"@context": "https://openvex.dev/ns/v0.2.0", "statements": statements});
+            let mut result = result(vec![serde_json::from_value(found).expect("finding")]);
+            let vex = VexInput::parse(&vex.to_string()).expect("vex");
+            vex.apply(&mut result);
+            let open = result.matches.first();
+            open.map(|m| {
+                (
+                    m.vex_status.clone(),
+                    m.cves.iter().map(|c| c.vex_status.clone()).collect(),
+                )
+            })
+        };
+        type Said = Option<(Option<String>, Vec<Option<String>>)>;
+        let said = |status: &str| Some(status.to_string());
+        let one = ["CVE-2024-1"];
+        let ruled_out = ("CVE-2024-1", &[][..], "not_affected");
+        assert_eq!(after(&one, &[ruled_out]), None as Said);
+        let reopened: Said = after(&one, &[ruled_out, ("DSA-1", &[], "affected")]);
+        assert_eq!(reopened.expect("open").0, said("affected"));
+        // This one is about another problem of the advisory.
+        let other = ("CVE-2024-3", &["DSA-1"][..], "affected");
+        assert_eq!(after(&one, &[ruled_out, other]), None as Said);
+
+        let two = ["CVE-2024-1", "CVE-2024-2"];
+        let affected = ("CVE-2024-1", &[][..], "affected");
+        for fixed in [
+            ("SHARED-1", &[][..], "fixed"),
+            ("CVE-2024-9", &["SHARED-1"][..], "fixed"),
+        ] {
+            let open: Said = after(&two, &[affected, fixed]);
+            assert_eq!(open.expect("open").1, [said("affected"), None], "{fixed:?}");
+        }
     }
 }

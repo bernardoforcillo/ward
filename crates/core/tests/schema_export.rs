@@ -236,6 +236,9 @@ fn an_empty_scan_exports_only_documents_that_can_be_valid() {
             // Their schemas require at least one vulnerability statement.
             let error = format_payload(&empty, format).expect_err(name);
             assert!(error.to_string().contains("no findings"), "{error}");
+        } else if format == OutputFormat::Vex {
+            let error = format_payload(&empty, format).expect_err(name).to_string();
+            assert!(error.contains("no components checked"), "{error}");
         } else {
             export(&empty, format, &format!("empty-{name}"));
         }

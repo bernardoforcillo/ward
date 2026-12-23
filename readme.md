@@ -132,8 +132,8 @@ Source repository: [github.com/bernardoforcillo/ward](https://github.com/bernard
 | **Scan scope** | Docker-style context: `--dir`, `--exclude` / `.wardignore`, `--project` (see [Scope](#scope-context-exclusions-and-projects)) |
 | **Enrichment** | One `--enrich` list: `nvd`, `epss`, `euvd`, `licenses` (deps.dev), `hashes` (SHA-512 from registry archives) |
 | **Outputs** | Repeatable `-o` writes several files from one scan; `--bundle` writes a signed evidence bundle |
-| **Application ecosystems (25)** | Rust, JS/TS (npm/Yarn/pnpm/Bun/Deno), Python (pip/Poetry/uv/PDM/Pipenv), Go (+ `go.sum`), PHP, Java/Kotlin (Maven/Gradle), Ruby, .NET/NuGet, Dart/Flutter, Swift, Elixir, CocoaPods, R, Julia, Zig, Erlang, Crystal, Haskell, Perl, Terraform |
-| **C/C++ & Embedded / IoT (8)** | Conan, vcpkg, Arduino (`sketch.yaml`, `library.properties`), PlatformIO, ESP-IDF, Zephyr RTOS (`west.yml`), OpenWrt/Yocto (`opkg`) |
+| **Application ecosystems** | Rust, JS/TS (npm/Yarn/pnpm/Bun/Deno), Python (pip/Poetry/uv/PDM/Pipenv), Go (+ `go.sum`), PHP, Java/Kotlin (Maven/Gradle), Ruby, .NET/NuGet, Dart/Flutter, Swift, Elixir, CocoaPods, R, Julia, Zig, Erlang, Crystal, Haskell, Perl, Terraform |
+| **C/C++ & Embedded / IoT** | Conan, vcpkg, Arduino (`sketch.yaml`, `library.properties`), PlatformIO, ESP-IDF, Zephyr RTOS (`west.yml`), OpenWrt/Yocto (`opkg`) |
 | **OS & Container images** | `dpkg` (Debian/Ubuntu), `apk` (Alpine, Wolfi, Chainguard), `rpm` (see [RPM packages](#rpm-packages) for the distributions that are looked up), `opkg`, installed Python (`*.dist-info`), npm (`node_modules`) and Composer (`vendor/composer/installed.json`) packages, Java archives, Docker `save` tarballs, OCI Image Layouts (with `.wh.` whiteouts), remote OCI Distribution Spec v2 registries |
 | **Compiled binaries** | Go `BuildInfo` (main module, modules, `replace` directives, standard library; streamed so large binaries are covered) and Rust `cargo-auditable` (runtime crates only) |
 | **Caching** | Bundled WAL-mode SQLite cache (`~/.ward/cache.db`) with explicit `--allow-partial` gating |
@@ -426,8 +426,8 @@ jobs:
 ```
 
 Code scanning closes every alert that is missing in the next upload, and it does not read the `invocations`
-in which a SARIF file says that a scan failed. So after an incomplete scan without findings Ward writes no
-SARIF file, and removes the one of an earlier scan (unreleased; v0.3.3 writes an empty file). When an
+in which a SARIF file says that a scan failed. So after an incomplete scan without findings, or one
+without any component to look up, Ward writes no SARIF file, and removes the one of an earlier scan (unreleased; v0.3.3 writes an empty file). When an
 incomplete scan did find something, the file is written with `executionSuccessful: false` and a
 notification about what was not checked. Uploading it still closes the alerts it misses. To keep them, upload
 complete scans only, with the unreleased output `scan-exit-code`:
@@ -487,7 +487,7 @@ The unreleased Action exposes the outputs `components`, `findings`, `exploited`,
 `skipped`, `unverified`, `looked-up` and `scan-exit-code`. A baseline adds `newly-exploited`,
 `new-findings` and `removed-findings`. Read these with `${{ steps.ward.outputs.findings }}` after
 assigning `id: ward`. With `sbom-only`, or when no component could be looked up or verified, `looked-up` is `false`. The
-numbers of findings are empty instead of 0 when the scan was incomplete, and `exploited` and
+numbers of findings are empty instead of 0 when the scan was incomplete or had nothing to look up, and `exploited` and
 `newly-exploited` also without a current CISA KEV catalog, so do not read an empty value as 0. Other missing
 metrics indicate a failed review or missing scan.
 

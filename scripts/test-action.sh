@@ -24,9 +24,10 @@ export INPUT_BASELINE="$INPUT_OUTPUT" INPUT_OUTPUT="$tmp/current.json"
 : > "$GITHUB_STEP_SUMMARY"
 INPUT_SUMMARY=false sh scripts/action-entrypoint.sh
 test ! -s "$GITHUB_STEP_SUMMARY"
-grep -q '^newly-exploited=0$' "$GITHUB_OUTPUT"
-grep -q '^new-findings=0$' "$GITHUB_OUTPUT"
-grep -q '^removed-findings=0$' "$GITHUB_OUTPUT"
+# Nothing could be looked up, so no number is known.
+grep -q '^newly-exploited=$' "$GITHUB_OUTPUT"
+grep -q '^new-findings=$' "$GITHUB_OUTPUT"
+grep -q '^removed-findings=$' "$GITHUB_OUTPUT"
 status=0
 INPUT_BASELINE="$tmp/missing.json" sh scripts/action-entrypoint.sh || status=$?
 test "$status" = 2

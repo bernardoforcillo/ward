@@ -1188,7 +1188,8 @@ fn review_and_mcp_report_a_known_finding_that_became_exploited() {
         if let (Some(finding), Some(extra)) = (finding.as_object_mut(), exploited.as_object()) {
             finding.extend(extra.clone());
         }
-        json!({"target": ".", "scanned_at": "2026-01-01T00:00:00Z", "sbom": {}, "matches": [finding],
+        json!({"target": ".", "scanned_at": "2026-01-01T00:00:00Z", "matches": [finding],
+            "sbom": {"components": [{"name": "demo", "version": "1.2.0", "purl": "pkg:npm/demo@1.2.0"}]},
             "triaged": [{"purl": "pkg:npm/off@1.0.0", "osv_id": "OSV-2", "in_kev": true,
                 "vex_status": "not_affected", "triage": {"impact_statement": "Not used."}}]})
             .to_string()
@@ -1264,7 +1265,9 @@ fn review_and_mcp_report_a_known_finding_that_became_exploited() {
 fn review_names_the_cve_of_an_advisory_that_became_exploited() {
     let dir = tempdir().expect("tempdir");
     let scan = |second: Value| {
-        json!({"target": ".", "scanned_at": "2026-01-01T00:00:00Z", "sbom": {}, "matches": [{
+        let sbom =
+            json!({"components": [{"name": "x", "version": "1", "purl": "pkg:deb/debian/x@1"}]});
+        json!({"target": ".", "scanned_at": "2026-01-01T00:00:00Z", "sbom": sbom, "matches": [{
             "purl": "pkg:deb/debian/x@1", "osv_id": "DSA-1", "cve_id": "CVE-2024-0001",
             "in_kev": true, "kev_added_at": "2024-02-03T00:00:00Z",
             "cves": [
@@ -2644,17 +2647,58 @@ fn an_image_with_unread_rpm_packages_is_never_called_clean() {
 }
 
 #[test]
+fn a_long_review_says_how_severe_the_rest_is() {
+    let dir = tempdir().expect("tempdir");
+    let findings: Vec<Value> = (0..30)
+        .map(|n| {
+            let severity = if n == 29 { "CRITICAL" } else { "MEDIUM" };
+            json!({"purl": "pkg:npm/a@1.0.0", "osv_id": format!("OSV-{n}"), "severity": severity})
+        })
+        .collect();
+    let scan = json!({"target": ".", "scanned_at": "2026-01-01T00:00:00Z", "matches": findings,
+        "sbom": {"components": [{"name": "a", "version": "1.0.0", "purl": "pkg:npm/a@1.0.0"}]}});
+    fs::write(dir.path().join("report.json"), scan.to_string()).expect("write");
+    let out = ward_in(dir.path(), &["review", "report.json"]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("OSV-29"), "{text}");
+    assert!(text.contains("5 more not shown: 5 medium."), "{text}");
+}
+
+#[cfg(unix)]
+#[test]
+fn the_cache_example_keeps_the_answers_of_osv() {
+    let dir = tempdir().expect("tempdir");
+    let file = dir.path().join("ward-state/feeds.db");
+    fs::create_dir(dir.path().join("ward-state")).expect("mkdir");
+    let purl = "pkg:npm/a@1.0.0";
+    Cache::open(&file)
+        .expect("cache")
+        .save_osv(purl, &[])
+        .expect("osv");
+    let script = example_step("ward-cache.yml", "Retain current public advisory data only");
+    let out = Command::new("bash")
+        .args(["-e", "-c", &script])
+        .current_dir(dir.path())
+        .output()
+        .expect("run example");
+    assert!(out.status.success(), "{out:?}");
+    let cache = Cache::open(&file).expect("cache");
+    assert!(cache.get_osv(purl).expect("osv").is_some());
+}
+
+#[test]
 fn a_bundle_of_a_signed_sbom_is_intact_without_a_key_of_its_own() {
     let dir = tempdir().expect("tempdir");
     let cache = Cache::open(dir.path().join("cache.db")).expect("open cache");
     cache
         .save_kev_catalog(&json!({ "vulnerabilities": [{"cveID": "CVE-2020-0001"}] }))
         .expect("save kev");
+    cache.save_osv("pkg:npm/a@1.0.0", &[]).expect("save osv");
     drop(cache);
     let sbom = json!({
         "bomFormat": "CycloneDX", "specVersion": "1.6",
         "metadata": {"component": {"bom-ref": "app", "type": "application", "name": "app"}},
-        "components": []
+        "components": [{"type": "library", "name": "a", "version": "1.0.0", "purl": "pkg:npm/a@1.0.0"}]
     });
     let key = "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIAcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcH\n-----END PRIVATE KEY-----\n";
     let signed =
@@ -2874,9 +2918,8 @@ fn sbom_diff_lists_changes_and_never_hides_unread_entries() {
 fn example_step(file: &str, step: &str) -> String {
     let path = format!("{}/../../examples/{file}", env!("CARGO_MANIFEST_DIR"));
     let text = fs::read_to_string(path).expect("example");
-    let (_, rest) = text
-        .split_once(&format!("- name: {step}\n        run: |\n"))
-        .expect("step");
+    let (_, rest) = text.split_once(&format!("- name: {step}\n")).expect("step");
+    let (_, rest) = rest.split_once("        run: |\n").expect("commands");
     rest.lines()
         .map_while(|line| line.strip_prefix("          "))
         .map(|line| format!("{line}\n"))
@@ -2992,13 +3035,11 @@ fn the_release_watch_example_reports_newly_exploited_findings_until_they_are_ass
     let own = json!({"name": "own", "version": "1"});
     let known = json!({"name": "b", "version": "1.0.0", "purl": purl("b")});
     for (components, coverage) in [
-        (json!([own]), "components=1 skipped=1 unread=0"),
         (json!([known, own]), "components=2 skipped=1 unread=0"),
         (
             json!([known, {"version": "1"}, 5]),
             "components=1 skipped=0 unread=2",
         ),
-        (json!([]), "components=0 skipped=0 unread=0"),
     ] {
         let text = json!({"bomFormat": "CycloneDX", "specVersion": "1.6",
             "components": components});
@@ -3010,6 +3051,22 @@ fn the_release_watch_example_reports_newly_exploited_findings_until_they_are_ass
         fs::write(&accepted, format!("{coverage}\n")).expect("accept");
         assert_eq!(watch().0, Some(0), "{coverage}");
     }
+    // Nobody can accept that nothing at all was looked up.
+    for (components, coverage) in [
+        (json!([own]), "components=1 skipped=1 unread=0"),
+        (json!([]), "components=0 skipped=0 unread=0"),
+    ] {
+        let text = json!({"bomFormat": "CycloneDX", "specVersion": "1.6",
+            "components": components});
+        fs::write(&sbom, text.to_string()).expect("sbom");
+        fs::write(&accepted, format!("{coverage}\n")).expect("accept");
+        let (code, _, summary) = watch();
+        assert_eq!(code, Some(2), "{coverage}");
+        let note = format!("app-2: no component could be looked up ({coverage}).");
+        assert!(summary.contains(&note), "{summary}");
+    }
+    let text = json!({"bomFormat": "CycloneDX", "specVersion": "1.6", "components": [known]});
+    fs::write(&sbom, text.to_string()).expect("sbom");
 
     // A release that cannot be compared is no clean result.
     fs::remove_file(&baseline).expect("remove");

@@ -5,6 +5,7 @@ use crate::sbom::native::python::normalize_pypi_name;
 use crate::sbom::purl::comparable_purl;
 use crate::workspace::WorkspaceScanResult;
 use serde::{Deserialize, Serialize};
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// A JSON report from either scan mode.
@@ -237,15 +238,19 @@ impl<'a> Unchecked<'a> {
     /// Whether `m`, a finding of the baseline, was not looked for again. `coverage` is that of the
     /// current scan.
     fn has(&self, project: &'a str, m: &VulnMatch, coverage: &Coverage, unread_rpm: bool) -> bool {
+        if coverage.not_looked_up || coverage.nothing_to_check() {
+            return true;
+        }
+        if self.versions.contains(&(project, comparable_purl(&m.purl))) {
+            return false;
+        }
         let package = (project, any_version(&m.purl));
-        if coverage.not_looked_up || self.packages.contains(&package) {
+        if self.packages.contains(&package) {
             return true;
         }
         // Another version says that the package was updated only when no file is missing.
         let unread = coverage.unread > 0 || unread_rpm && m.purl.starts_with("pkg:rpm/");
-        if self.versions.contains(&(project, comparable_purl(&m.purl)))
-            || !unread && self.answered.contains(&package)
-        {
+        if !unread && self.answered.contains(&package) {
             return false;
         }
         // The package is gone, or in something that could not be read.
@@ -544,7 +549,11 @@ pub fn review<'a>(current: &'a Report, base: Option<&'a Report>) -> Review<'a> {
         .filter(|(key, m)| !old.open.covers(key, m))
         .map(|(key, m)| Finding::new(key, m))
         .collect();
-    changes.sort_by_key(|row| !row.finding.is_exploited());
+    // The most urgent ones first: a review shows only some of many.
+    changes.sort_by_key(|row| {
+        let severity = Reverse(row.finding.severity_rank());
+        (!row.finding.is_exploited(), severity)
+    });
     let newly_exploited = now
         .matches
         .iter()
@@ -625,7 +634,8 @@ mod tests {
 
     fn report(matches: Value) -> Report {
         serde_json::from_value(json!({
-            "target": ".", "scanned_at": "2026-01-01T00:00:00Z", "sbom": {}, "matches": matches,
+            "target": ".", "scanned_at": "2026-01-01T00:00:00Z", "matches": matches,
+            "sbom": {"components": [{"name": "x", "version": "1", "purl": "pkg:deb/debian/x@1"}]},
         }))
         .expect("report")
     }
@@ -670,7 +680,8 @@ mod tests {
         let open = report(json!([row]));
         let empty = report(json!([]));
         let triaged: Report = serde_json::from_value(json!({
-            "target": ".", "scanned_at": "2026-01-01T00:00:00Z", "sbom": {}, "triaged": [row],
+            "target": ".", "scanned_at": "2026-01-01T00:00:00Z", "triaged": [row],
+            "sbom": {"components": [{"name": "a", "version": "1.0.0", "purl": "pkg:npm/a@1.0.0"}]},
         }))
         .expect("report");
         for base in [&open, &empty, &triaged] {
@@ -770,6 +781,27 @@ mod tests {
             review.added_licenses,
             [(".", "pkg:pypi/Zope.interface@5.0", "ZPL-2.1")]
         );
+    }
+
+    #[test]
+    fn the_most_urgent_findings_come_first() {
+        let found = |id: &str, severity: &str| json!({"purl": "pkg:npm/a@1.0.0", "osv_id": id, "severity": severity});
+        let mut exploited = found("D", "LOW");
+        exploited["in_kev"] = json!(true);
+        let all = json!([
+            found("A", "MEDIUM"),
+            found("B", "LOW"),
+            found("C", "CRITICAL"),
+            exploited
+        ]);
+        let ids = |r: &Review| -> Vec<String> {
+            let ids = r
+                .changes
+                .iter()
+                .filter_map(|row| row.finding.osv_id.clone());
+            ids.collect()
+        };
+        assert_eq!(ids(&review(&report(all), None)), ["D", "C", "A", "B"]);
     }
 
     /// How many findings are new, newly exploited and removed.
@@ -892,6 +924,15 @@ mod tests {
         assert_eq!(checked.totals().removed, Some(1));
         assert_eq!(checked.not_checked_again, 0);
         assert!(!checked.nothing_to_check);
+        // A wrong target says nothing about the findings of the baseline.
+        let nothing = scan(false, json!({"sbom": {}}));
+        let wrong = review(&nothing, Some(&base));
+        assert!(wrong.nothing_to_check && wrong.removed.is_empty());
+        assert_eq!((wrong.findings, wrong.not_checked_again), (None, 1));
+        // The version of the finding has an answer, another one has none.
+        let two = json!([row("1.0.0")[0], row("2.0.0")[0]]);
+        let partly = json!({"sbom": {"components": two}, "unverified_components": row("2.0.0")});
+        assert_eq!(review(&scan(false, partly), Some(&base)).removed.len(), 1);
         assert!(review(&scan(false, json!({"sbom": {}})), None).nothing_to_check);
 
         // Also when the package has another version now, or cannot be read.
