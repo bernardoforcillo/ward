@@ -129,7 +129,7 @@ fn pairs(
         })
 }
 
-fn find_subslice(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
+pub(super) fn find_subslice(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
     let (first, last) = (*needle.first()?, *needle.last()?);
     let haystack = haystack.get(from..)?;
     pairs(haystack, needle.len() - 1, |a, b| {

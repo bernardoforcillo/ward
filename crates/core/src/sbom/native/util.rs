@@ -400,7 +400,7 @@ pub(crate) const MAX_REF_LEN: usize = 1024;
 /// from each library to each platform. Real files have a few hundred.
 const MAX_IMPLIED_BYTES: usize = 64 * 1024 * 1024;
 
-const TOO_MANY_IMPLIED: &str = "implies too many dependencies between its entries";
+pub(crate) const TOO_MANY_IMPLIED: &str = "implies too many dependencies between its entries";
 
 /// Memory of an edge to `target`.
 fn edge_size(target: &str) -> usize {
@@ -426,7 +426,7 @@ impl EdgeBudget {
     }
 
     /// Count an edge to `target`, unless it does not fit any more.
-    fn take(&self, target: &str) -> bool {
+    pub(crate) fn take(&self, target: &str) -> bool {
         let mut left = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let rest = left.checked_sub(edge_size(target));
         *left = rest.unwrap_or(*left);

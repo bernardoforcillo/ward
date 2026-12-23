@@ -7,7 +7,8 @@
 use serde_json::Value;
 
 use crate::models::Component;
-use crate::sbom::native::python::make_pypi_component;
+use crate::sbom::native::javascript::describe_from_manifest;
+use crate::sbom::native::python::parse_installed_metadata;
 use crate::sbom::native::util::make_library_component;
 
 /// Kind of installed-package metadata file.
@@ -50,36 +51,6 @@ pub fn installed_kind(path: &str) -> Option<InstalledKind> {
     None
 }
 
-/// Read single-line RFC 822 style headers from a Python `METADATA` / `PKG-INFO` document.
-fn metadata_header<'a>(text: &'a str, key: &str) -> Option<&'a str> {
-    let prefix = format!("{key}:");
-    for line in text.lines() {
-        if line.trim().is_empty() {
-            break; // end of headers; the long description follows
-        }
-        if let Some(value) = line.strip_prefix(&prefix) {
-            let value = value.trim();
-            if !value.is_empty() && value != "UNKNOWN" {
-                return Some(value);
-            }
-        }
-    }
-    None
-}
-
-fn parse_python_metadata(text: &str) -> Option<Component> {
-    let name = metadata_header(text, "Name")?;
-    let version = metadata_header(text, "Version")?;
-    let mut comp = make_pypi_component(name, version, None);
-    // Prefer an SPDX expression; accept a short single-line `License:` only (it may hold full text).
-    let license = metadata_header(text, "License-Expression")
-        .or_else(|| metadata_header(text, "License").filter(|l| l.len() <= 64 && !l.contains(' ')));
-    if let Some(license) = license {
-        comp.licenses.push(license.to_string());
-    }
-    Some(comp)
-}
-
 fn parse_npm_package_json(text: &str) -> Option<Component> {
     let value: Value = serde_json::from_str(text).ok()?;
     let name = value.get("name")?.as_str()?.trim();
@@ -88,27 +59,29 @@ fn parse_npm_package_json(text: &str) -> Option<Component> {
         return None;
     }
     let mut comp = make_library_component(name, version, &format!("pkg:npm/{name}@{version}"));
-    let license = value.get("license").and_then(|l| {
-        l.as_str().map(ToString::to_string).or_else(|| {
-            l.get("type")
-                .and_then(Value::as_str)
-                .map(ToString::to_string)
-        })
-    });
-    if let Some(license) = license.filter(|l| !l.trim().is_empty()) {
-        comp.licenses.push(license);
+    if let Some(manifest) = value.as_object() {
+        describe_from_manifest(&mut comp, manifest);
     }
     Some(comp)
 }
 
-/// Parse installed-package metadata into a component tagged as installed (not locked).
+/// Parse installed-package metadata into a component tagged as installed (not locked), with the
+/// license, creator and repository it states.
 pub fn parse_installed(kind: InstalledKind, text: &str) -> Option<Component> {
-    let mut comp = match kind {
-        InstalledKind::PythonMetadata => parse_python_metadata(text),
-        InstalledKind::NpmPackageJson => parse_npm_package_json(text),
+    parse_with_requirements(kind, text).map(|(comp, _)| comp)
+}
+
+/// Like [`parse_installed`], with the `Requires-Dist` entries of a Python package.
+pub(super) fn parse_with_requirements(
+    kind: InstalledKind,
+    text: &str,
+) -> Option<(Component, Vec<String>)> {
+    let (mut comp, requires) = match kind {
+        InstalledKind::PythonMetadata => parse_installed_metadata(text),
+        InstalledKind::NpmPackageJson => parse_npm_package_json(text).map(|c| (c, Vec::new())),
     }?;
     mark_installed(&mut comp);
-    Some(comp)
+    Some((comp, requires))
 }
 
 /// What a `package.json` says about the package it is in.
@@ -243,6 +216,87 @@ mod tests {
         assert!(!npm("app/package.json"));
         assert!(!npm("app/node_modules/express/lib/package.json"));
         assert!(!npm("app/node_modules/@scope/package.json"));
+    }
+
+    #[test]
+    fn installed_packages_have_the_license_and_creator_they_state() {
+        let python = |headers: &str| {
+            let text = format!("Name: a\nVersion: 1\n{headers}\n\nAuthor: not a header\n");
+            let c = parse_installed(InstalledKind::PythonMetadata, &text).expect("python");
+            let creator = c.supplier.map(|s| (s.name, s.email.unwrap_or_default()));
+            (c.licenses.join(","), creator.unwrap_or_default())
+        };
+        let mit = "Classifier: License :: OSI Approved :: MIT License";
+        for (headers, license, name, email) in [
+            (mit, "MIT", "", ""),
+            (
+                "License: New BSD\nAuthor: Jane\nAuthor-email: j@a.example, k@a.example",
+                "BSD-3-Clause",
+                "Jane",
+                "j@a.example",
+            ),
+            (
+                "License: BSD\nClassifier: License :: OSI Approved :: BSD License",
+                "BSD",
+                "",
+                "",
+            ),
+            (&format!("License: see file\n{mit}"), "MIT", "", ""),
+            (&format!("License: ISC\n{mit}"), "ISC", "", ""),
+            // They contradict each other.
+            (&format!("License: GPL\n{mit}"), "GPL,MIT", "", ""),
+            (
+                &format!("License: Proprietary\n{mit}"),
+                "Proprietary,MIT",
+                "",
+                "",
+            ),
+            // A whole text, with an empty line in it.
+            (
+                &format!("License: Copyright (c) Jane\n        \n        Permission\n{mit}"),
+                "MIT",
+                "",
+                "",
+            ),
+            (
+                "License: Copyright (c) Jane\n        Permission",
+                "",
+                "",
+                "",
+            ),
+            (
+                "Author-email: \"Doe, Jane\" <j@a.example>",
+                "",
+                "Doe, Jane",
+                "j@a.example",
+            ),
+            ("Maintainer: Kim", "", "Kim", ""),
+        ] {
+            let creator = (name.to_string(), email.to_string());
+            assert_eq!(python(headers), (license.to_string(), creator), "{headers}");
+        }
+
+        let npm = |fields: &str| {
+            let text = format!(r#"{{"name":"a","version":"1.0.0",{fields}}}"#);
+            parse_installed(InstalledKind::NpmPackageJson, &text).expect("npm")
+        };
+        for (fields, licenses) in [
+            (r#""licenses":[{"type":"Apache 2.0"}]"#, &["Apache-2.0"][..]),
+            (
+                r#""licenses":[{"type":"MIT"},{"type":"GPL-2.0-only"}]"#,
+                &["MIT OR GPL-2.0-only"],
+            ),
+            (r#""licenses":["MIT","Custom"]"#, &["MIT", "Custom"]),
+            (r#""licenses":"MIT""#, &["MIT"]),
+            (r#""license":{"type":"MIT"},"licenses":["ISC"]"#, &["MIT"]),
+            (r#""license":7"#, &[]),
+        ] {
+            assert_eq!(npm(fields).licenses, licenses, "{fields}");
+        }
+        let c = npm(r#""author":"Jane <j@a.example>","repository":"github:jane/a""#);
+        let creator = c.supplier.expect("creator");
+        assert_eq!(creator.email.as_deref(), Some("j@a.example"));
+        assert_eq!(creator.url.as_deref(), Some("https://github.com/jane/a"));
     }
 
     #[test]

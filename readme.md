@@ -134,7 +134,7 @@ Source repository: [github.com/bernardoforcillo/ward](https://github.com/bernard
 | **Outputs** | Repeatable `-o` writes several files from one scan; `--bundle` writes a signed evidence bundle |
 | **Application ecosystems** | Rust, JS/TS (npm/Yarn/pnpm/Bun/Deno), Python (pip/Poetry/uv/PDM/Pipenv), Go (+ `go.sum`), PHP, Java/Kotlin (Maven/Gradle), Ruby, .NET/NuGet, Dart/Flutter, Swift, Elixir, CocoaPods, R, Julia, Zig, Erlang, Crystal, Haskell, Perl, Terraform |
 | **C/C++ & Embedded / IoT** | Conan, vcpkg, Arduino (`sketch.yaml`, `library.properties`), PlatformIO, ESP-IDF, Zephyr RTOS (`west.yml`), OpenWrt/Yocto (`opkg`) |
-| **OS & Container images** | `dpkg` (Debian/Ubuntu), `apk` (Alpine, Wolfi, Chainguard), `rpm` (see [RPM packages](#rpm-packages) for the distributions that are looked up), `opkg`, installed Python (`*.dist-info`), npm (`node_modules`) and Composer (`vendor/composer/installed.json`) packages, Java archives, Docker `save` tarballs, OCI Image Layouts (with `.wh.` whiteouts), remote OCI Distribution Spec v2 registries |
+| **OS & Container images** | `dpkg` (Debian/Ubuntu), `apk` (Alpine, Wolfi, Chainguard), `rpm` (see [RPM packages](#rpm-packages) for the distributions that are looked up), `opkg`, installed Python (`*.dist-info`), npm (`node_modules`) and Composer (`vendor/composer/installed.json`) packages, Java archives, runtimes and servers without a package (Node.js, Python, Java, PHP, Ruby, nginx, httpd, PostgreSQL, memcached), Bitnami SPDX files, Docker `save` tarballs, OCI Image Layouts (with `.wh.` whiteouts), remote OCI Distribution Spec v2 registries |
 | **Compiled binaries** | Go `BuildInfo` (main module, modules, `replace` directives, standard library; streamed so large binaries are covered) and Rust `cargo-auditable` (runtime crates only) |
 | **Caching** | Bundled WAL-mode SQLite cache (`~/.ward/cache.db`) with explicit `--allow-partial` gating |
 | **Runtime dependencies** | None (single executable; no Syft, no Docker daemon, no system SQLite or OpenSSL) |
@@ -821,6 +821,26 @@ exit code. In a shell pipeline you only see it with `set -o pipefail`.
 - **Applications in images:** the `package.json` of an application is listed when `node_modules` or a
   lockfile lies next to it. Only Ghost, Ghost-CLI and Yarn in the folders of their installers get a PURL,
   because any other project can have the name of an npm package by chance.
+- **Runtimes without a package:** official images often install Node.js, Python, Java, PHP, Ruby, nginx, httpd,
+  PostgreSQL or memcached without a package of the distribution. Ward recognizes the program by its file name
+  and takes the version only from what the program or a file of its installation states. It gets a PURL such
+  as `pkg:generic/node@22.24.0`, the paths in `ward:binary_path`, and the file that states the version in
+  `ward:version_file`. OSV has no advisories for generic packages, so Ward compares the version with those that
+  Bitnami publishes for releases of the same project, and a warning says that some may be missing. The same is
+  done for these PURLs in an SBOM that Ward reads. BusyBox has no advisories there, and Redis, Valkey,
+  HAProxy, MySQL, MariaDB and MongoDB do not state their version in a form that Ward reads: they are listed
+  without a PURL, and a warning says that they were not looked up. A program that a package of the distribution
+  or of Bitnami installed is listed only as that package. If the image has no list of the package's files,
+  the name and the version must agree. A program whose version differs from that of its package, or whose
+  content is not the one the package lists, is listed as well.
+- **Bitnami images:** Ward reads the SPDX files in `/opt/bitnami` with the packages, licenses and what contains
+  them. OSV has advisories for only some of these packages, which a warning says. Ward looks up the version
+  with its build number and the release, and leaves out advisories whose ranges exclude the build.
+- **Installed Python and npm packages** in images have the license, creator and repository that their metadata
+  states, and depend on the packages that Python or Node.js would load for them. A license name that can
+  mean several licenses, such as `BSD`, stays as it is, unless a Python classifier says which one is meant. If the
+  stated license and the classifier contradict each other, both are listed. A Python requirement whose marker
+  Ward cannot decide gives no dependency.
 - **Lockfiles in images** also list packages that are not installed, such as development packages. Ward
   leaves out registry packages that are found nowhere in the image, but only when it is certain that the
   lockfile was installed next to it: `node_modules` has the record of npm 7 or later, pnpm, Yarn Classic or
@@ -1018,7 +1038,9 @@ not mean that these packages have no known vulnerabilities.
 - **Vendored or statically linked C/C++ libraries** inside binaries are not detected.
 - **Executables without build information**, such as Rust binaries built without `cargo-auditable`,
   Go binaries whose build information was removed (`strip` keeps it) or files packed with UPX, are not
-  listed, and no warning names them.
+  listed, and no warning names them. In images, the programs under "Runtimes without a package" in
+  [Supported ecosystems and targets](#supported-ecosystems-and-targets) are the exception, if their file has its usual
+  name. In directories they are not recognized either.
 - **Large executables:** one over 2 GiB outside an image, `cargo-auditable` data over 4 MiB (over 1 MiB as
   stored in an executable over 32 MiB), and executables with far more compressed data than real ones have
   are reported as not read (exit code 2).

@@ -4,11 +4,12 @@
 //! has now. One that `pip` or `npm` replaced later has another digest and belongs to none.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::LazyLock;
 
 use sha2::{Digest as _, Sha256};
 
 use crate::models::{Component, DISTRIBUTION_PACKAGE_PROP};
-use crate::sbom::native::util::decode_base64;
+use crate::sbom::native::util::{decode_base64, encode_hex};
 
 /// Digest of a file, with the algorithm the package database uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,6 +46,15 @@ impl FileDigest {
         })
     }
 
+    /// In hexadecimal, of which the length shows the algorithm.
+    fn hex(&self) -> String {
+        match self {
+            Self::Md5(digest) => encode_hex(digest),
+            Self::Sha1(digest) => encode_hex(digest),
+            Self::Sha256(digest) => encode_hex(digest),
+        }
+    }
+
     fn is_of(&self, content: &[u8]) -> bool {
         match self {
             Self::Md5(digest) => md5(content) == *digest,
@@ -66,40 +76,76 @@ fn for_each_block(content: &[u8], length: [u8; 8], mut block: impl FnMut(&[u8; 6
     tail[..end].as_chunks::<64>().0.iter().for_each(block);
 }
 
-/// MD5 (RFC 1321), which `dpkg` lists. It only tells whether a file was replaced: whoever builds the
-/// image writes the list too.
-fn md5(content: &[u8]) -> [u8; 16] {
+const MD5_START: [u32; 4] = [0x6745_2301, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476];
+const SHA1_START: [u32; 5] = [
+    0x6745_2301,
+    0xefcd_ab89,
+    0x98ba_dcfe,
+    0x1032_5476,
+    0xc3d2_e1f0,
+];
+
+fn md5_block(state: &mut [u32; 4], block: &[u8; 64]) {
     const SHIFTS: [[u32; 4]; 4] = [
         [7, 12, 17, 22],
         [5, 9, 14, 20],
         [4, 11, 16, 23],
         [6, 10, 15, 21],
     ];
-    let constants: [u32; 64] =
-        std::array::from_fn(|i| ((i as f64 + 1.0).sin().abs() * 4_294_967_296.0) as u32);
-    let mut state = [0x6745_2301u32, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476];
-    let bits = (content.len() as u64).wrapping_mul(8);
-    for_each_block(content, bits.to_le_bytes(), |block| {
-        let words = block.as_chunks::<4>().0;
-        let [mut a, mut b, mut c, mut d] = state;
-        for i in 0..64 {
-            let (mix, word) = match i / 16 {
-                0 => ((b & c) | (!b & d), i),
-                1 => ((d & b) | (!d & c), 5 * i + 1),
-                2 => (b ^ c ^ d, 3 * i + 5),
-                _ => (c ^ (b | !d), 7 * i),
-            };
-            let sum = a
-                .wrapping_add(mix)
-                .wrapping_add(constants[i])
-                .wrapping_add(u32::from_le_bytes(words[word % 16]));
-            let rotated = sum.rotate_left(SHIFTS[i / 16][i % 4]);
-            (a, d, c, b) = (d, c, b, b.wrapping_add(rotated));
-        }
-        for (part, add) in state.iter_mut().zip([a, b, c, d]) {
-            *part = part.wrapping_add(add);
-        }
+    static CONSTANTS: LazyLock<[u32; 64]> = LazyLock::new(|| {
+        std::array::from_fn(|i| ((i as f64 + 1.0).sin().abs() * 4_294_967_296.0) as u32)
     });
+    let words = block.as_chunks::<4>().0;
+    let [mut a, mut b, mut c, mut d] = *state;
+    for i in 0..64 {
+        let (mix, word) = match i / 16 {
+            0 => ((b & c) | (!b & d), i),
+            1 => ((d & b) | (!d & c), 5 * i + 1),
+            2 => (b ^ c ^ d, 3 * i + 5),
+            _ => (c ^ (b | !d), 7 * i),
+        };
+        let sum = a
+            .wrapping_add(mix)
+            .wrapping_add(CONSTANTS[i])
+            .wrapping_add(u32::from_le_bytes(words[word % 16]));
+        let rotated = sum.rotate_left(SHIFTS[i / 16][i % 4]);
+        (a, d, c, b) = (d, c, b, b.wrapping_add(rotated));
+    }
+    for (part, add) in state.iter_mut().zip([a, b, c, d]) {
+        *part = part.wrapping_add(add);
+    }
+}
+
+fn sha1_block(state: &mut [u32; 5], block: &[u8; 64]) {
+    let mut words = [0u32; 80];
+    for (word, bytes) in words.iter_mut().zip(block.as_chunks::<4>().0) {
+        *word = u32::from_be_bytes(*bytes);
+    }
+    for i in 16..80 {
+        words[i] = (words[i - 3] ^ words[i - 8] ^ words[i - 14] ^ words[i - 16]).rotate_left(1);
+    }
+    let [mut a, mut b, mut c, mut d, mut e] = *state;
+    for (i, word) in words.iter().enumerate() {
+        let (mix, constant) = match i / 20 {
+            0 => ((b & c) | (!b & d), 0x5a82_7999),
+            1 => (b ^ c ^ d, 0x6ed9_eba1),
+            2 => ((b & c) | (b & d) | (c & d), 0x8f1b_bcdc),
+            _ => (b ^ c ^ d, 0xca62_c1d6u32),
+        };
+        let sum = a
+            .rotate_left(5)
+            .wrapping_add(mix)
+            .wrapping_add(e)
+            .wrapping_add(constant)
+            .wrapping_add(*word);
+        (e, d, c, b, a) = (d, c, b.rotate_left(30), a, sum);
+    }
+    for (part, add) in state.iter_mut().zip([a, b, c, d, e]) {
+        *part = part.wrapping_add(add);
+    }
+}
+
+fn md5_bytes(state: [u32; 4]) -> [u8; 16] {
     let mut out = [0; 16];
     for (bytes, part) in out.as_chunks_mut::<4>().0.iter_mut().zip(state) {
         *bytes = part.to_le_bytes();
@@ -107,49 +153,78 @@ fn md5(content: &[u8]) -> [u8; 16] {
     out
 }
 
-/// SHA-1 (FIPS 180-4), which `apk` lists.
-fn sha1(content: &[u8]) -> [u8; 20] {
-    let mut state = [
-        0x6745_2301u32,
-        0xefcd_ab89,
-        0x98ba_dcfe,
-        0x1032_5476,
-        0xc3d2_e1f0,
-    ];
-    let bits = (content.len() as u64).wrapping_mul(8);
-    for_each_block(content, bits.to_be_bytes(), |block| {
-        let mut words = [0u32; 80];
-        for (word, bytes) in words.iter_mut().zip(block.as_chunks::<4>().0) {
-            *word = u32::from_be_bytes(*bytes);
-        }
-        for i in 16..80 {
-            words[i] = (words[i - 3] ^ words[i - 8] ^ words[i - 14] ^ words[i - 16]).rotate_left(1);
-        }
-        let [mut a, mut b, mut c, mut d, mut e] = state;
-        for (i, word) in words.iter().enumerate() {
-            let (mix, constant) = match i / 20 {
-                0 => ((b & c) | (!b & d), 0x5a82_7999),
-                1 => (b ^ c ^ d, 0x6ed9_eba1),
-                2 => ((b & c) | (b & d) | (c & d), 0x8f1b_bcdc),
-                _ => (b ^ c ^ d, 0xca62_c1d6u32),
-            };
-            let sum = a
-                .rotate_left(5)
-                .wrapping_add(mix)
-                .wrapping_add(e)
-                .wrapping_add(constant)
-                .wrapping_add(*word);
-            (e, d, c, b, a) = (d, c, b.rotate_left(30), a, sum);
-        }
-        for (part, add) in state.iter_mut().zip([a, b, c, d, e]) {
-            *part = part.wrapping_add(add);
-        }
-    });
+fn sha1_bytes(state: [u32; 5]) -> [u8; 20] {
     let mut out = [0; 20];
     for (bytes, part) in out.as_chunks_mut::<4>().0.iter_mut().zip(state) {
         *bytes = part.to_be_bytes();
     }
     out
+}
+
+/// MD5 (RFC 1321), which `dpkg` lists. It only tells whether a file was replaced: whoever builds the
+/// image writes the list too.
+fn md5(content: &[u8]) -> [u8; 16] {
+    let mut state = MD5_START;
+    let bits = (content.len() as u64).wrapping_mul(8);
+    for_each_block(content, bits.to_le_bytes(), |block| {
+        md5_block(&mut state, block)
+    });
+    md5_bytes(state)
+}
+
+/// SHA-1 (FIPS 180-4), which `apk` lists.
+fn sha1(content: &[u8]) -> [u8; 20] {
+    let mut state = SHA1_START;
+    let bits = (content.len() as u64).wrapping_mul(8);
+    for_each_block(content, bits.to_be_bytes(), |block| {
+        sha1_block(&mut state, block)
+    });
+    sha1_bytes(state)
+}
+
+/// MD5 and SHA-1 of a file that is read in parts.
+pub(crate) struct ContentHasher {
+    md5: [u32; 4],
+    sha1: [u32; 5],
+    /// What does not fill a block yet.
+    rest: Vec<u8>,
+    length: u64,
+}
+
+impl ContentHasher {
+    pub(crate) fn new() -> Self {
+        Self {
+            md5: MD5_START,
+            sha1: SHA1_START,
+            rest: Vec::new(),
+            length: 0,
+        }
+    }
+
+    pub(crate) fn update(&mut self, content: &[u8]) {
+        self.length = self.length.wrapping_add(content.len() as u64);
+        self.rest.extend_from_slice(content);
+        let (blocks, rest) = self.rest.as_chunks::<64>();
+        for block in blocks {
+            md5_block(&mut self.md5, block);
+            sha1_block(&mut self.sha1, block);
+        }
+        let done = self.rest.len() - rest.len();
+        self.rest.drain(..done);
+    }
+
+    /// Both digests in hexadecimal, for [`Owners::was_replaced`].
+    pub(crate) fn finish(mut self) -> String {
+        let bits = self.length.wrapping_mul(8);
+        for_each_block(&self.rest, bits.to_le_bytes(), |block| {
+            md5_block(&mut self.md5, block);
+        });
+        for_each_block(&self.rest, bits.to_be_bytes(), |block| {
+            sha1_block(&mut self.sha1, block);
+        });
+        let (md5, sha1) = (md5_bytes(self.md5), sha1_bytes(self.sha1));
+        format!("{} {}", encode_hex(&md5), encode_hex(&sha1))
+    }
 }
 
 /// The file in which an installer of Python packages leaves its name, next to the metadata at
@@ -289,6 +364,27 @@ impl Owners {
         if let Some(path) = file {
             self.add(&path, None, "");
         }
+    }
+
+    /// PURL of the package that lists the file at `path`, whatever it holds now. Empty when several
+    /// do, or when Ward does not know the package.
+    pub(crate) fn lists(&self, path: &str) -> Option<&str> {
+        let owner = self.0.get(path)?.as_ref();
+        Some(owner.map_or("", |(_, package)| package.as_str()))
+    }
+
+    /// Whether the package that lists the file at `path` lists another digest than those the file has
+    /// now, given in hexadecimal.
+    pub(crate) fn was_replaced<'d>(
+        &self,
+        path: &str,
+        mut digests: impl Iterator<Item = &'d str>,
+    ) -> bool {
+        let Some(Some((listed, _))) = self.0.get(path) else {
+            return false;
+        };
+        let listed = listed.hex();
+        digests.any(|digest| digest.len() == listed.len() && digest != listed)
     }
 
     /// PURL of the package that installed the file at `path`, whose `content` or digest is given.
@@ -454,6 +550,9 @@ mod tests {
             let text = vec![b'a'; length];
             assert_eq!(hex(&md5(&text)), of_md5, "{length}");
             assert_eq!(hex(&sha1(&text)), of_sha1, "{length}");
+            let mut parts = ContentHasher::new();
+            text.chunks(7).for_each(|part| parts.update(part));
+            assert_eq!(parts.finish(), format!("{of_md5} {of_sha1}"), "{length}");
         }
     }
 

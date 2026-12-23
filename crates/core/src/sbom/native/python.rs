@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use crate::models::{Completeness, Component, DependencyScope, SbomEntity};
 use crate::sbom::cyclonedx::component_ref;
+use crate::sbom::native::license_names;
 use crate::sbom::native::util::{
     Known, VCS_URL_PROP, derive_scopes, make_skipped_component, mark_private_registry,
     normalize_vcs_url, parse_author_entity, public_vcs_url, record_archive, record_filename,
@@ -1181,9 +1182,41 @@ fn pep440_public(version: &str) -> Option<String> {
 #[derive(Debug, Default)]
 struct DistInfoMeta {
     version: Option<String>,
-    license: Option<String>,
+    licenses: Vec<String>,
     supplier: Option<SbomEntity>,
     vcs_url: Option<String>,
+    requires: Vec<String>,
+}
+
+/// Name and version that the metadata of an installed package states, the requirements in it, and
+/// a component with the license, creator and repository.
+pub(super) fn parse_installed_metadata(content: &str) -> Option<(Component, Vec<String>)> {
+    let (name, meta) = parse_dist_info_metadata(content)?;
+    let mut comp = make_pypi_component(&name, meta.version.as_deref()?, None);
+    comp.licenses = meta.licenses;
+    comp.supplier = meta.supplier;
+    if let Some(vcs) = meta.vcs_url {
+        comp.properties.insert(VCS_URL_PROP.to_string(), vcs);
+    }
+    Some((comp, meta.requires))
+}
+
+/// Who `Author-email` or `Maintainer-email` names first, and with an address alone the `name` from
+/// the field beside it.
+fn first_contact(emails: &str, name: Option<&str>, url: Option<String>) -> Option<SbomEntity> {
+    let mut is_quoted = false;
+    let first = emails.split(|c: char| {
+        is_quoted ^= c == '"';
+        c == ',' && !is_quoted
+    });
+    let first = first.into_iter().next()?.replace('"', "");
+    let mut entity = parse_author_entity(&first, url)?;
+    if entity.email.is_none() && entity.name.contains('@') {
+        let email = std::mem::take(&mut entity.name);
+        entity.name = name.unwrap_or(&email).to_string();
+        entity.email = Some(email);
+    }
+    Some(entity)
 }
 
 fn parse_dist_info_metadata(content: &str) -> Option<(String, DistInfoMeta)> {
@@ -1191,6 +1224,8 @@ fn parse_dist_info_metadata(content: &str) -> Option<(String, DistInfoMeta)> {
     let mut version: Option<String> = None;
     let mut license_expr: Option<String> = None;
     let mut license: Option<String> = None;
+    let mut classifiers: Vec<&str> = Vec::new();
+    let mut requires: Vec<String> = Vec::new();
     let mut author: Option<String> = None;
     let mut author_email: Option<String> = None;
     let mut maintainer: Option<String> = None;
@@ -1198,9 +1233,10 @@ fn parse_dist_info_metadata(content: &str) -> Option<(String, DistInfoMeta)> {
     let mut homepage: Option<String> = None;
     let mut vcs_url: Option<String> = None;
 
-    for raw_line in content.lines() {
-        // RFC 822 headers end at the first blank line.
-        if raw_line.trim().is_empty() {
+    let mut lines = content.lines().peekable();
+    while let Some(raw_line) = lines.next() {
+        // RFC 822 headers end at the first empty line. One of spaces belongs to a license text.
+        if raw_line.is_empty() {
             break;
         }
         if raw_line.starts_with(' ') || raw_line.starts_with('\t') {
@@ -1219,8 +1255,13 @@ fn parse_dist_info_metadata(content: &str) -> Option<(String, DistInfoMeta)> {
             "Version" => version = Some(val.to_string()),
             "License-Expression" => license_expr = Some(val.to_string()),
             "License" if val.len() <= 80 && !val.eq_ignore_ascii_case("NONE") => {
-                license = Some(val.to_string());
+                // The first line of a whole text is no name.
+                let has_more = lines.peek().is_some_and(|l| l.starts_with([' ', '\t']));
+                license =
+                    license_names::to_spdx(val).or_else(|| (!has_more).then(|| val.to_string()));
             }
+            "Classifier" if val.starts_with("License ::") => classifiers.push(val),
+            "Requires-Dist" => requires.push(val.to_string()),
             "Author" => author = Some(val.to_string()),
             "Author-email" => author_email = Some(val.to_string()),
             "Maintainer" => maintainer = Some(val.to_string()),
@@ -1253,30 +1294,45 @@ fn parse_dist_info_metadata(content: &str) -> Option<(String, DistInfoMeta)> {
     let fallback_url = vcs_url.clone().or(homepage);
     let supplier = author_email
         .as_deref()
-        .and_then(|s| parse_author_entity(s.split(',').next().unwrap_or(s), fallback_url.clone()))
+        .and_then(|s| first_contact(s, author.as_deref(), fallback_url.clone()))
         .or_else(|| {
             author
                 .as_deref()
                 .and_then(|s| parse_author_entity(s, fallback_url.clone()))
         })
         .or_else(|| {
-            maintainer_email.as_deref().and_then(|s| {
-                parse_author_entity(s.split(',').next().unwrap_or(s), fallback_url.clone())
-            })
+            maintainer_email
+                .as_deref()
+                .and_then(|s| first_contact(s, maintainer.as_deref(), fallback_url.clone()))
         })
         .or_else(|| {
             maintainer
                 .as_deref()
                 .and_then(|s| parse_author_entity(s, fallback_url.clone()))
         });
+    let licenses = match (license_expr, license) {
+        (Some(expression), _) => vec![expression],
+        (None, Some(stated)) if license_names::to_spdx(&stated).is_some() => vec![stated],
+        // A classifier says more than a text such as `BSD` or none. Where they contradict each other,
+        // nothing tells which one is right.
+        (None, stated) => {
+            let classified = license_names::of_classifiers(&classifiers);
+            let stated = stated.filter(|stated| {
+                let id = classified.as_deref();
+                !id.is_some_and(|id| license_names::refines(id, stated))
+            });
+            stated.into_iter().chain(classified).collect()
+        }
+    };
 
     Some((
         pkg_name,
         DistInfoMeta {
             version,
-            license: license_expr.or(license),
+            licenses,
             supplier,
             vcs_url,
+            requires,
         },
     ))
 }
@@ -1384,10 +1440,8 @@ pub(crate) fn enrich_python_components_from_venv(root: &Path, components: &mut [
         let Some((_, meta)) = same.or_else(build) else {
             continue;
         };
-        if comp.licenses.is_empty()
-            && let Some(lic) = &meta.license
-        {
-            comp.licenses.push(lic.clone());
+        if comp.licenses.is_empty() {
+            comp.licenses = meta.licenses.clone();
         }
         if comp.supplier.is_none() {
             comp.supplier = meta.supplier.clone();

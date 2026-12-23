@@ -15,8 +15,8 @@ use crate::sbom::native::coverage::list_files;
 use crate::sbom::native::github_actions::STATED_VERSION_PROP;
 use crate::sbom::native::util::is_own_package;
 use crate::sbom::purl::{
-    LOOKED_UP_IN_PART, github_purl_as_named, is_github_without_version, rpm_plan, source_epochs,
-    with_source_epoch,
+    LOOKED_UP_IN_PART, bitnami_plan, github_purl_as_named, is_github_without_version, rpm_plan,
+    source_epochs, with_source_epoch,
 };
 
 /// Epochs of the source packages of an SBOM. A PURL gives the version of a source package without it.
@@ -36,6 +36,9 @@ fn lookup_plan(
     let Some(purl) = &component.purl else {
         return (Vec::new(), None);
     };
+    if let Some((lookups, gap)) = bitnami_plan(purl) {
+        return (lookups, Some(gap));
+    }
     let vendor = component.supplier.as_ref().map(|s| s.name.as_str());
     if is_github_without_version(purl) {
         let stated = component.properties.get(STATED_VERSION_PROP);
@@ -54,7 +57,8 @@ fn lookup_plan(
 }
 
 /// Deduplicated PURLs to look up for the components of an SBOM, and the components that cannot be
-/// looked up or only in part. Those are RPM packages whose advisories are not all in OSV.
+/// looked up or only in part. Those are RPM packages whose advisories are not all in OSV, programs
+/// without a package and packages of Bitnami.
 /// Workspace members and other packages of the scanned project itself are in neither list.
 pub fn partition_components(document: &SbomDocument) -> (Vec<String>, Vec<Component>) {
     let mut skipped = Vec::new();
@@ -272,6 +276,23 @@ impl<'a> ScanPipeline<'a> {
 mod tests {
     use super::*;
     use crate::sbom::NativeSbomScanner;
+    use crate::sbom::native::util::make_library_component;
+
+    struct File(SbomDocument);
+    impl SbomProvider for File {
+        fn load_sbom(&self, _: &str) -> Result<SbomDocument> {
+            Ok(self.0.clone())
+        }
+    }
+
+    struct Kev;
+    impl ThreatIntelProvider for Kev {
+        fn load_kev_index(
+            &self,
+        ) -> Result<std::collections::HashMap<String, crate::models::KevEntry>> {
+            Ok(Default::default())
+        }
+    }
 
     fn skipped(files: &[(&str, &str)]) -> (usize, Vec<Component>) {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -282,6 +303,25 @@ mod tests {
         let document = scanner.scan_path(dir.path()).expect("scan");
         let (_, skipped) = partition_components(&document);
         (document.components.len(), skipped)
+    }
+
+    #[test]
+    fn programs_without_a_package_are_looked_up_in_part_and_the_reason_is_named() {
+        let purl = "pkg:generic/node@22.24.0";
+        let document = SbomDocument {
+            components: vec![make_library_component("node", "22.24.0", purl)],
+            ..SbomDocument::default()
+        };
+        let (purls, skipped) = partition_components(&document);
+        assert_eq!(purls, ["pkg:bitnami/node@22.24.0"]);
+        assert_eq!(
+            skipped_warnings(&skipped),
+            [
+                "1 component(s) were looked up, but some of their advisories may be missing. \
+                 program without a package, compared with the advisories that Bitnami publishes \
+                 for releases of the same project: node@22.24.0."
+            ]
+        );
     }
 
     #[test]
@@ -396,12 +436,6 @@ mod tests {
 
     #[test]
     fn rpm_packages_of_an_sbom_file_keep_their_answers_and_the_note_that_some_may_be_missing() {
-        struct File(SbomDocument);
-        impl SbomProvider for File {
-            fn load_sbom(&self, _: &str) -> Result<SbomDocument> {
-                Ok(self.0.clone())
-            }
-        }
         struct Osv;
         impl AdvisoryProvider for Osv {
             fn query_purls(&self, purls: &[String]) -> Result<AdvisoryBatchResult> {
@@ -415,14 +449,6 @@ mod tests {
                     unverified_purls: vec![bare],
                     warnings: Vec::new(),
                 })
-            }
-        }
-        struct Kev;
-        impl ThreatIntelProvider for Kev {
-            fn load_kev_index(
-                &self,
-            ) -> Result<std::collections::HashMap<String, crate::models::KevEntry>> {
-                Ok(Default::default())
             }
         }
         let purl = "pkg:rpm/redhat/glibc@2.28-225.el8?arch=x86_64&distro=rhel-8.8";
@@ -448,6 +474,56 @@ mod tests {
             result.unchecked_rpm().as_deref(),
             Some("advisories for 1 RPM package(s) may be missing")
         );
+    }
+
+    #[test]
+    fn a_build_of_bitnami_keeps_the_findings_of_its_own_version_and_of_its_release() {
+        /// Answers as OSV gives them.
+        struct Osv;
+        impl AdvisoryProvider for Osv {
+            fn query_purls(&self, purls: &[String]) -> Result<AdvisoryBatchResult> {
+                let answer = |purl: &String| {
+                    let ids: &[&str] = match purl.strip_prefix("pkg:bitnami/java@")? {
+                        "1.8.432-7-1" | "1.8.432" => {
+                            &["BIT-java-2026-114820", "BIT-java-2026-91403"]
+                        }
+                        "8.0.432" => &["BIT-java-2026-101516"],
+                        "11.0.33-30-0" => &["BIT-java-2026-101516", "BIT-java-2026-114820"],
+                        _ => &[],
+                    };
+                    let records = ids.iter().map(|id| matcher::real_record(id).into());
+                    Some((purl.clone(), records.collect()))
+                };
+                Ok(AdvisoryBatchResult {
+                    advisories: purls.iter().filter_map(answer).collect(),
+                    ..AdvisoryBatchResult::default()
+                })
+            }
+        }
+        for (purl, expected) in [
+            (
+                "pkg:bitnami/java@1.8.432-7-1",
+                &["101516", "114820", "91403"][..],
+            ),
+            ("pkg:generic/java@1.8.0_432", &["101516", "114820", "91403"]),
+            // 11.0.33 has the fix of the other one that OSV answers.
+            ("pkg:bitnami/java@11.0.33-30-0", &["114820"]),
+            ("pkg:bitnami/java@11.0.33", &[]),
+        ] {
+            let version = purl.rsplit('@').next().expect("version");
+            let file = File(SbomDocument {
+                components: vec![make_library_component("java", version, purl)],
+                ..SbomDocument::default()
+            });
+            let result = ScanPipeline::new(&file, &Osv, &Kev).execute("x");
+            let result = result.expect("scan");
+            let ids = result.matches.iter().filter_map(|m| m.osv_id.as_deref());
+            let mut ids: Vec<&str> = ids.filter_map(|id| id.rsplit('-').next()).collect();
+            ids.sort_unstable();
+            assert_eq!(ids, expected, "{purl}");
+            assert!(result.matches.iter().all(|m| m.purl == purl));
+            assert_eq!(result.skipped_components.len(), 1, "{purl}");
+        }
     }
 
     #[test]

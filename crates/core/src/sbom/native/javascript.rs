@@ -8,7 +8,8 @@ use std::path::Path;
 use serde_json::{Map, Value};
 
 use crate::models::{Completeness, Component, DependencyScope, SbomEntity};
-use crate::sbom::cyclonedx::component_ref;
+use crate::sbom::cyclonedx::{component_ref, spdx_license_expression};
+use crate::sbom::native::license_names;
 use crate::sbom::native::util::{
     Known, VCS_URL_PROP, decode_sri_to_hex, derive_scopes, make_library_component,
     make_skipped_component, mark_private_registry, merge_lifecycle, normalize_vcs_url,
@@ -1608,6 +1609,57 @@ fn parse_npm_repository(val: &Value) -> Option<String> {
     None
 }
 
+/// What a `package.json` states as license. npm took a list in `licenses` before SPDX expressions, as
+/// a choice.
+fn manifest_licenses(obj: &Map<String, Value>) -> Vec<String> {
+    let name = |v: &Value| {
+        let name = v
+            .as_str()
+            .or_else(|| v.get("type").and_then(Value::as_str))?;
+        let name = name.trim();
+        (!name.is_empty()).then(|| license_names::to_spdx(name).unwrap_or_else(|| name.to_string()))
+    };
+    if let Some(license) = obj.get("license").and_then(name) {
+        return vec![license];
+    }
+    let old = obj.get("licenses");
+    let listed = old.and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
+    let names: Vec<String> = listed.iter().chain(old).filter_map(name).collect();
+    let is_known = names.iter().all(|n| spdx_license_expression(n).is_some());
+    match names.len() {
+        // A few at most are a choice that somebody can read.
+        2..=8 if is_known => vec![names.join(" OR ")],
+        _ => names,
+    }
+}
+
+/// Give `comp` the license, creator and repository that its `package.json` states, where they are
+/// not known.
+pub(super) fn describe_from_manifest(comp: &mut Component, obj: &Map<String, Value>) {
+    if comp.licenses.is_empty() {
+        comp.licenses = manifest_licenses(obj);
+    }
+    let repo_url = obj.get("repository").and_then(parse_npm_repository);
+    let homepage = obj
+        .get("homepage")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+
+    if comp.supplier.is_none() {
+        let fallback_url = repo_url.clone().or(homepage);
+        comp.supplier = obj
+            .get("author")
+            .and_then(|a| parse_npm_author(a, fallback_url));
+    }
+    if let Some(vcs) = repo_url {
+        comp.properties
+            .entry(VCS_URL_PROP.to_string())
+            .or_insert(vcs);
+    }
+}
+
 /// Enrich `pkg:npm/*` components with `licenses`, creator `supplier`, and `vcs` repository URLs
 /// from local `node_modules/<pkg>/package.json` manifests when present. A manifest of another
 /// version than the locked one, or of another package under an alias, says nothing about it.
@@ -1649,36 +1701,7 @@ pub(crate) fn enrich_npm_components_from_node_modules(root: &Path, components: &
             continue;
         }
 
-        if comp.licenses.is_empty() {
-            let lic = obj
-                .get("license")
-                .and_then(|v| v.as_str().or_else(|| v.get("type").and_then(Value::as_str)))
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            if let Some(l) = lic {
-                comp.licenses.push(l.to_string());
-            }
-        }
-
-        let repo_url = obj.get("repository").and_then(parse_npm_repository);
-        let homepage = obj
-            .get("homepage")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string);
-
-        if comp.supplier.is_none() {
-            let fallback_url = repo_url.clone().or(homepage);
-            comp.supplier = obj
-                .get("author")
-                .and_then(|a| parse_npm_author(a, fallback_url));
-        }
-        if let Some(vcs) = repo_url {
-            comp.properties
-                .entry(VCS_URL_PROP.to_string())
-                .or_insert(vcs);
-        }
+        describe_from_manifest(comp, &obj);
     }
 }
 

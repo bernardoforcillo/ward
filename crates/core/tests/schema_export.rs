@@ -239,6 +239,12 @@ fn an_empty_scan_exports_only_documents_that_can_be_valid() {
         } else if format == OutputFormat::Vex {
             let error = format_payload(&empty, format).expect_err(name).to_string();
             assert!(error.contains("no components checked"), "{error}");
+            // A scan that checked something and found nothing has one.
+            let mut clean = empty.clone();
+            let component = json!({"name": "a", "version": "1.0.0", "purl": "pkg:npm/a@1.0.0"});
+            let component = serde_json::from_value(component).expect("component");
+            clean.sbom.components.push(component);
+            export(&clean, format, &format!("empty-{name}"));
         } else {
             export(&empty, format, &format!("empty-{name}"));
         }

@@ -40,14 +40,17 @@ use crate::sbom::image::ImageIdentity;
 use crate::sbom::native::binaries::{
     AuditBudget, MAIN_MODULE_TYPE, inspect_bytes, inspect_reader, is_executable_magic,
 };
+use crate::sbom::native::bitnami;
 use crate::sbom::native::composer::{is_installed_list, parse_installed_list};
 use crate::sbom::native::coverage::{UNSUPPORTED_LOCKFILES, list_files};
 use crate::sbom::native::debian_copyright;
 use crate::sbom::native::dotnet::is_deps_json;
 use crate::sbom::native::inputs::{check_input, find_undecodable};
 use crate::sbom::native::installed::{
-    Identity, InstalledKind, installed_kind, npm_identity, parse_application, parse_installed,
+    Identity, InstalledKind, installed_kind, npm_identity, parse_application,
+    parse_with_requirements,
 };
+use crate::sbom::native::installed_edges::InstalledPackages;
 use crate::sbom::native::jar::{
     ArchiveBudget, JavaArchive, MAX_ARCHIVE_BYTES, is_java_archive, read_archive,
 };
@@ -59,6 +62,7 @@ use crate::sbom::native::os_packages::{
 use crate::sbom::native::owners::{self, Content, FileDigest, Owners, WantedFiles};
 use crate::sbom::native::python::{RequirementsTxtParser, is_prose};
 use crate::sbom::native::rpm;
+use crate::sbom::native::runtimes::{self, Program, ProgramReader};
 use crate::sbom::native::util::{EdgeBudget, encode_hex, label_stubs, resolve_components};
 use crate::sbom::native::zip::ScanTime;
 use crate::sbom::native::{LockfileParser, matching_parsers};
@@ -821,6 +825,8 @@ fn file_kind(path: &str, parsers: &[Box<dyn LockfileParser>]) -> FileKind {
         || !image_parsers(parsers, path).is_empty()
         || is_application_manifest(path)
         || is_installed_list(path)
+        || runtimes::is_statement(path)
+        || bitnami::is_spdx_file(path)
     {
         return FileKind::Text;
     }
@@ -864,7 +870,7 @@ const NPM_RECORDS: [&str; 4] = [
 ];
 
 /// Property with the paths of the executables that a Go main module was found in.
-const BINARY_PATH_PROP: &str = "ward:binary_path";
+pub(super) const BINARY_PATH_PROP: &str = "ward:binary_path";
 
 /// Lockfiles whose packages are installed in the `node_modules` next to them. Deno has its own cache.
 const NPM_LOCKFILES: [&str; 5] = [
@@ -905,6 +911,10 @@ fn parse_whiteout(path: &str) -> Option<Whiteout> {
 /// Property with the SHA-256 of the executable or archive that a list of components was found in, on
 /// the first of them. It does not leave this module.
 const FILE_DIGEST_PROP: &str = "ward:file:sha256";
+
+/// Property that marks a component as the program that an executable is, with the MD5 and the SHA-1 of
+/// the file. It does not leave this module.
+const PROGRAM_PROP: &str = "ward:file:program";
 
 fn record_file_digest(components: &mut [Component], digest: impl AsRef<[u8]>) {
     if let Some(first) = components.first_mut() {
@@ -997,11 +1007,14 @@ impl LayerDelta {
     /// Links whose target is not in front of them in this layer stay as they are.
     fn resolve_links(&mut self, reader: &mut dyn Read, budget: &Budget) -> Result<()> {
         // How to read each target: as an archive if a name of one points to it, else with the size
-        // limit when a lockfile, and not only an executable, does.
-        let mut wanted: HashMap<String, (bool, Option<u64>)> = HashMap::new();
+        // limit when a lockfile, and not only an executable, does. The program is the one that the
+        // name of a link stands for.
+        type HowToRead = (bool, Option<u64>, Option<Program>);
+        let mut wanted: HashMap<String, HowToRead> = HashMap::new();
         for (path, file) in &self.files {
             if let Some(LayerFile::Link { target, kind }) = file {
-                let (is_archive, limit) = wanted.entry(target.clone()).or_default();
+                let (is_archive, limit, program) = wanted.entry(target.clone()).or_default();
+                *program = program.or_else(|| runtimes::program(path));
                 *is_archive |= *kind == FileKind::Archive;
                 *limit = (*limit).max(text_limit(path, *kind));
             }
@@ -1036,12 +1049,12 @@ impl LayerDelta {
                     }
                     None => {}
                 }
-            } else if let Some(&(is_archive, text_limit)) = wanted.get(path) {
+            } else if let Some(&(is_archive, text_limit, program)) = wanted.get(path) {
                 let entry_type = entry.header().entry_type();
                 let content = if is_regular_file(entry_type) && is_archive {
                     Some(Some(read_layer_archive(path, entry, budget)?))
                 } else if is_regular_file(entry_type) {
-                    Some(read_layer_file(path, entry, text_limit, budget)?)
+                    Some(read_layer_file(path, entry, text_limit, program, budget)?)
                 } else if entry_type.is_dir() {
                     return Ok(());
                 } else {
@@ -1253,13 +1266,24 @@ fn read_layer(
             let marker = Some(LayerFile::Marker);
             layer.files.insert(folder.to_string(), marker);
         }
-        let kind = file_kind(path, parsers);
+        let mut kind = file_kind(path, parsers);
+        // Too large, it is something else with the same name.
+        let is_small = link.is_none() && entry.size() <= runtimes::MAX_STATEMENT_BYTES;
+        if runtimes::is_statement(path) && !is_small {
+            kind = FileKind::Binary;
+        }
+        let program = runtimes::program(path);
         let content = if kind == FileKind::Marker {
             Some(LayerFile::Marker)
         } else if kind == FileKind::Unsupported {
             (link.is_some() || entry.size() > 0).then_some(LayerFile::Unsupported)
         } else if let Some(target) = link {
+            // A link such as `bin/busybox` to `bin/ash`, whose name did not say what it is.
+            let is_new = kind == FileKind::Binary
+                && program.is_some()
+                && runtimes::program(&target) != program;
             let known = match layer.files.get(&target) {
+                _ if is_new => None,
                 Some(content) => linked_content(&target, content, kind, &mut inspected, budget)?,
                 None if kind == FileKind::Binary && layer.irrelevant.contains(&target) => {
                     Some(None)
@@ -1276,9 +1300,11 @@ fn read_layer(
             let archive = read_layer_archive(path, entry, budget);
             Some(archive.map_err(|e| WardError::Config(format!("cannot read {path}: {e}")))?)
         } else {
-            read_layer_file(path, entry, text_limit(path, kind), budget).map_err(|e| match e {
-                WardError::Io(e) => WardError::Config(format!("cannot read {path}: {e}")),
-                other => other,
+            read_layer_file(path, entry, text_limit(path, kind), program, budget).map_err(|e| {
+                match e {
+                    WardError::Io(e) => WardError::Config(format!("cannot read {path}: {e}")),
+                    other => other,
+                }
             })?
         };
         inspected.remove(path);
@@ -1308,6 +1334,7 @@ fn read_layer_file(
     path: &str,
     entry: &mut tar::Entry<'_, TarStream<'_>>,
     text_limit: Option<u64>,
+    program: Option<Program>,
     budget: &Budget,
 ) -> Result<Option<LayerFile>> {
     let size = entry.size();
@@ -1343,17 +1370,21 @@ fn read_layer_file(
         let mut bytes = Vec::new();
         reader.read_to_end(&mut bytes)?;
         found = inspect_bytes(&bytes, &budget.audit);
+        let program = ProgramReader::new(bytes.as_slice(), program).finish()?;
+        add_program(&mut found.components, program);
         if !found.components.is_empty() {
             record_file_digest(&mut found.components, Sha256::digest(&bytes));
         }
     } else {
         let mut reader = HashingReader {
-            inner: reader,
+            inner: ProgramReader::new(reader, program),
             hasher: Sha256::new(),
         };
         found = inspect_reader(&mut reader, &budget.audit)?;
-        if !found.components.is_empty() {
+        if !found.components.is_empty() || program.is_some() {
             io::copy(&mut reader, &mut io::sink())?;
+            let program = reader.inner.finish()?;
+            add_program(&mut found.components, program);
             record_file_digest(&mut found.components, reader.hasher.finalize());
         }
     }
@@ -1362,6 +1393,28 @@ fn read_layer_file(
     }
     budget.retain("", components_size(&found.components))?;
     Ok(Some(LayerFile::Binary(found.components, found.problem)))
+}
+
+/// Add the `program` that an executable is to what was `found` in it, marked as not being part of it
+/// and with the digests of the file. A Go program that only has the name of another one is left out:
+/// its build information says what it is.
+fn add_program(found: &mut Vec<Component>, program: Option<(Component, String)>) {
+    let Some((mut component, digests)) = program else {
+        return;
+    };
+    let is_go = found.iter().any(|c| {
+        c.component_type == MAIN_MODULE_TYPE
+            || c.purl
+                .as_ref()
+                .is_some_and(|purl| purl.starts_with("pkg:golang/"))
+    });
+    if is_go && component.version.is_none() {
+        return;
+    }
+    component
+        .properties
+        .insert(PROGRAM_PROP.to_string(), digests);
+    found.push(component);
 }
 
 /// Stack layers from the lowest to the highest and return the visible files.
@@ -1514,6 +1567,12 @@ impl<'a> Ownership<'a> {
             };
             if holds_packages {
                 wanted.add(path);
+                // Debian lists files in `/bin`, which is a link to `/usr/bin`.
+                if runtimes::program(path).is_some()
+                    && let Some(old) = path.strip_prefix("usr/")
+                {
+                    wanted.add(old);
+                }
             }
         }
         let text = |path: &str| match files.get(path) {
@@ -1541,13 +1600,18 @@ impl<'a> Ownership<'a> {
         self.starts.push((path, at));
     }
 
-    /// Record on the components found in a file of a distribution package which one that is.
-    fn assign(mut self, files: &BTreeMap<&str, &LayerFile>, components: &mut [Component]) {
+    /// Record on the components found in a file of a distribution package which one that is. Returns
+    /// the packages by file.
+    fn assign(
+        mut self,
+        files: &BTreeMap<&str, &LayerFile>,
+        components: &mut [Component],
+    ) -> Owners {
         for component in components.iter_mut() {
             component.properties.remove(FILE_DIGEST_PROP);
         }
         if self.wanted.is_empty() {
-            return;
+            return self.owners;
         }
         let mut packages: HashMap<&str, Vec<&str>> = HashMap::new();
         for component in components.iter() {
@@ -1565,15 +1629,18 @@ impl<'a> Ownership<'a> {
             if let Some(name) = owners::md5sums_package(path) {
                 self.owners
                     .add_md5sums(name, &text(), &packages, &self.wanted);
-            } else if is_apk_database(path) && self.is_plain_alpine {
+            } else if is_apk_database(path) {
                 self.owners.add_apk(&text(), &packages, &self.wanted);
             }
         }
-        let owner_of = |path: &str| match files.get(path)? {
-            LayerFile::Text(bytes) => self.owners.of(path, Content::Bytes(bytes)),
-            LayerFile::Binary(found, _) => self.owner_by_digest(path, found),
-            LayerFile::Archive(archive) => self.owner_by_digest(path, &archive.components),
-            _ => None,
+        let owner_of = |path: &str| {
+            let owner = match files.get(path)? {
+                LayerFile::Text(bytes) => self.owners.of(path, Content::Bytes(bytes)),
+                LayerFile::Binary(found, _) => self.owner_by_digest(path, found),
+                LayerFile::Archive(archive) => self.owner_by_digest(path, &archive.components),
+                _ => None,
+            };
+            owner.filter(|purl| self.is_plain_alpine || !purl.starts_with("pkg:apk/"))
         };
         let mut found = Vec::new();
         for (i, (path, start)) in self.starts.iter().enumerate() {
@@ -1590,7 +1657,7 @@ impl<'a> Ownership<'a> {
             }
         }
         if found.is_empty() {
-            return;
+            return self.owners;
         }
         for (range, owner) in found {
             for component in &mut components[range] {
@@ -1599,6 +1666,7 @@ impl<'a> Ownership<'a> {
             }
         }
         owners::keep_certain(components);
+        self.owners
     }
 
     fn owner_by_digest(&self, path: &str, components: &[Component]) -> Option<&str> {
@@ -1606,6 +1674,146 @@ impl<'a> Ownership<'a> {
         let digest = FileDigest::from_hex(digest.as_bytes())?;
         self.owners.of(path, Content::Digest(digest))
     }
+}
+
+/// Most packages that are compared with each program of the same name. An image has a few.
+const MAX_ORIGINS: usize = 64;
+
+/// The packages that can have brought the programs of an image.
+struct Origins<'a> {
+    files: &'a BTreeMap<&'a str, &'a LayerFile>,
+    owners: &'a Owners,
+    /// Versions of the packages of Bitnami by program.
+    bitnami: HashMap<&'static str, Vec<String>>,
+    /// The same for the packages of the distribution, and whether the image has the lists of their
+    /// files.
+    distribution: HashMap<&'static str, Vec<(String, bool)>>,
+}
+
+impl<'a> Origins<'a> {
+    fn new(
+        files: &'a BTreeMap<&'a str, &'a LayerFile>,
+        owners: &'a Owners,
+        components: &[Component],
+    ) -> Self {
+        // Debian packages whose files are listed.
+        let listed: HashSet<&str> = files
+            .keys()
+            .filter_map(|path| owners::md5sums_package(path))
+            .map(|name| name.split_once(':').map_or(name, |(name, _)| name))
+            .collect();
+        let mut origins = Self {
+            files,
+            owners,
+            bitnami: HashMap::new(),
+            distribution: HashMap::new(),
+        };
+        for component in components {
+            if let Some((name, version)) = bitnami::name_and_version(component) {
+                for program in runtimes::programs_of(&name, true) {
+                    let known = origins.bitnami.entry(program).or_default();
+                    if known.len() < MAX_ORIGINS {
+                        known.push(version.clone());
+                    }
+                }
+                continue;
+            }
+            let purl = component.purl.as_deref().unwrap_or_default();
+            let has_list = if purl.starts_with("pkg:deb/") {
+                listed.contains(component.name.as_str())
+            } else if purl.starts_with("pkg:rpm/") {
+                !files.contains_key(RPM_MANIFEST)
+            } else if purl.starts_with("pkg:apk/") {
+                true
+            } else {
+                continue;
+            };
+            for program in runtimes::programs_of(&component.name, false) {
+                let known = origins.distribution.entry(program).or_default();
+                if known.len() < MAX_ORIGINS {
+                    let version = component.version.clone().unwrap_or_default();
+                    known.push((version, has_list));
+                }
+            }
+        }
+        origins
+    }
+
+    /// Whether a package of the distribution or of Bitnami brought the program called `name` at
+    /// `path`, so that it is already listed.
+    fn is_packaged(&self, path: &str, name: &str, version: Option<&str>) -> bool {
+        let is_same = |own: &str| runtimes::is_same_release(name, version, own);
+        let own = self
+            .bitnami
+            .get(name)
+            .filter(|_| path.starts_with(bitnami::FOLDER));
+        if own.into_iter().flatten().any(|own| is_same(own)) {
+            return true;
+        }
+        // Debian lists files in `/bin`, which is a link to `/usr/bin`.
+        let old = path.strip_prefix("usr/").unwrap_or(path);
+        let owner = [path, old]
+            .into_iter()
+            .find_map(|path| Some((path, self.owners.lists(path)?)));
+        let mut by_name = self.distribution.get(name).into_iter().flatten();
+        match owner {
+            // Several packages list it, or one that is not known.
+            Some((_, "")) => by_name.any(|(own, _)| is_same(own)),
+            Some((listed, _)) if version.is_none() => {
+                !self.owners.was_replaced(listed, self.digests(path))
+            }
+            Some((_, owner)) => {
+                let version = owner.split('?').next().and_then(|p| p.rsplit_once('@'));
+                is_same(version.map_or("", |(_, version)| version))
+            }
+            // The lists can be gone, but only a package that has none can still be the one. None
+            // installs into the folders for other software.
+            None => {
+                let is_system = !path.starts_with("usr/local/")
+                    && ["usr/", "bin/", "sbin/"]
+                        .iter()
+                        .any(|dir| path.starts_with(dir));
+                version.is_some()
+                    && is_system
+                    && by_name.any(|(own, has_list)| !has_list && is_same(own))
+            }
+        }
+    }
+
+    /// Digests of the program at `path`, in hexadecimal.
+    fn digests(&self, path: &str) -> impl Iterator<Item = &'a str> {
+        let found = match self.files.get(path) {
+            Some(LayerFile::Binary(found, _)) => found.as_slice(),
+            _ => &[],
+        };
+        found
+            .iter()
+            .flat_map(|c| [FILE_DIGEST_PROP, PROGRAM_PROP].map(|key| c.properties.get(key)))
+            .flatten()
+            .flat_map(|digests| digests.split(' '))
+    }
+}
+
+/// Folder in which distroless images have a file for each Debian package.
+const DISTROLESS_STATUS: &str = "var/lib/dpkg/status.d/";
+
+/// What the files in [`DISTROLESS_STATUS`] hold, as the one file that `dpkg` has.
+fn distroless_status(files: &BTreeMap<&str, &LayerFile>) -> String {
+    let mut all = String::new();
+    for (path, file) in
+        files.range::<str, _>((Bound::Included(DISTROLESS_STATUS), Bound::Unbounded))
+    {
+        if !path.starts_with(DISTROLESS_STATUS) {
+            break;
+        }
+        if let LayerFile::Text(bytes) = file
+            && !Ownership::reads(path)
+        {
+            all.push_str(&check_input(file_name(path), bytes).text);
+            all.push_str("\n\n");
+        }
+    }
+    all
 }
 
 fn analyze_layer_files(
@@ -1656,6 +1864,10 @@ fn analyze_layer_files(
     let mut linked: HashMap<String, bool> = HashMap::new();
     // Paths of the executables by main module.
     let mut binaries: HashMap<String, Vec<&str>> = HashMap::new();
+    let mut packages = InstalledPackages::default();
+    let mut programs: Vec<runtimes::Found<'_>> = Vec::new();
+    let mut statements: BTreeMap<&str, String> = BTreeMap::new();
+    let mut separate_packages = Some(distroless_status(files));
 
     for (path, file) in files {
         ownership.start(path, raw_components.len());
@@ -1667,10 +1879,19 @@ fn analyze_layer_files(
                 for main in components
                     .iter()
                     .filter(|c| c.component_type == MAIN_MODULE_TYPE)
+                    .filter(|c| !c.properties.contains_key(PROGRAM_PROP))
                 {
                     binaries.entry(component_ref(main)).or_default().push(path);
                 }
-                raw_components.extend(components.iter().cloned());
+                for component in components {
+                    let mut component = component.clone();
+                    if component.properties.remove(PROGRAM_PROP).is_some() {
+                        component.properties.remove(FILE_DIGEST_PROP);
+                        programs.push((path, component));
+                    } else {
+                        raw_components.push(component);
+                    }
+                }
                 continue;
             }
             LayerFile::Archive(archive) => {
@@ -1737,6 +1958,10 @@ fn analyze_layer_files(
         if debian_copyright::package_of(path).is_some() || Ownership::reads(path) {
             continue;
         }
+        if runtimes::is_statement(path) {
+            statements.insert(path, String::from_utf8_lossy(bytes).into_owned());
+            continue;
+        }
         if rpm::is_write_ahead_log(path) {
             if let Some(reason) = rpm::write_ahead_log_problem(bytes) {
                 unread_inputs.push(UnreadInput::new(path, &reason));
@@ -1762,7 +1987,17 @@ fn analyze_layer_files(
         // Package metadata is not always valid UTF-8, and one bad byte must not hide it.
         let mut input = check_input(file_name(path), bytes);
         if let Some(kind) = installed_kind(path) {
-            let found = parse_installed(kind, &input.text);
+            let found = parse_with_requirements(kind, &input.text);
+            let (found, requires) = found.unzip();
+            if found.is_some() {
+                let (at, folder) = (raw_components.len(), parent_dir(path));
+                match kind {
+                    InstalledKind::PythonMetadata => {
+                        packages.add_python(parent_dir(folder), at, requires.unwrap_or_default());
+                    }
+                    InstalledKind::NpmPackageJson => packages.add_npm(folder, at, &input.text),
+                }
+            }
             // Not every such file is a package, so only damaged ones are worth a word.
             let problem = match &found {
                 Some(component) => find_undecodable(std::slice::from_ref(component)),
@@ -1810,12 +2045,32 @@ fn analyze_layer_files(
         }
 
         let start = raw_components.len();
-        if *path == "var/lib/dpkg/status" || path.starts_with("var/lib/dpkg/status.d/") {
-            raw_components.extend(parse_dpkg_status_for_release(
-                &input.text,
-                distro.as_deref().unwrap_or("debian"),
-                release.as_deref(),
-            ));
+        let dpkg = |text: &str| {
+            let distro = distro.as_deref().unwrap_or("debian");
+            parse_dpkg_status_for_release(text, distro, release.as_deref())
+        };
+        if *path == "var/lib/dpkg/status" {
+            raw_components.extend(dpkg(&input.text));
+        } else if path.starts_with(DISTROLESS_STATUS) {
+            // Each file is checked on its own, but the packages need those of the others.
+            input.problem = input
+                .problem
+                .or_else(|| find_undecodable(&dpkg(&input.text)));
+            if let Some(all) = separate_packages.take() {
+                raw_components.extend(dpkg(&all));
+            }
+            if let Some(reason) = input.problem {
+                unread_inputs.push(UnreadInput::new(path, &reason));
+            }
+            continue;
+        } else if bitnami::is_spdx_file(path) {
+            match bitnami::parse(&input.text, edges) {
+                Some((mut found, problem)) => {
+                    input.problem = input.problem.or(problem);
+                    raw_components.append(&mut found);
+                }
+                None => input.problem = input.problem.or(Some("invalid content".to_string())),
+            }
         } else if is_apk_database(path) {
             raw_components.extend(parse_apk_installed_for_release(
                 &input.text,
@@ -1929,7 +2184,19 @@ fn analyze_layer_files(
         }
     }
 
-    ownership.assign(files, &mut raw_components);
+    let owners = ownership.assign(files, &mut raw_components);
+    let link = |path: &str| match files.get(path) {
+        Some(LayerFile::Symlink(target)) => Some(target.as_str()),
+        _ => None,
+    };
+    unread_inputs.extend(packages.link(&mut raw_components, link, edges));
+    let found = {
+        let origins = Origins::new(files, &owners, &raw_components);
+        runtimes::settle(programs, &statements, |path, name, version| {
+            origins.is_packaged(path, name, version)
+        })
+    };
+    raw_components.extend(found);
     // What is installed comes behind the lockfile.
     let names = unclear.iter().map(|(_, name)| name.to_string());
     installed.unidentified.extend(names);
@@ -3151,6 +3418,454 @@ mod tests {
         builder
             .append_link(&mut header, path, target)
             .expect("link");
+    }
+
+    const NODE: &[u8] =
+        b"\x7fELFhttps://nodejs.org/download/release/v22.24.0/node-v22.24.0.tar.gz\0";
+
+    /// Name, version and PURL of the programs that were found without a package.
+    fn programs(doc: &SbomDocument) -> Vec<String> {
+        let is_program = |c: &&Component| c.properties.contains_key(BINARY_PATH_PROP);
+        let found = doc.components.iter().filter(is_program);
+        found
+            .map(|c| match (&c.purl, &c.skipped_reason) {
+                (Some(purl), None) => purl.clone(),
+                (None, Some(_)) => format!("{} {:?}", c.name, c.version),
+                other => panic!("{other:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn programs_without_a_package_are_listed_by_what_they_state() {
+        const ELF: &[u8] = b"\x7fELFx";
+        let header = "usr/local/include/python3.13/patchlevel.h";
+        let python: &[u8] = b"#define PY_VERSION_HEX 1\n#define PY_VERSION      \t\"3.13.18\"\n";
+        let config = "usr/local/lib/ruby/3.4.0/x86_64-linux/rbconfig.rb";
+        let ruby: &[u8] = b"  CONFIG[\"MAJOR\"] = \"3\"\n  CONFIG[\"MINOR\"] = \"4\"\n  CONFIG[\"TEENY\"] = \"13\"\n";
+        let java: &[u8] = b"IMPLEMENTOR=\"Eclipse Adoptium\"\nJAVA_VERSION=\"1.8.0_432\"\n";
+        for (files, expected) in [
+            (
+                &[("usr/local/bin/node", NODE)][..],
+                &["pkg:generic/node@22.24.0"][..],
+            ),
+            // The same text in another file, or in one that is no program.
+            (
+                &[("usr/local/bin/tool", NODE), ("srv/node", b"#!/bin/sh\n")],
+                &[],
+            ),
+            (
+                &[("usr/local/bin/python3.13", ELF), (header, python)],
+                &["pkg:generic/python@3.13.18"],
+            ),
+            // What `node-gyp` and the like keep has no program.
+            (
+                &[(header, python), (config, ruby), ("opt/java/release", java)],
+                &[],
+            ),
+            (
+                &[("opt/bin/python3.13", ELF), (header, python)],
+                &["python None"],
+            ),
+            (
+                &[("usr/local/bin/ruby", ELF), (config, ruby)],
+                &["pkg:generic/ruby@3.4.13"],
+            ),
+            (
+                &[("opt/java/bin/java", ELF), ("opt/java/release", java)],
+                &["pkg:generic/java@1.8.0_432"],
+            ),
+            (
+                &[("opt/java/jre/bin/java", ELF), ("opt/java/release", java)],
+                &["pkg:generic/java@1.8.0_432"],
+            ),
+            (
+                &[
+                    ("opt/java/bin/java", ELF),
+                    ("opt/java/release", b"\xff\xfe"),
+                ],
+                &["java None"],
+            ),
+            (
+                &[("bin/busybox", b"\x7fELFBusyBox v1.38.0 (2026)")],
+                &["busybox Some(\"1.38.0\")"],
+            ),
+            (
+                &[("usr/local/bin/redis-server", ELF)],
+                &["redis-server None"],
+            ),
+        ] {
+            let doc = scan_docker(&tar_of(files)).expect("scan");
+            assert_eq!(programs(&doc), expected, "{files:?}");
+            assert!(unread(&doc).is_empty());
+            for component in &doc.components {
+                assert_eq!(component.component_type, "application");
+                assert!(!component.properties.contains_key(PROGRAM_PROP));
+                assert!(!component.properties.contains_key(FILE_DIGEST_PROP));
+            }
+        }
+
+        let files = [("opt/java/bin/java", ELF), ("opt/java/release", java)];
+        let doc = scan_docker(&tar_of(&files)).expect("scan");
+        let java = named(&doc, "java");
+        let creator = java.supplier.as_ref().map(|s| s.name.as_str());
+        assert_eq!(creator, Some("Eclipse Adoptium"));
+        assert_eq!(java.properties[BINARY_PATH_PROP], "opt/java/bin/java");
+        assert_eq!(
+            java.properties[runtimes::VERSION_FILE_PROP],
+            "opt/java/release"
+        );
+
+        // Only a small file states a version.
+        let large = [python, &[b' '; 70_000]].concat();
+        let files = [
+            ("usr/local/bin/python3.13", ELF),
+            (header, large.as_slice()),
+        ];
+        let doc = scan_docker(&tar_of(&files)).expect("scan");
+        assert_eq!(programs(&doc), ["python None"]);
+    }
+
+    #[test]
+    fn a_program_is_found_through_its_links_and_removed_with_its_file() {
+        let mut layer = tar::Builder::new(Vec::new());
+        append(&mut layer, "bin/ash", b"\x7fELFBusyBox v1.38.0 (2026)");
+        append_hard_link(&mut layer, "bin/busybox", "bin/ash");
+        append_hard_link(&mut layer, "bin/httpd", "bin/ash");
+        let layer = layer.into_inner().expect("tar");
+        let doc = scan_layers(std::slice::from_ref(&layer));
+        assert_eq!(programs(&doc), ["busybox Some(\"1.38.0\")"]);
+        assert_eq!(
+            named(&doc, "busybox").properties[BINARY_PATH_PROP],
+            "bin/busybox"
+        );
+
+        let node = tar_of(&[("usr/bin/node", NODE)]);
+        let doc = scan_layers(&[node.clone(), tar_of(&[("usr/bin/.wh.node", b"")])]);
+        assert!(doc.components.is_empty());
+        let doc = scan_layers(&[node, tar_of(&[("usr/bin/node", b"#!/bin/sh\n")])]);
+        assert!(doc.components.is_empty());
+    }
+
+    /// An image of Debian with these packages, lists of their files and other files.
+    fn debian(
+        packages: &[(&str, &str, &str)],
+        sums: &[(&str, &str)],
+        files: &[(&str, &[u8])],
+    ) -> SbomDocument {
+        let status: String = packages
+            .iter()
+            .map(|(name, arch, version)| {
+                format!(
+                    "Package: {name}\nStatus: install ok installed\nArchitecture: {arch}\n\
+                     Version: {version}\n\n"
+                )
+            })
+            .collect();
+        let sums: Vec<(String, &[u8])> = sums
+            .iter()
+            .map(|(name, text)| {
+                let path = format!("var/lib/dpkg/info/{name}.md5sums");
+                (path, text.as_bytes())
+            })
+            .collect();
+        let mut all: Vec<(&str, &[u8])> = vec![
+            ("etc/os-release", b"ID=debian\nVERSION_ID=12\n"),
+            ("var/lib/dpkg/status", status.as_bytes()),
+        ];
+        all.extend(sums.iter().map(|(path, text)| (path.as_str(), *text)));
+        all.extend(files);
+        scan_docker(&tar_of(&all)).expect("scan")
+    }
+
+    #[test]
+    fn without_lists_of_files_a_package_is_known_by_name_and_version() {
+        let nginx: &[u8] = b"\x7fELFnginx version: nginx/1.22.1\n\0";
+        let package = ("nginx", "amd64", "1.22.1-9+deb12u3");
+        let program = ("usr/sbin/nginx", nginx);
+        assert!(programs(&debian(&[package], &[], &[program])).is_empty());
+        let listed = ["pkg:generic/nginx@1.22.1"];
+        // Another version, another package, a folder of no package, and a list without the file.
+        for doc in [
+            debian(&[("nginx", "amd64", "1.24.0-1")], &[], &[program]),
+            debian(&[("curl", "amd64", "1.22.1-9")], &[], &[program]),
+            debian(&[package], &[], &[("usr/local/sbin/nginx", nginx)]),
+            debian(&[package], &[("nginx", "")], &[program]),
+        ] {
+            assert_eq!(programs(&doc), listed);
+        }
+        // Nothing shows that the file is the one of the package.
+        let redis: &[(&str, &[u8])] = &[("usr/bin/redis-server", b"\x7fELFx")];
+        let doc = debian(&[("redis-server", "amd64", "5:7.0.15-1")], &[], redis);
+        assert_eq!(programs(&doc), ["redis-server None"]);
+        // The list of a distroless RPM image has no files.
+        let line =
+            "nodejs\t22.24.0-1.el9\t1\t1\tx\t(none)\t1\tx86_64\t0\tnodejs-22.24.0-1.el9.src.rpm\n";
+        let doc = scan_docker(&tar_of(&[
+            ("etc/os-release", b"ID=rhel\nVERSION_ID=9.4\n"),
+            (RPM_MANIFEST, line.as_bytes()),
+            ("usr/bin/node", NODE),
+        ]))
+        .expect("scan");
+        assert_eq!(purls(&doc).len(), 1, "{:?}", purls(&doc));
+        assert!(programs(&doc).is_empty());
+    }
+
+    #[test]
+    fn a_program_is_listed_when_its_unclear_owner_does_not_explain_it() {
+        let node: &[(&str, &[u8])] = &[("usr/bin/node", NODE)];
+        let sums = "b3933bba4cd9d53d19cad1c9fca54a35  usr/bin/node\n";
+        let listed = ["pkg:generic/node@22.24.0"];
+        // The package with the list is not installed.
+        let doc = debian(&[("bash", "amd64", "5.2.15-2")], &[("nodejs", sums)], node);
+        assert_eq!(programs(&doc), listed);
+        // Two packages list it.
+        let both = |version: &str| {
+            let packages = [
+                ("nodejs", "amd64", version),
+                ("nodejs-bin", "amd64", version),
+            ];
+            let lists = [("nodejs", sums), ("nodejs-bin", sums)];
+            programs(&debian(&packages, &lists, node))
+        };
+        assert_eq!(both("22.0.0-1"), listed);
+        assert!(both("22.24.0-1").is_empty());
+
+        // Only the digest tells that a program without a version was replaced.
+        let redis: &[(&str, &[u8])] = &[("usr/bin/redis-server", b"\x7fELFredis")];
+        let package = ("redis-server", "amd64", "5:7.0.15-1");
+        let scan = |digest: &str| {
+            let sums = format!("{digest}  usr/bin/redis-server\n");
+            programs(&debian(&[package], &[("redis-server", &sums)], redis))
+        };
+        assert!(scan("01791edfe7327a436960f45d3175f9e4").is_empty());
+        assert_eq!(
+            scan("b3933bba4cd9d53d19cad1c9fca54a35"),
+            ["redis-server None"]
+        );
+    }
+
+    #[test]
+    fn a_go_program_with_the_name_of_another_one_is_what_its_build_information_says() {
+        let info = b"path\texample.com/node\nmod\texample.com/node\tv1.2.0\th1:x\n";
+        let mut go = b"\x7fELF\xff Go buildinf:\x08\x02".to_vec();
+        go.extend([0; 16]);
+        go.extend(b"\x08go1.26.4");
+        go.push(info.len() as u8);
+        go.extend(info);
+        for path in ["usr/local/bin/node", "usr/bin/mongod", "opt/java/bin/java"] {
+            let release: &[u8] = b"JAVA_VERSION=\"21.0.8\"\n";
+            let files = [(path, go.as_slice()), ("opt/java/release", release)];
+            let doc = scan_docker(&tar_of(&files)).expect("scan");
+            let names: Vec<&str> = doc.components.iter().map(|c| c.name.as_str()).collect();
+            assert_eq!(names, ["example.com/node", "stdlib"], "{path}");
+        }
+    }
+
+    #[test]
+    fn a_program_of_a_package_is_listed_once_unless_it_was_replaced() {
+        let scan = |version: &str, listed: &str, path: &str| {
+            let status = format!(
+                "Package: nodejs\nStatus: install ok installed\nArchitecture: amd64\nVersion: {version}\n"
+            );
+            let sums = format!("b3933bba4cd9d53d19cad1c9fca54a35  {listed}\n");
+            let doc = scan_docker(&tar_of(&[
+                ("etc/os-release", b"ID=debian\nVERSION_ID=13\n"),
+                ("var/lib/dpkg/status", status.as_bytes()),
+                ("var/lib/dpkg/info/nodejs.md5sums", sums.as_bytes()),
+                (path, NODE),
+            ]));
+            programs(&doc.expect("scan"))
+        };
+        let node = ["pkg:generic/node@22.24.0"];
+        assert!(scan("22.24.0+dfsg-1", "usr/bin/node", "usr/bin/node").is_empty());
+        assert!(scan("22.24.0-1", "bin/node", "usr/bin/node").is_empty());
+        assert_eq!(scan("20.19.0-1", "usr/bin/node", "usr/bin/node"), node);
+        assert_eq!(
+            scan("22.24.0-1", "usr/bin/node", "usr/local/bin/node"),
+            node
+        );
+
+        // Also where the packages are not those of Alpine Linux.
+        let apk = b"P:nodejs-22\nV:22.24.0-r1\nA:x86_64\nF:usr/bin\nR:node\nZ:Q1mqOIvgUnSgKk1J6Pn9/rq5a8Xfc=\n";
+        let doc = scan_docker(&tar_of(&[
+            ("etc/os-release", b"ID=wolfi\nVERSION_ID=20230201\n"),
+            ("usr/lib/apk/db/installed", apk),
+            ("usr/bin/node", NODE),
+        ]));
+        assert!(programs(&doc.expect("scan")).is_empty());
+    }
+
+    #[test]
+    fn packages_of_bitnami_are_read_from_their_spdx_file() {
+        let path = "opt/bitnami/node/.spdx-node.spdx";
+        let spdx = json!({
+            "spdxVersion": "SPDX-2.3", "SPDXID": "SPDXRef-DOCUMENT", "name": "node",
+            "packages": [{"SPDXID": "SPDXRef-node", "name": "node", "versionInfo": "22.24.0-0",
+                "externalRefs": [{"referenceCategory": "PACKAGE-MANAGER", "referenceType": "purl",
+                    "referenceLocator": "pkg:bitnami/node@22.24.0-0?arch=amd64"}]}],
+            "relationships": [{"spdxElementId": "SPDXRef-DOCUMENT",
+                "relationshipType": "DESCRIBES", "relatedSpdxElement": "SPDXRef-node"}],
+        })
+        .to_string();
+        let program = ("opt/bitnami/node/bin/node", NODE);
+        let doc = scan_docker(&tar_of(&[(path, spdx.as_bytes()), program])).expect("scan");
+        assert_eq!(purls(&doc), ["pkg:bitnami/node@22.24.0-0?arch=amd64"]);
+        let doc = scan_docker(&tar_of(&[(path, b"{"), program])).expect("scan");
+        assert_eq!(purls(&doc), ["pkg:generic/node@22.24.0"]);
+        assert_eq!(unread(&doc), [path]);
+
+        // In some images the other name is that of the file. Both hold the same.
+        let json = "opt/bitnami/node/.spdx-node.json";
+        for files in [
+            vec![(json, spdx.as_bytes()), program],
+            vec![(json, spdx.as_bytes()), (path, spdx.as_bytes()), program],
+        ] {
+            let doc = scan_docker(&tar_of(&files)).expect("scan");
+            assert_eq!(purls(&doc), ["pkg:bitnami/node@22.24.0-0?arch=amd64"]);
+        }
+    }
+
+    #[test]
+    fn programs_and_packages_of_bitnami_are_listed_once() {
+        const ELF: &[u8] = b"\x7fELFx";
+        let scan = |purl: &str, files: &[(&str, &[u8])]| {
+            let spdx = json!({
+                "spdxVersion": "SPDX-2.3", "SPDXID": "SPDXRef-DOCUMENT", "name": "x",
+                "packages": [{"SPDXID": "SPDXRef-x", "name": "x", "versionInfo": "1",
+                    "licenseConcluded": "LicenseRef-1",
+                    "externalRefs": [{"referenceCategory": "PACKAGE-MANAGER",
+                        "referenceType": "purl", "referenceLocator": purl}]}],
+                "hasExtractedLicensingInfos": [
+                    {"licenseId": "LicenseRef-1", "name": "BlueOak-1.0.0"}],
+            })
+            .to_string();
+            let mut all = vec![("opt/bitnami/x/.spdx-x.spdx", spdx.as_bytes())];
+            all.extend(files);
+            scan_docker(&tar_of(&all)).expect("scan")
+        };
+        for (purl, path) in [
+            ("pkg:bitnami/redis@8.0.3-1", "redis/bin/redis-server"),
+            ("pkg:bitnami/valkey@8.1.3-1", "valkey/bin/valkey-server"),
+            (
+                "pkg:bitnami/redis-sentinel@8.0.2-1",
+                "redis-sentinel/bin/redis-server",
+            ),
+            ("pkg:bitnami/mariadb@12.0.2-0", "mariadb/sbin/mariadbd"),
+            ("pkg:bitnami/mysql@9.4.0-1", "mysql/bin/mysqld"),
+            ("pkg:bitnami/mongodb@8.0.13-0", "mongodb/bin/mongod"),
+        ] {
+            let path = format!("opt/bitnami/{path}");
+            assert_eq!(purls(&scan(purl, &[(&path, ELF)])), [purl]);
+            let doc = scan(purl, &[(&path, ELF)]);
+            assert_eq!(doc.components.len(), 1, "{purl}");
+        }
+        let java = |purl: &str, version: &str| {
+            let release = format!("JAVA_VERSION=\"{version}\"\n");
+            let files = [
+                ("opt/bitnami/java/bin/java", ELF),
+                ("opt/bitnami/java/release", release.as_bytes()),
+            ];
+            programs(&scan(purl, &files))
+        };
+        assert!(java("pkg:bitnami/jre@21.0.8-12-0", "21.0.8").is_empty());
+        assert!(java("pkg:bitnami/java@1.8.432-7-1", "1.8.0_432").is_empty());
+        assert_eq!(
+            java("pkg:bitnami/java@1.8.432-7-1", "1.8.0_442"),
+            ["pkg:generic/java@1.8.0_442"]
+        );
+
+        let manifest: &[u8] =
+            br#"{"name": "@isaacs/cliui", "version": "8.0.2", "license": "BlueOak-1.0.0"}"#;
+        let path = "opt/bitnami/node/lib/node_modules/npm/node_modules/@isaacs/cliui/package.json";
+        let doc = scan("pkg:npm/%40isaacs/cliui@8.0.2", &[(path, manifest)]);
+        assert_eq!(purls(&doc), ["pkg:npm/@isaacs/cliui@8.0.2"]);
+        assert_eq!(doc.components.len(), 1);
+        assert_eq!(doc.components[0].name, "@isaacs/cliui");
+        assert_eq!(doc.components[0].licenses, ["BlueOak-1.0.0"]);
+    }
+
+    #[test]
+    fn packages_in_separate_files_depend_on_each_other() {
+        let deb = |name: &str, depends: &str| {
+            format!("Package: {name}\nVersion: 1\nArchitecture: amd64\nDepends: {depends}\n")
+        };
+        let (a, b) = (deb("a", "b (>= 1), missing"), deb("b", ""));
+        let site = "usr/lib/python3.13/site-packages";
+        let python = |name: &str, requires: &str| {
+            let text = format!("Name: {name}\nVersion: 1\nRequires-Dist: {requires}\n\n");
+            (format!("{site}/{name}-1.dist-info/METADATA"), text)
+        };
+        let (celery, vine) = (
+            python("celery", "Vine<6 ; python_version > '3.8'"),
+            python("vine", "gone"),
+        );
+        // Nothing in another environment is loaded.
+        let other = "opt/venv/lib/python3.13/site-packages/celery-2.dist-info/METADATA";
+        let npm = |name: &str, version: &str, depends: &str| {
+            json!({"name": name, "version": version, "dependencies": {depends: "*"}}).to_string()
+        };
+        let (x, y1, y2, z) = (
+            npm("x", "1.0.0", "y"),
+            npm("y", "1.0.0", "z"),
+            npm("y", "2.0.0", "z"),
+            npm("z", "1.0.0", "x"),
+        );
+        let doc = scan_docker(&tar_of(&[
+            ("etc/os-release", b"ID=debian\nVERSION_ID=13\n"),
+            ("var/lib/dpkg/status.d/a", a.as_bytes()),
+            ("var/lib/dpkg/status.d/b", b.as_bytes()),
+            (&celery.0, celery.1.as_bytes()),
+            (&vine.0, vine.1.as_bytes()),
+            (other, b"Name: celery\nVersion: 2\nRequires-Dist: vine\n\n"),
+            ("srv/node_modules/x/package.json", x.as_bytes()),
+            (
+                "srv/node_modules/x/node_modules/y/package.json",
+                y2.as_bytes(),
+            ),
+            ("srv/node_modules/y/package.json", y1.as_bytes()),
+            ("srv/node_modules/z/package.json", z.as_bytes()),
+        ]))
+        .expect("scan");
+        let of = |purl: &str| -> &[String] {
+            let mut found = doc.components.iter();
+            let found = found.find(|c| c.purl.as_deref() == Some(purl));
+            &found.expect(purl).dependencies
+        };
+        let deb = |name: &str| format!("pkg:deb/debian/{name}@1?arch=amd64&distro=debian-13");
+        assert_eq!(of(&deb("a")), [deb("b")]);
+        assert_eq!(of("pkg:pypi/celery@1"), ["pkg:pypi/vine@1"]);
+        assert!(of("pkg:pypi/celery@2").is_empty() && of("pkg:pypi/vine@1").is_empty());
+        assert_eq!(of("pkg:npm/x@1.0.0"), ["pkg:npm/y@2.0.0"]);
+        assert_eq!(of("pkg:npm/y@2.0.0"), ["pkg:npm/z@1.0.0"]);
+        assert_eq!(of("pkg:npm/z@1.0.0"), ["pkg:npm/x@1.0.0"]);
+        assert!(unread(&doc).is_empty());
+    }
+
+    #[test]
+    fn npm_dependencies_are_found_behind_links() {
+        let store = "srv/node_modules/.pnpm";
+        let x = json!({"name": "x", "version": "1.0.0", "peerDependencies": {"y": "*", "l": "*"}});
+        let y = json!({"name": "y", "version": "1.0.0"});
+        let mut layer = tar::Builder::new(Vec::new());
+        for (package, manifest) in [("x", x), ("y", y)] {
+            let path = format!("{store}/{package}@1.0.0/node_modules/{package}/package.json");
+            append(&mut layer, &path, manifest.to_string().as_bytes());
+        }
+        append_symlink(
+            &mut layer,
+            "srv/node_modules/x",
+            ".pnpm/x@1.0.0/node_modules/x",
+        );
+        append_symlink(
+            &mut layer,
+            &format!("{store}/x@1.0.0/node_modules/y"),
+            "../../y@1.0.0/node_modules/y",
+        );
+        // A link to itself.
+        append_symlink(&mut layer, &format!("{store}/x@1.0.0/node_modules/l"), "l");
+        let doc = scan_layers(&[layer.into_inner().expect("tar")]);
+        assert_eq!(named(&doc, "x").dependencies, ["pkg:npm/y@1.0.0"]);
     }
 
     #[test]

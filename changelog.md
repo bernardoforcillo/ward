@@ -9,8 +9,8 @@ All notable changes to this project will be documented here.
 These changes can alter the result of an existing gate or script. Workflows that use the Action as `@v0` get
 them with the release, without a change of their own. The sections below have the details.
 
-- **More can fail `--fail-on`, also the default `kev`.** Ward reads more packages (RPM, Java archives and more
-  lockfiles) and fills in missing severities. Known malicious packages fail every threshold except `none`.
+- **More can fail `--fail-on`, also the default `kev`.** Ward reads more packages (RPM, Java archives, runtimes
+  without a package in images, and more lockfiles) and fills in missing severities. Known malicious packages fail every threshold except `none`.
   Assess new findings, and record what does not concern you with `ward vex add`.
 - **More scans exit with 2:** an unread lockfile or package list, a CISA KEV catalog over 7 days old that cannot
   be refreshed, and a file target Ward does not recognize. `--allow-partial` accepts incomplete scans, but
@@ -26,6 +26,17 @@ them with the release, without a change of their own. The sections below have th
   older baseline shows them as changed. Store a new baseline after the update.
 
 ### Added
+- Container images list Node.js, Python, Java, PHP, Ruby, nginx, httpd, PostgreSQL and memcached that were
+  installed without a package, with the version that the program or its installation states. They are compared
+  with the advisories that Bitnami publishes in OSV for the same releases, and a warning says that some may be
+  missing. BusyBox, Redis, Valkey, HAProxy, MySQL, MariaDB and MongoDB are listed without a PURL and named as not
+  looked up. Such findings can fail an existing gate.
+- The SPDX files of Bitnami images are read. Licenses they define themselves are written with their names.
+- Python and npm packages installed in images have the license, creator and repository that their metadata
+  states. Python classifiers and the old `licenses` list of npm are read too, also in directory scans. A Python
+  license that contradicts the classifier is kept next to it, which can change the result of a deny list.
+- Python and npm packages installed in images, and Debian packages of distroless images, have their dependencies
+  on each other.
 - `--github-actions` (Action input `github-actions`) lists the GitHub Actions and reusable workflows that
   workflows and `action.yml` files use, with the commit, tag or branch as written, and looks up those with a
   full version tag. Commits, branches and short tags are reported as not looked up. The option is off by
@@ -355,6 +366,13 @@ them with the release, without a change of their own. The sections below have th
   ones have are reported as not read (exit code 2) instead of being ignored or taking minutes.
 
 ### Fixed
+- Packages with a Bitnami PURL, such as `pkg:bitnami/nginx@1.31.11-0`, are looked up with their own version and
+  with the release. OSV took the build number for a version before 1.31.11, so it reported advisories that this
+  version fixes and missed newer ones. Advisories whose ranges exclude the build are left out; what cannot be
+  compared is still reported.
+- Java 8 is looked up in both ways the advisories of Bitnami write it (`8.0.432` and `1.8.432`).
+- `pkg:generic` PURLs of Node.js, Python, Java, PHP, Ruby, nginx, httpd, PostgreSQL, memcached, Redis and Valkey in
+  an SBOM are looked up in the advisories of Bitnami. Before, they never had findings and no warning said so.
 - VEX: `fixed` for an identifier that several CVEs share no longer marks all of them as fixed, and `ward vex add`
   asks for the CVE. A later `affected` or `under_investigation` for a distribution advisory such as `DSA-…`
   reopens a finding that an older statement ruled out.

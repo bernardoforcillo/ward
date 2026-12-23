@@ -3,6 +3,7 @@
 
 pub mod arduino;
 pub mod binaries;
+mod bitnami;
 pub mod cargo_lock;
 pub mod cocoapods;
 pub mod composer;
@@ -22,10 +23,12 @@ pub mod go_mod;
 pub mod haskell;
 pub(crate) mod inputs;
 pub mod installed;
+mod installed_edges;
 pub(crate) mod jar;
 pub mod java;
 pub mod javascript;
 pub mod julia;
+mod license_names;
 mod locked;
 pub(crate) mod msbuild;
 pub mod opkg;
@@ -39,6 +42,7 @@ pub mod python_locks;
 pub mod r;
 pub mod rpm;
 pub mod ruby;
+mod runtimes;
 pub mod swift;
 pub mod terraform;
 mod toml;

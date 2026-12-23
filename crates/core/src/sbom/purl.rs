@@ -429,6 +429,191 @@ fn qualifier(purl: &str, key: &str) -> Option<String> {
 /// Starts the reason of a package that was looked up although its advisories may be incomplete.
 pub(crate) const LOOKED_UP_IN_PART: &str = "looked up only in part: ";
 
+/// Programs that Ward lists as `pkg:generic/<name>`, with the name Bitnami has for them. OSV has no
+/// advisories for generic packages, but those of Bitnami give the affected releases of the project
+/// itself, whoever built it.
+const BITNAMI_NAMES: [(&str, &str); 11] = [
+    ("httpd", "apache"),
+    ("java", "java"),
+    ("memcached", "memcached"),
+    ("nginx", "nginx"),
+    ("node", "node"),
+    ("php", "php"),
+    ("postgresql", "postgresql"),
+    ("python", "python"),
+    ("redis", "redis"),
+    ("ruby", "ruby"),
+    ("valkey", "valkey"),
+];
+
+/// The name under which Bitnami publishes advisories for the program `name`.
+pub(crate) fn bitnami_name(name: &str) -> Option<&'static str> {
+    let known = BITNAMI_NAMES.iter().find(|(known, _)| *known == name);
+    known.map(|(_, bitnami)| *bitnami)
+}
+
+/// Words that mark a version before the release.
+const EARLY: [&str; 11] = [
+    "a", "alpha", "b", "beta", "c", "canary", "dev", "nightly", "pre", "preview", "rc",
+];
+
+/// Whether the word that `text` starts with marks a version before the release.
+pub(crate) fn is_early(text: &str) -> bool {
+    let end = text.find(|c: char| !c.is_ascii_alphabetic());
+    let word = text[..end.unwrap_or(text.len())].to_ascii_lowercase();
+    EARLY.contains(&word.as_str())
+}
+
+/// Whether Bitnami writes `mark` behind a release to count its builds: `0`, `7-1`.
+pub(crate) fn is_build_number(mark: &str) -> bool {
+    mark.starts_with(|c: char| c.is_ascii_digit())
+        && mark.bytes().all(|b| b.is_ascii_digit() || b == b'-')
+}
+
+/// The release in `version` as the advisories of Bitnami write it: three numbers, and what marks a
+/// version before the release. They have Java 8 in two ways, as `8.0.432` and as `1.8.432`.
+///
+/// OSV cannot compare a fourth number, as Java has.
+fn bitnami_releases(name: &str, version: &str) -> Vec<String> {
+    let is_java = matches!(name, "java" | "java-min" | "jre");
+    let version = version.strip_prefix('v').unwrap_or(version);
+    // `8u432-b06`, and `1.8.0_432` in the files of Java itself.
+    let java = is_java.then(|| match version.strip_prefix("8u") {
+        Some(update) => format!("8.0.{update}"),
+        None => version.replacen('_', ".", 1),
+    });
+    let mut rest = java.as_deref().unwrap_or(version);
+    let mut numbers: Vec<&str> = Vec::new();
+    loop {
+        let end = rest.find(|c: char| !c.is_ascii_digit());
+        let (number, after) = rest.split_at(end.unwrap_or(rest.len()));
+        if number.is_empty() {
+            return Vec::new();
+        }
+        // `08` is no number in SemVer.
+        let digits = number.trim_start_matches('0');
+        numbers.push(if digits.is_empty() { "0" } else { digits });
+        rest = after;
+        match rest.strip_prefix('.') {
+            Some(next) if next.starts_with(|c: char| c.is_ascii_digit()) => rest = next,
+            _ => break,
+        }
+    }
+    // `3` can be any release of it. Java 21 is the first one.
+    if numbers.len() < 2 && !is_java {
+        return Vec::new();
+    }
+    let mut releases = Vec::new();
+    if is_java {
+        let update = match numbers.as_slice() {
+            ["1", "8", "0", rest @ ..] | ["1", "8", rest @ ..] | ["8", "0", rest @ ..] => {
+                Some(rest.first().copied().unwrap_or("0"))
+            }
+            ["8"] => Some("0"),
+            _ => None,
+        };
+        if let Some(update) = update {
+            numbers = vec!["8", "0", update];
+            releases.push(format!("1.8.{update}"));
+        } else if numbers.len() > 1 && numbers[0] == "1" {
+            numbers.remove(0);
+        }
+    }
+    numbers.resize(3, "0");
+    releases.insert(0, numbers.join("."));
+    // `3.14.0a7+` is built from the source after 3.14.0a7. For the release, nothing is lost: what it
+    // has more is not known.
+    let mark = rest.split('+').next().unwrap_or_default();
+    let mark = mark.trim_start_matches(['-', '.', '_']);
+    let is_before = match is_java {
+        // `8u432-b06` is a build of the release.
+        true => mark.to_ascii_lowercase().starts_with("ea"),
+        false => is_early(mark),
+    };
+    let is_plain = mark
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'));
+    if is_before && is_plain {
+        // Python has `3.12.0a7`, the advisories `3.12.0-alpha7`.
+        let mark = match mark.as_bytes() {
+            [b'a', b'0'..=b'9', ..] if name == "python" => mark.replacen('a', "alpha", 1),
+            [b'b', b'0'..=b'9', ..] if name == "python" => mark.replacen('b', "beta", 1),
+            _ => mark.to_string(),
+        };
+        for release in &mut releases {
+            *release = format!("{release}-{mark}");
+        }
+    }
+    releases
+}
+
+/// Name and version that Bitnami has for the program or package `purl`, and whether it made it.
+fn bitnami_package(purl: &str) -> Option<(&str, String, bool)> {
+    let (kind, rest) = purl.strip_prefix("pkg:")?.split_once('/')?;
+    let path = rest.split(['?', '#']).next()?;
+    let (name, version) = path.rsplit_once('@').unwrap_or((path, ""));
+    let (name, is_own) = match kind {
+        // The same server under another name, for which there are no advisories.
+        "bitnami" if name == "redis-sentinel" => ("redis", true),
+        "bitnami" if name == "valkey-sentinel" => ("valkey", true),
+        "bitnami" => (name, true),
+        "generic" => (bitnami_name(name)?, false),
+        _ => return None,
+    };
+    Some((name, percent_decode(version), is_own))
+}
+
+/// PURLs with the version of `purl` in each way the advisories of Bitnami write it, with its build
+/// number. Empty when `purl` is neither a program of [`BITNAMI_NAMES`] nor a package of Bitnami.
+pub(crate) fn bitnami_versions(purl: &str) -> Vec<String> {
+    let Some((name, version, _)) = bitnami_package(purl) else {
+        return Vec::new();
+    };
+    let build = version.split_once('-').map(|(_, mark)| mark);
+    let build = build.filter(|mark| is_build_number(mark));
+    let end = build.map_or_else(String::new, |build| format!("-{build}"));
+    let releases = bitnami_releases(name, &version);
+    let with_build = |release: String| format!("pkg:bitnami/{name}@{release}{end}");
+    releases.into_iter().map(with_build).collect()
+}
+
+/// PURLs to query for `purl` when it is a program of [`BITNAMI_NAMES`] or a package of Bitnami, and
+/// why its advisories may be incomplete. There are none when the version cannot be compared.
+///
+/// Bitnami counts its builds in `1.31.11-0`, which OSV takes for a version before 1.31.11. So it does
+/// not find what is there since 1.31.11, and finds what 1.31.11 fixed. But some ranges have build
+/// numbers themselves, so both are asked for, and the answers are checked against the ranges.
+pub(crate) fn bitnami_plan(purl: &str) -> Option<(Vec<String>, String)> {
+    let (name, version, is_own) = bitnami_package(purl)?;
+    let releases = bitnami_releases(name, &version);
+    let has_version = !releases.is_empty();
+    let mut purls: Vec<String> = releases
+        .into_iter()
+        .filter(|release| !is_own || *release != version)
+        .map(|release| format!("pkg:bitnami/{name}@{release}"))
+        .collect();
+    if is_own {
+        let asked = format!("pkg:bitnami/{name}@");
+        if has_version && !purl.starts_with(&asked) {
+            purls.insert(0, format!("{asked}{version}"));
+        }
+        purls.insert(0, purl.to_string());
+    }
+    let gap = match (is_own, has_version) {
+        (true, true) => "OSV has advisories for only some of the packages of Bitnami",
+        (false, true) => {
+            "program without a package, compared with the advisories that Bitnami publishes for \
+             releases of the same project"
+        }
+        (_, false) => "version that cannot be compared with the advisories of Bitnami",
+    };
+    let gap = match purls.is_empty() {
+        true => gap.to_string(),
+        false => format!("{LOOKED_UP_IN_PART}{gap}"),
+    };
+    Some((purls, gap))
+}
+
 /// How to look up an RPM package.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct RpmPlan {
@@ -932,6 +1117,87 @@ mod os_source_tests {
 
     fn source(purl: &str) -> Option<(String, String, String)> {
         os_source_package(purl).map(|s| (s.ecosystem, s.name, s.version))
+    }
+
+    #[test]
+    fn programs_are_looked_up_under_the_name_and_version_of_bitnami() {
+        for (purl, lookups) in [
+            ("pkg:generic/node@22.24.0", &["node@22.24.0"][..]),
+            ("pkg:generic/httpd@2.4.72?arch=amd64", &["apache@2.4.72"]),
+            ("pkg:generic/java@21.0.13.1", &["java@21.0.13"]),
+            ("pkg:generic/java@21", &["java@21.0.0"]),
+            ("pkg:generic/java@1.7.0_80", &["java@7.0.80"]),
+            (
+                "pkg:generic/java@1.8.0_432-b06",
+                &["java@8.0.432", "java@1.8.432"],
+            ),
+            (
+                "pkg:generic/java@8u432-b06",
+                &["java@8.0.432", "java@1.8.432"],
+            ),
+            ("pkg:generic/java@21.0.5%2B11", &["java@21.0.5"]),
+            ("pkg:generic/java@27-ea+35", &["java@27.0.0-ea"]),
+            ("pkg:generic/postgresql@17.2", &["postgresql@17.2.0"]),
+            ("pkg:generic/python@3.14.0rc1", &["python@3.14.0-rc1"]),
+            // A development build comes after the version it names.
+            ("pkg:generic/python@3.12.0a7+", &["python@3.12.0-alpha7"]),
+            ("pkg:generic/python@3.13.0b2%2B", &["python@3.13.0-beta2"]),
+            ("pkg:generic/python@3.13.5+", &["python@3.13.5"]),
+            (
+                "pkg:generic/node@v22.0.0-nightly1",
+                &["node@22.0.0-nightly1"],
+            ),
+            ("pkg:generic/nginx@1.25.3-alpine", &["nginx@1.25.3"]),
+            // Bitnami names Java 8 and its builds in ways of its own.
+            (
+                "pkg:bitnami/java@1.8.432-7-1",
+                &["java@1.8.432-7-1", "java@8.0.432", "java@1.8.432"],
+            ),
+            (
+                "pkg:bitnami/jre@1.8.432-7-1",
+                &["jre@1.8.432-7-1", "jre@8.0.432", "jre@1.8.432"],
+            ),
+            (
+                "pkg:bitnami/nginx@1.31.11-0?distro=photon-5",
+                &["nginx@1.31.11-0?distro=photon-5", "nginx@1.31.11"],
+            ),
+            (
+                "pkg:bitnami/magento@2.4.7-p3",
+                &["magento@2.4.7-p3", "magento@2.4.7"],
+            ),
+            ("pkg:bitnami/openssl@3.5.4", &["openssl@3.5.4"]),
+            ("pkg:bitnami/nginx@1", &["nginx@1"]),
+        ] {
+            let (found, gap) = bitnami_plan(purl).expect(purl);
+            let lookups: Vec<String> = lookups.iter().map(|p| format!("pkg:bitnami/{p}")).collect();
+            assert_eq!(found, lookups, "{purl}");
+            assert!(gap.starts_with(LOOKED_UP_IN_PART), "{purl}");
+        }
+        for purl in ["pkg:generic/node@latest", "pkg:generic/node"] {
+            let (found, gap) = bitnami_plan(purl).expect(purl);
+            assert!(found.is_empty(), "{purl}");
+            assert!(!gap.starts_with(LOOKED_UP_IN_PART), "{purl}");
+        }
+        for purl in [
+            "pkg:generic/openssl@3.0.1",
+            "pkg:generic/x/node@1.0",
+            "pkg:npm/node@1.0",
+        ] {
+            assert_eq!(bitnami_plan(purl), None, "{purl}");
+        }
+    }
+
+    #[test]
+    fn sentinel_is_looked_up_as_its_server() {
+        let (purls, _) = bitnami_plan("pkg:bitnami/redis-sentinel@8.0.2-1").expect("plan");
+        assert_eq!(
+            purls,
+            [
+                "pkg:bitnami/redis-sentinel@8.0.2-1",
+                "pkg:bitnami/redis@8.0.2-1",
+                "pkg:bitnami/redis@8.0.2"
+            ]
+        );
     }
 
     #[test]

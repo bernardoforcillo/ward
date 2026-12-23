@@ -11,8 +11,8 @@ use std::collections::BTreeSet;
 use serde_json::Value;
 
 use crate::sbom::purl::{
-    comparable_purl, github_action_names, os_source_package, percent_decode, rolling_source,
-    rpm_lookups, rpm_package, without_epoch,
+    bitnami_versions, comparable_purl, github_action_names, is_build_number, is_early,
+    os_source_package, percent_decode, rolling_source, rpm_lookups, rpm_package, without_epoch,
 };
 
 /// Part of a range: from `start` to before `fixed`, or to `last` or without an end.
@@ -29,7 +29,16 @@ struct Interval<'a> {
 impl Interval<'_> {
     /// Whether `version` is in it. `None` when that cannot be told.
     fn contains(&self, version: &str) -> Option<bool> {
-        let order = |other: &str| compare(version, other, self.semver);
+        self.contains_by(|other| compare(version, other, self.semver))
+    }
+
+    /// Like [`Self::contains`], for a version of a package that Bitnami made.
+    fn contains_build(&self, version: &str) -> Option<bool> {
+        self.contains_by(|other| compare_build(version, other))
+    }
+
+    /// Whether the version is in it that `order` compares with others.
+    fn contains_by(&self, order: impl Fn(&str) -> Option<Ordering>) -> Option<bool> {
         let from = match self.start {
             "0" => Some(true),
             start => order(start).map(Ordering::is_ge),
@@ -89,12 +98,16 @@ fn intervals(entry: &Value) -> Vec<Interval<'_>> {
     found
 }
 
-/// The fixed versions among `intervals` for the installed `version`.
-fn applicable(intervals: &[Interval<'_>], version: &str) -> BTreeSet<String> {
+/// The fixed versions among `intervals` for the installed version, which is in those that `contains`
+/// says.
+fn applicable(
+    intervals: &[Interval<'_>],
+    contains: impl Fn(&Interval<'_>) -> Option<bool>,
+) -> BTreeSet<String> {
     let mut certain = Vec::new();
     let mut possible = Vec::new();
     for interval in intervals {
-        match interval.contains(version) {
+        match contains(interval) {
             Some(true) => certain.push(interval),
             None => possible.push(interval),
             Some(false) => {}
@@ -175,7 +188,14 @@ pub(crate) fn fixed_versions(advisory: &Value, purl: &str) -> Vec<String> {
         of_distribution(advisory, purl)
     } else {
         // The packages of one source have the same version, so its fix is also theirs.
-        let own = of_package(advisory, purl).filter(|fixes| !fixes.is_empty());
+        let bitnami = bitnami_versions(purl);
+        let own = if bitnami.is_empty() {
+            of_package(advisory, purl)
+        } else {
+            let fixes = bitnami.iter().filter_map(|purl| of_package(advisory, purl));
+            Some(fixes.flatten().collect())
+        };
+        let own = own.filter(|fixes: &BTreeSet<String>| !fixes.is_empty());
         own.or_else(|| of_package(advisory, &rolling_source(purl)?))
     };
     fixes.unwrap_or_default().into_iter().collect()
@@ -233,11 +253,21 @@ fn of_package(advisory: &Value, purl: &str) -> Option<BTreeSet<String>> {
         .chain(actions)
         .collect();
     let is_go = package.starts_with("pkg:golang/");
-    let mut fixes = applicable(&intervals, &version);
+    let is_bitnami = package.starts_with("pkg:bitnami/");
+    let mut fixes = applicable(&intervals, |interval| match is_bitnami {
+        true => interval.contains_build(&version),
+        false => interval.contains(&version),
+    });
     let semver = intervals.iter().any(|interval| interval.semver);
     if !package.starts_with("pkg:apk/") {
         // There, `-r3` counts the builds.
-        fixes.retain(|fix| !is_prerelease(fix, semver) || (is_go && is_pseudo_version(fix)));
+        let is_build = |fix: &str| {
+            let mark = fix.split_once('-').map(|(_, mark)| mark);
+            is_bitnami && mark.is_some_and(is_build_number)
+        };
+        fixes.retain(|fix| {
+            !is_prerelease(fix, semver) || (is_go && is_pseudo_version(fix)) || is_build(fix)
+        });
     }
     prefer_releases(&mut fixes);
     Some(fixes)
@@ -342,7 +372,7 @@ fn of_distribution(advisory: &Value, purl: &str) -> Option<BTreeSet<String>> {
         } else {
             &source_version
         };
-        let stated = applicable(&intervals(entry), version);
+        let stated = applicable(&intervals(entry), |interval| interval.contains(version));
         if stated.is_empty() {
             continue;
         }
@@ -433,6 +463,70 @@ fn compare(a: &str, b: &str, semver: bool) -> Option<Ordering> {
     }
 }
 
+/// Order of `version`, which can have the build number of Bitnami, and a `bound` in the advisories for
+/// its packages. SemVer sorts `1.31.11-0` before 1.31.11, but it is a build of that release.
+///
+/// `None` also where OSV, which goes by SemVer, orders two build numbers otherwise than by their
+/// numbers: `30-0` and `1115-0`.
+fn compare_build(version: &str, bound: &str) -> Option<Ordering> {
+    let (own, other) = (SemVer::parse(version)?, SemVer::parse(bound)?);
+    if !is_build_number(own.pre) || own.core != other.core {
+        return Some(own.compare(&other));
+    }
+    if other.pre.is_empty() {
+        return Some(Ordering::Equal);
+    }
+    if is_early(other.pre) {
+        return Some(Ordering::Greater);
+    }
+    if !is_build_number(other.pre) {
+        return None;
+    }
+    let parts =
+        |pre: &str| -> Option<Vec<u64>> { pre.split('-').map(|n| n.parse().ok()).collect() };
+    let order = own.compare(&other);
+    (parts(own.pre)?.cmp(&parts(other.pre)?) == order).then_some(order)
+}
+
+/// Whether the ranges of `advisory` show that the build of a Bitnami package with the PURL `purl` is
+/// not affected, although OSV answered it for the release or for the version as SemVer sorts it.
+pub(crate) fn rules_out_build(advisory: &Value, purl: &str) -> bool {
+    if !purl.starts_with("pkg:bitnami/") {
+        return false;
+    }
+    let versions: Vec<(String, Option<String>)> = bitnami_versions(purl)
+        .iter()
+        .map(|p| split_purl(p))
+        .collect();
+    let is_build = |version: &Option<String>| {
+        let mark = version.as_deref().and_then(|v| v.split_once('-'));
+        mark.is_some_and(|(_, mark)| is_build_number(mark))
+    };
+    if !versions.iter().any(|(_, version)| is_build(version)) {
+        return false;
+    }
+    let is_outside = |interval: &Interval<'_>| {
+        let mut versions = versions.iter().filter_map(|(_, version)| version.as_ref());
+        versions.all(|version| interval.contains_build(version) == Some(false))
+    };
+    let mut entries = list(advisory, "affected")
+        .filter(|entry| {
+            let own = entry["package"]["purl"].as_str().map(|p| split_purl(p).0);
+            own.is_some_and(|own| versions.iter().any(|(name, _)| *name == own))
+        })
+        .peekable();
+    entries.peek().is_some()
+        && entries.all(|entry| {
+            let ranges = intervals(entry);
+            // Where OSV goes by something else, the ranges alone do not decide.
+            let only_semver = list(entry, "ranges").all(|range| range["type"] == "SEMVER");
+            only_semver
+                && list(entry, "versions").next().is_none()
+                && !ranges.is_empty()
+                && ranges.iter().all(is_outside)
+        })
+}
+
 /// The numbers a version starts with, and what follows them.
 fn numbers(version: &str) -> Option<(Vec<u64>, &str)> {
     let mut rest = version.strip_prefix(['v', 'V']).unwrap_or(version);
@@ -512,6 +606,67 @@ mod tests {
 
     fn fixes(id: &str, purl: &str) -> Vec<String> {
         fixed_versions(&real_record(id), purl)
+    }
+
+    #[test]
+    fn programs_get_the_fix_that_bitnami_names() {
+        let advisory = json!({"affected": [{
+            "package": {"ecosystem": "Bitnami", "name": "node", "purl": "pkg:bitnami/node"},
+            "ranges": [{"type": "SEMVER", "events": [
+                {"introduced": "22.0.0"}, {"fixed": "22.23.2"},
+                {"introduced": "24.0.0"}, {"fixed": "24.3.0"}
+            ]}],
+        }]});
+        for purl in [
+            "pkg:generic/node@22.1.0",
+            "pkg:bitnami/node@22.1.0-3?arch=amd64",
+        ] {
+            assert_eq!(fixed_versions(&advisory, purl), ["22.23.2"], "{purl}");
+        }
+        for (purl, fixes) in [
+            ("pkg:bitnami/java@1.8.432-7-1", &["1.8.513-9-0"][..]),
+            ("pkg:generic/java@1.8.0_432", &["1.8.513-9-0"]),
+            ("pkg:bitnami/java@11.0.33-30-0", &["11.0.33-37-0"]),
+            // Its end does not say which build has the fix.
+            ("pkg:bitnami/java@1.8.513-7-0", &["1.8.513-9-0"]),
+        ] {
+            assert_eq!(self::fixes("BIT-java-2026-114820", purl), fixes, "{purl}");
+        }
+    }
+
+    #[test]
+    fn a_build_of_bitnami_is_compared_with_the_ranges_as_a_build_of_its_release() {
+        for (id, purl, expected) in [
+            // Builds inside a range that has build numbers itself.
+            ("BIT-java-2026-114820", "java@11.0.33-30-0", true),
+            ("BIT-java-2026-114820", "java@1.8.432-7-1", true),
+            ("BIT-java-2026-114820", "java@1.8.513-7-0", true),
+            ("BIT-java-2026-114820", "java@1.8.513-9-0", false),
+            // OSV and the numbers do not agree on the order of `37-0` and `1115-0`.
+            ("BIT-java-2026-114820", "java@11.0.33-37-0", true),
+            ("BIT-java-2026-91403", "java@1.8.432-7-1", true),
+            // The release has the fix, and so do its builds.
+            ("BIT-java-2026-101516", "java@11.0.33-30-0", false),
+            ("BIT-java-2026-101516", "java@11.0.32-3-0", true),
+            ("BIT-java-2026-101516", "java@1.8.432-7-1", true),
+            ("BIT-java-2026-101516", "java@1.8.511-3-0", false),
+            // `p3` is not known to be a build of the release.
+            ("BIT-java-2026-101516", "java@11.0.33-p3", true),
+            ("BIT-java-2026-101516", "java@11.0.33", true),
+            // Another package says nothing.
+            ("BIT-java-2026-101516", "jre@11.0.33-30-0", true),
+            // The build of the release is not one before it.
+            ("BIT-golang-2025-22865", "golang@1.24.0-0", false),
+            ("BIT-golang-2024-24788", "golang@1.22.0-0", true),
+            ("BIT-golang-2024-24788", "golang@1.22.3-0", false),
+        ] {
+            let purl = format!("pkg:bitnami/{purl}?arch=amd64");
+            let is_kept = !rules_out_build(&real_record(id), &purl);
+            assert_eq!(is_kept, expected, "{id} {purl}");
+        }
+        // A record that could not be fetched has no ranges.
+        let stub = json!({"id": "BIT-java-2026-101516"});
+        assert!(!rules_out_build(&stub, "pkg:bitnami/java@11.0.33-30-0"));
     }
 
     #[test]
