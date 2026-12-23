@@ -61,7 +61,35 @@ fn fixture() -> ScanResult {
             },
             {
                 "purl": "pkg:cargo/serde@1.0.0", "osv_id": "RUSTSEC-2099-0001",
-                "severity": "LOW", "cvss_v3": 3.1, "aliases": [], "status": "open"
+                "severity": "LOW", "cvss_v3": 3.1, "aliases": [], "status": "open",
+                "vex_status": "fixed", "triage": {
+                    "action_statement": "Rebuild.", "notes": "Patched here."}
+            },
+            {
+                "purl": "pkg:npm/odd@0.1", "osv_id": "DSA-1-1", "cve_id": "CVE-2024-0012",
+                "severity": "HIGH", "cvss_v3": 7.5, "cvss_v4": 7.1,
+                "upstream": ["CVE-2024-0011", "CVE-2024-0012", "CVE-2024-0013"],
+                "cves": [
+                    {"cve_id": "CVE-2024-0012", "vex_status": "affected", "triage": {
+                        "action_statement": "Disable it.",
+                        "decided_at": "2026-01-01T00:00:00Z"}},
+                    {"cve_id": "CVE-2024-0013", "vex_status": "under_investigation",
+                        "triage": {"action_statement": "Workaround."}}
+                ]
+            }
+        ],
+        "triaged": [
+            {
+                "purl": "pkg:npm/odd@0.1", "osv_id": "DSA-1-1", "cve_id": "CVE-2024-0011",
+                "status": "triaged", "vex_status": "not_affected", "triage": {
+                    "justification": "vulnerable_code_not_present",
+                    "impact_statement": "Not built.", "notes": "Checked twice.",
+                    "decided_at": "2026-01-01T00:00:00Z"}
+            },
+            {
+                "purl": "pkg:npm/odd@0.1", "osv_id": "OSV-2", "cve_id": "CVE-2024-0020",
+                "status": "triaged", "vex_status": "false_positive",
+                "triage": {"action_statement": "Keep the flag."}
             }
         ]
     }))

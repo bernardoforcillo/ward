@@ -4,7 +4,7 @@ use std::env;
 use std::io::{self, IsTerminal, Write};
 
 use ward_core::models::{ScanResult, UnreadInput, VulnMatch};
-use ward_core::report::{DISCLAIMER, fixed_in};
+use ward_core::report::{DISCLAIMER, fixed_in, open_vex_status, triaged_rows, vex_summary};
 use ward_core::sanitize::terminal;
 use ward_core::workspace::WorkspaceScanResult;
 
@@ -123,8 +123,8 @@ fn severity_badge_and_bar(sev: Option<&str>, color: bool) -> (String, String) {
     }
 }
 
-fn exploited_tag(m: &VulnMatch) -> Option<&'static str> {
-    match (m.in_kev, m.in_euvd_kev) {
+fn exploited_tag(in_kev: bool, in_euvd_kev: bool) -> Option<&'static str> {
+    match (in_kev, in_euvd_kev) {
         (true, true) => Some("EXPLOITED: KEV+EUVD"),
         (true, false) => Some("EXPLOITED: KEV"),
         (false, true) => Some("EXPLOITED: EUVD"),
@@ -156,6 +156,10 @@ fn write_finding_card(
     if let Some(score) = m.cvss_v3 {
         meta_tags.push(dim(&format!("[CVSS {score:.1}]"), color));
     }
+    if let Some(stated) = &m.distributor_rating {
+        let tag = format!("[rated {} by {}]", stated.rating, stated.distributor);
+        meta_tags.push(dim(&terminal(&tag), color));
+    }
     if let Some(score) = m.cvss_v4 {
         meta_tags.push(dim(&format!("[CVSS 4.0 {score:.1}]"), color));
     }
@@ -178,7 +182,10 @@ fn write_finding_card(
     if let Some(euvd) = m.euvd_id.as_deref() {
         meta_tags.push(cyan(&format!("[{}]", terminal(euvd)), color));
     }
-    if let Some(exp) = exploited_tag(m) {
+    if let Some(status) = open_vex_status(m) {
+        meta_tags.push(dim(&format!("[VEX: {}]", terminal(&status)), color));
+    }
+    if let Some(exp) = exploited_tag(m.in_kev, m.in_euvd_kev) {
         meta_tags.push(red_bold(&format!("[{exp}]"), color));
     }
     let fix = format!("[{}]", terminal(&fixed_in(m)));
@@ -228,6 +235,56 @@ fn write_finding_card(
     let _ = writeln!(out);
 }
 
+/// The findings a VEX statement rules out, as [`triaged_rows`] lists them, with the project path in a workspace.
+fn write_triaged(out: &mut impl Write, rows: &[(Option<&str>, &VulnMatch)], color: bool) {
+    if rows.is_empty() {
+        return;
+    }
+    let rows = triaged_rows(rows.iter().copied());
+    let _ = writeln!(
+        out,
+        "  {} {}",
+        bold(&format!("Triaged by VEX ({})", rows.len()), color),
+        dim("not counted as open findings", color)
+    );
+    for row in &rows {
+        let m = row.finding();
+        let project = row
+            .project
+            .map_or_else(String::new, |p| format!("[{}] ", terminal(p)));
+        let mut id = terminal(row.id().unwrap_or("—"));
+        if row.cves() > 1 {
+            id.push_str(&format!(" ({} CVEs)", row.cves()));
+        }
+        let (in_kev, in_euvd_kev) = row.exploited();
+        let exploited = exploited_tag(in_kev, in_euvd_kev).map_or_else(String::new, |tag| {
+            let cves = row
+                .exploited_cves()
+                .map_or_else(String::new, |cves| format!(", {}", terminal(&cves)));
+            red(&format!("  [{tag}{cves}]"), color)
+        });
+        let _ = writeln!(
+            out,
+            "    {}{id}  {} {}  {}{exploited}",
+            dim(&project, color),
+            terminal(m.component_name.as_deref().unwrap_or(&m.purl)),
+            terminal(m.component_version.as_deref().unwrap_or("")),
+            terminal(&vex_summary(m)),
+        );
+    }
+    let _ = writeln!(out);
+}
+
+/// End of a completion banner when VEX statements rule out findings.
+fn triaged_note(triaged: &[(&str, &VulnMatch)]) -> String {
+    let count = triaged_rows(triaged.iter().copied()).len();
+    if count == 0 {
+        String::new()
+    } else {
+        format!(" {count} triaged by VEX.")
+    }
+}
+
 /// Shown instead of "clean" when there was nothing to look up.
 const NOTHING_CHECKED: &str =
     "Nothing was checked: no supported dependency files were found, or they list no packages.";
@@ -236,8 +293,8 @@ const NOTHING_CHECKED: &str =
 struct Gaps {
     unverified: usize,
     unread: usize,
-    /// An image has RPM packages Ward could not read.
-    rpm: bool,
+    /// Which RPM packages were not checked.
+    rpm: Option<String>,
     kev_outdated: bool,
 }
 
@@ -247,10 +304,10 @@ fn write_no_matches(
     out: &mut impl Write,
     clean: &str,
     components: usize,
-    missing: &Gaps,
+    missing: Gaps,
     color: bool,
 ) {
-    let &Gaps {
+    let Gaps {
         unverified,
         unread,
         rpm,
@@ -263,9 +320,8 @@ fn write_no_matches(
     if unread > 0 {
         gaps.push(format!("{unread} input(s) could not be read"));
     }
-    if rpm {
-        gaps.push("the RPM packages of the image were not checked".to_string());
-    }
+    let has_rpm_gap = rpm.is_some();
+    gaps.extend(rpm);
     if kev_outdated {
         gaps.push("the CISA KEV catalog is outdated".to_string());
     }
@@ -274,7 +330,7 @@ fn write_no_matches(
             out,
             "  {} No vulnerability matches{}; {}.",
             yellow("▲", color),
-            if unverified > 0 || unread > 0 || rpm {
+            if unverified > 0 || unread > 0 || has_rpm_gap {
                 " among verified components"
             } else {
                 ""
@@ -318,12 +374,13 @@ pub fn format_completion_banner(result: &ScanResult) -> String {
         })
         .count();
     let exploited_count = result.kev_hits().len();
+    let triaged = triaged_note(&result.triaged.iter().map(|m| ("", m)).collect::<Vec<_>>());
     if exploited_count > 0 {
         format!(
-            "[+] Scan complete: {total} {match_word}, {critical} critical ({exploited_count} exploited KEV/EUVD)."
+            "[+] Scan complete: {total} {match_word}, {critical} critical ({exploited_count} exploited KEV/EUVD).{triaged}"
         )
     } else {
-        format!("[+] Scan complete: {total} {match_word}, {critical} critical.")
+        format!("[+] Scan complete: {total} {match_word}, {critical} critical.{triaged}")
     }
 }
 
@@ -353,7 +410,7 @@ pub fn print_completion_banner(result: &ScanResult, to_stderr: bool) {
     } else if !result.matches.is_empty()
         || result.sbom.components.is_empty()
         || result.has_unverified()
-        || !result.sbom.unread_rpm_databases.is_empty()
+        || result.unchecked_rpm().is_some()
         || result.kev_outdated()
     {
         yellow(&line, color)
@@ -439,15 +496,22 @@ pub fn print_table(result: &ScanResult) {
     write_unread(&mut out, &result.sbom.unread_inputs, color);
     let _ = writeln!(out);
 
+    let triaged: Vec<_> = result.triaged.iter().map(|m| (None, m)).collect();
+    write_triaged(&mut out, &triaged, color);
+
     if result.matches.is_empty() {
         write_no_matches(
             &mut out,
-            "Clean scan — no known vulnerability matches found.",
+            if triaged.is_empty() {
+                "Clean scan — no known vulnerability matches found."
+            } else {
+                "No open vulnerability matches."
+            },
             comp_count,
-            &Gaps {
+            Gaps {
                 unverified: unverified_count,
                 unread: result.sbom.unread_inputs.len(),
-                rpm: !result.sbom.unread_rpm_databases.is_empty(),
+                rpm: result.unchecked_rpm(),
                 kev_outdated: result.kev_outdated(),
             },
             color,
@@ -504,6 +568,15 @@ pub fn format_workspace_completion_banner(result: &WorkspaceScanResult) -> Strin
     let critical = result.total_critical();
     let exploited_count = result.summary.total_kev_hits;
     let projects = result.summary.project_count;
+    let triaged: Vec<_> = result
+        .projects
+        .iter()
+        .flat_map(|p| {
+            let path = p.relative_path.as_str();
+            p.result.triaged.iter().map(move |m| (path, m))
+        })
+        .collect();
+    let triaged = triaged_note(&triaged);
     if result.summary.total_components == 0 && total == 0 {
         return format!(
             "[!] Workspace scan complete ({projects} projects): no components were checked."
@@ -511,11 +584,11 @@ pub fn format_workspace_completion_banner(result: &WorkspaceScanResult) -> Strin
     }
     if exploited_count > 0 {
         format!(
-            "[+] Workspace scan complete ({projects} projects): {total} {match_word}, {critical} critical ({exploited_count} exploited KEV/EUVD)."
+            "[+] Workspace scan complete ({projects} projects): {total} {match_word}, {critical} critical ({exploited_count} exploited KEV/EUVD).{triaged}"
         )
     } else {
         format!(
-            "[+] Workspace scan complete ({projects} projects): {total} {match_word}, {critical} critical."
+            "[+] Workspace scan complete ({projects} projects): {total} {match_word}, {critical} critical.{triaged}"
         )
     }
 }
@@ -534,7 +607,7 @@ pub fn print_workspace_completion_banner(result: &WorkspaceScanResult, to_stderr
     } else if result.summary.total_matches > 0
         || result.summary.total_components == 0
         || result.has_unverified()
-        || result.has_unread_rpm()
+        || result.unchecked_rpm().is_some()
         || result.kev_outdated()
     {
         yellow(&line, color)
@@ -659,7 +732,7 @@ pub fn print_workspace_table(result: &WorkspaceScanResult) {
         } else if m_cnt > 0 {
             yellow("●", color)
         } else if p.result.has_unverified()
-            || !p.result.sbom.unread_rpm_databases.is_empty()
+            || p.result.unchecked_rpm().is_some()
             || p.result.kev_outdated()
         {
             yellow("▲", color)
@@ -693,16 +766,30 @@ pub fn print_workspace_table(result: &WorkspaceScanResult) {
         })
         .collect();
 
+    let triaged: Vec<_> = result
+        .projects
+        .iter()
+        .flat_map(|p| {
+            let path = Some(p.relative_path.as_str());
+            p.result.triaged.iter().map(move |m| (path, m))
+        })
+        .collect();
+    let _ = writeln!(out);
+    write_triaged(&mut out, &triaged, color);
+
     if all_matches.is_empty() {
-        let _ = writeln!(out);
         write_no_matches(
             &mut out,
-            "Clean workspace — no known vulnerability matches found.",
+            if triaged.is_empty() {
+                "Clean workspace — no known vulnerability matches found."
+            } else {
+                "No open vulnerability matches."
+            },
             result.summary.total_components,
-            &Gaps {
+            Gaps {
                 unverified: result.summary.total_unverified,
                 unread: unread.len(),
-                rpm: result.has_unread_rpm(),
+                rpm: result.unchecked_rpm(),
                 kev_outdated: result.kev_outdated(),
             },
             color,
@@ -734,7 +821,6 @@ pub fn print_workspace_table(result: &WorkspaceScanResult) {
         .unwrap_or(14)
         .min(22);
 
-    let _ = writeln!(out);
     for (proj_path, m) in &all_matches {
         write_finding_card(&mut out, m, Some(proj_path), id_width, color);
     }

@@ -1,6 +1,6 @@
 //! CISA Known Exploited Vulnerabilities (KEV) catalog parsing, indexing, and sync.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use jiff::tz::TimeZone;
@@ -124,14 +124,14 @@ pub fn index_kev_by_cve(entries: Vec<KevEntry>) -> HashMap<String, KevEntry> {
 
 /// Collect unique uppercase CVE IDs from OSV aliases and the primary advisory ID.
 pub fn extract_cves(aliases: &[String], osv_id: Option<&str>) -> Vec<String> {
-    let mut found = Vec::new();
-    for candidate in aliases.iter().map(String::as_str).chain(osv_id) {
-        let upper = candidate.to_ascii_uppercase();
-        if upper.starts_with("CVE-") && !found.contains(&upper) {
-            found.push(upper);
-        }
-    }
-    found
+    let mut seen = HashSet::new();
+    aliases
+        .iter()
+        .map(String::as_str)
+        .chain(osv_id)
+        .map(str::to_ascii_uppercase)
+        .filter(|id| id.starts_with("CVE-") && seen.insert(id.clone()))
+        .collect()
 }
 
 fn fetch_kev_payload(agent: &ureq::Agent, url: &str) -> Result<Value> {

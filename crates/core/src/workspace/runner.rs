@@ -102,7 +102,7 @@ pub fn run_workspace_scan(opts: &ScanOptions, cache: &Cache) -> Result<Workspace
     // below finds them there; a failed warm-up simply falls back to per-project queries.
     let mut warm: BTreeSet<String> = BTreeSet::new();
     for document in &documents {
-        warm.extend(partition_components(&document.components).0);
+        warm.extend(partition_components(document).0);
     }
     let warm: Vec<String> = warm.into_iter().collect();
     let _ = osv::query_batch(&warm, cache);

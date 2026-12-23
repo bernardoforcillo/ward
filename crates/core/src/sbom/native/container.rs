@@ -6,7 +6,7 @@
 //! - Remote OCI Distribution Spec v2 registries (e.g. `alpine:3.20`, `ghcr.io/org/img:tag`, `oci://...`)
 //!
 //! Reconstructs relevant files across image layers with full `.wh.` whiteout semantics
-//! and runs all native lockfile, OS package (`dpkg`/`apk`), and binary (`Go`/`Rust`) analyzers.
+//! and runs all native lockfile, OS package (`dpkg`/`apk`/`rpm`), and binary (`Go`/`Rust`) analyzers.
 //!
 //! Images are untrusted input and are read fail-closed: a layer that is missing, corrupt, in an
 //! unsupported format, different from its digest, or beyond the limits below is an error, never an
@@ -37,8 +37,10 @@ use crate::sbom::native::coverage::{UNSUPPORTED_LOCKFILES, list_files};
 use crate::sbom::native::inputs::{check_input, find_undecodable};
 use crate::sbom::native::installed::{InstalledKind, installed_kind, parse_installed};
 use crate::sbom::native::os_packages::{
-    detect_os_distro, parse_apk_installed_for_release, parse_dpkg_status_for_release,
+    detect_os_distro, os_release_value, parse_apk_installed_for_release,
+    parse_dpkg_status_for_release,
 };
+use crate::sbom::native::rpm;
 use crate::sbom::native::util::encode_hex;
 use crate::sbom::native::{LockfileParser, matching_parsers};
 
@@ -56,7 +58,7 @@ const MAX_IMAGE_ENTRIES: u64 = 5_000_000;
 const MAX_LAYERS: usize = 4096;
 /// Most bytes of lockfiles, package metadata and paths kept in memory for one image.
 const MAX_RETAINED_BYTES: u64 = 1024 * 1024 * 1024;
-/// Largest lockfile or package database in a layer.
+/// Largest lockfile or text package database in a layer.
 const MAX_TEXT_FILE_BYTES: u64 = 64 * 1024 * 1024;
 /// Binaries above this size are streamed for Go `BuildInfo` only.
 const MAX_BINARY_FILE_BYTES: u64 = 32 * 1024 * 1024;
@@ -487,17 +489,10 @@ fn is_candidate_binary_path(path: &str) -> bool {
         || path.starts_with("opt/")
 }
 
-/// RPM databases (SQLite, Berkeley DB and NDB) and the package lists that distroless Azure Linux
-/// images have instead. Ward cannot read any of them.
-fn is_rpm_database(path: &str) -> bool {
-    matches!(
-        path,
-        "var/lib/rpmmanifest/container-manifest-1" | "var/lib/rpmmanifest/container-manifest-2"
-    ) || ["var/lib/rpm/", "usr/lib/sysimage/rpm/", "usr/share/rpm/"]
-        .iter()
-        .filter_map(|dir| path.strip_prefix(dir))
-        .any(|name| matches!(name, "rpmdb.sqlite" | "Packages" | "Packages.db"))
-}
+/// Package names that distroless Azure Linux images list next to the complete `container-manifest-2`.
+/// Ward does not read this file.
+const RPM_NAMES_ONLY: &str = "var/lib/rpmmanifest/container-manifest-1";
+const RPM_MANIFEST: &str = "var/lib/rpmmanifest/container-manifest-2";
 
 /// Whether `path` belongs to an installed or downloaded third-party package. Lockfiles in there
 /// are often test data and say nothing about what the image runs.
@@ -602,6 +597,7 @@ enum FileKind {
 
 fn file_kind(path: &str, parsers: &[Box<dyn LockfileParser>]) -> Option<FileKind> {
     if is_interesting_os_file(path)
+        || rpm::is_write_ahead_log(path)
         || installed_kind(path).is_some()
         || !image_parsers(parsers, path).is_empty()
     {
@@ -611,7 +607,7 @@ fn file_kind(path: &str, parsers: &[Box<dyn LockfileParser>]) -> Option<FileKind
     let unsupported = UNSUPPORTED_LOCKFILES
         .iter()
         .any(|(known, _)| *known == name);
-    if is_rpm_database(path) || unsupported || name == "npm-shrinkwrap.json" {
+    if path == RPM_NAMES_ONLY || unsupported || name == "npm-shrinkwrap.json" {
         return Some(FileKind::Unsupported);
     }
     is_candidate_binary_path(path).then_some(FileKind::Binary)
@@ -675,11 +671,12 @@ impl LayerDelta {
     ///
     /// Links whose target is not in front of them in this layer stay as they are.
     fn resolve_links(&mut self, reader: &mut dyn Read, budget: &Budget) -> Result<()> {
-        // Whether a lockfile, and not only an executable, points to each target.
-        let mut wanted: HashMap<String, bool> = HashMap::new();
-        for file in self.files.values() {
+        // Size limit of each target that a lockfile, and not only an executable, points to.
+        let mut wanted: HashMap<String, Option<u64>> = HashMap::new();
+        for (path, file) in &self.files {
             if let Some(LayerFile::Link { target, kind }) = file {
-                *wanted.entry(target.clone()).or_default() |= *kind == FileKind::Text;
+                let limit = wanted.entry(target.clone()).or_default();
+                *limit = (*limit).max(text_limit(path, *kind));
             }
         }
         // `None` marks a symbolic link, device or pipe.
@@ -708,10 +705,10 @@ impl LayerDelta {
                     }
                     None => {}
                 }
-            } else if let Some(&is_text) = wanted.get(path) {
+            } else if let Some(&text_limit) = wanted.get(path) {
                 let entry_type = entry.header().entry_type();
                 let content = if is_regular_file(entry_type) {
-                    Some(read_layer_file(path, entry, is_text, budget)?)
+                    Some(read_layer_file(path, entry, text_limit, budget)?)
                 } else if entry_type.is_dir() {
                     return Ok(());
                 } else {
@@ -843,8 +840,7 @@ fn read_layer(
             };
             known.unwrap_or(Some(LayerFile::Link { target, kind }))
         } else {
-            let is_text = kind == FileKind::Text;
-            read_layer_file(path, entry, is_text, budget).map_err(|e| match e {
+            read_layer_file(path, entry, text_limit(path, kind), budget).map_err(|e| match e {
                 WardError::Io(e) => WardError::Config(format!("cannot read {path}: {e}")),
                 other => other,
             })?
@@ -857,17 +853,25 @@ fn read_layer(
     Ok((layer, diff_id))
 }
 
+/// Most bytes of the text or package database at `path`; `None` for an executable.
+fn text_limit(path: &str, kind: FileKind) -> Option<u64> {
+    (kind == FileKind::Text).then(|| match rpm::database_root(path) {
+        Some(_) => rpm::MAX_RPM_DATABASE_BYTES,
+        None => MAX_TEXT_FILE_BYTES,
+    })
+}
+
 fn read_layer_file(
     path: &str,
     entry: &mut tar::Entry<'_, TarStream<'_>>,
-    is_text: bool,
+    text_limit: Option<u64>,
     budget: &Budget,
 ) -> Result<Option<LayerFile>> {
     let size = entry.size();
-    if is_text {
-        if size > MAX_TEXT_FILE_BYTES {
+    if let Some(limit) = text_limit {
+        if size > limit {
             return Err(WardError::Config(format!(
-                "{path} is larger than {MAX_TEXT_FILE_BYTES} bytes"
+                "{path} is larger than {limit} bytes"
             )));
         }
         budget.retain("", size)?;
@@ -955,16 +959,7 @@ fn merge_layers<'a>(
 }
 
 fn detect_os_version(os_release: &str) -> Option<String> {
-    for line in os_release.lines() {
-        let trimmed = line.trim();
-        if let Some(val) = trimmed.strip_prefix("VERSION_ID=") {
-            let cleaned = val.trim().trim_matches('"').trim_matches('\'').trim();
-            if !cleaned.is_empty() {
-                return Some(cleaned.to_string());
-            }
-        }
-    }
-    None
+    os_release_value(os_release, "VERSION_ID")
 }
 
 /// Split an image reference such as `alpine:3.20` or `oci://ghcr.io/org/app:v1.2.3`
@@ -1030,8 +1025,10 @@ fn analyze_layer_files(
                 raw_components.extend(components.iter().cloned());
                 continue;
             }
-            LayerFile::Unsupported if is_rpm_database(path) => {
-                rpm_databases.push((*path).to_string());
+            LayerFile::Unsupported if *path == RPM_NAMES_ONLY => {
+                if !files.contains_key(RPM_MANIFEST) {
+                    rpm_databases.push((*path).to_string());
+                }
                 continue;
             }
             LayerFile::Unsupported => {
@@ -1045,6 +1042,23 @@ fn analyze_layer_files(
             }
             LayerFile::Text(bytes) => bytes,
         };
+        if rpm::is_write_ahead_log(path) {
+            if let Some(reason) = rpm::write_ahead_log_problem(bytes) {
+                unread_inputs.push(UnreadInput::new(path, &reason));
+            }
+            continue;
+        }
+        if let Some(root) = rpm::database_root(path) {
+            if !bytes.is_empty() {
+                let os_release = os_release_text.filter(|_| root.is_empty());
+                let (found, problem) = rpm::read_database(path, bytes, os_release);
+                if let Some(reason) = problem.or_else(|| find_undecodable(&found)) {
+                    unread_inputs.push(UnreadInput::new(path, &reason));
+                }
+                raw_components.extend(found);
+            }
+            continue;
+        }
         // Package metadata is not always valid UTF-8, and one bad byte must not hide it.
         let input = check_input(file_name(path), bytes);
         if let Some(kind) = installed_kind(path) {
@@ -1125,7 +1139,7 @@ fn analyze_layer_files(
     for (files, what) in [
         (
             &rpm_databases,
-            "RPM packages not checked, Ward cannot read the RPM database or manifest",
+            "RPM packages not checked, Ward cannot read this list of them",
         ),
         (
             &unsupported,
@@ -1162,6 +1176,7 @@ fn analyze_layer_files(
         components,
         unread_inputs,
         unread_rpm_databases: rpm_databases,
+        scanned_by_ward: true,
         warnings,
         ..SbomDocument::default()
     }
@@ -2817,12 +2832,7 @@ mod tests {
     #[test]
     fn unsupported_package_data_in_images_is_named() {
         for path in [
-            "var/lib/rpm/rpmdb.sqlite",
-            "var/lib/rpm/Packages",
-            "usr/lib/sysimage/rpm/Packages.db",
-            "usr/share/rpm/rpmdb.sqlite",
             "var/lib/rpmmanifest/container-manifest-1",
-            "var/lib/rpmmanifest/container-manifest-2",
             "app/Pipfile.lock",
         ] {
             let image = tar_of(&[(path, b"data"), ("srv/Cargo.lock", LOCK)]);
@@ -2840,6 +2850,44 @@ mod tests {
         .expect("scan");
         assert!(doc.warnings.is_empty(), "{:?}", doc.warnings);
         assert!(doc.unread_rpm_databases.is_empty());
+    }
+
+    #[test]
+    fn rpm_databases_of_images_are_read_or_reported() {
+        let database = rpm::tests::rocky_database();
+        let release: (&str, &[u8]) = ("etc/os-release", b"ID=rocky\nVERSION_ID=9.4\n");
+        for path in [
+            "var/lib/rpm/rpmdb.sqlite",
+            "usr/lib/sysimage/rpm/rpmdb.sqlite",
+            "usr/share/rpm/rpmdb.sqlite",
+        ] {
+            let log = format!("{path}-wal");
+            let doc = scan_docker(&tar_of(&[release, (path, &database), (&log, b"")]));
+            let doc = doc.expect("scan");
+            assert_eq!(doc.components.len(), 2, "{path}");
+            assert!(purls(&doc)[1].contains("distro=rocky-9.4"));
+            assert!(doc.unread_inputs.is_empty() && doc.warnings.is_empty());
+
+            let doc = scan_docker(&tar_of(&[release, (path, &database), (&log, b"x")]));
+            let doc = doc.expect("scan");
+            assert_eq!((doc.components.len(), unread(&doc)), (2, vec![&*log]));
+            let doc = scan_docker(&tar_of(&[(path, &database[..5000])])).expect("scan");
+            assert_eq!(unread(&doc), [path]);
+        }
+
+        // Files of an ostree image are hard links into its object store.
+        let mut layer = tar::Builder::new(Vec::new());
+        append(&mut layer, "sysroot/ostree/repo/objects/a.file", &database);
+        let link = "usr/share/rpm/rpmdb.sqlite";
+        append_hard_link(&mut layer, link, "sysroot/ostree/repo/objects/a.file");
+        let doc = scan_docker(&layer.into_inner().expect("tar")).expect("scan");
+        assert_eq!(doc.components.len(), 2);
+
+        let line: &[u8] = b"glibc\t2.38-21.azl3\t1\t1\t(none)\t(none)\t1\tx86_64\t0\t(none)\n";
+        let image = tar_of(&[(RPM_NAMES_ONLY, b"glibc"), (RPM_MANIFEST, line)]);
+        let doc = scan_docker(&image).expect("scan");
+        assert_eq!(doc.components.len(), 1);
+        assert!(doc.unread_rpm_databases.is_empty() && doc.unread_inputs.is_empty());
     }
 
     #[test]
@@ -3074,10 +3122,7 @@ mod tests {
     #[test]
     fn problems_of_an_image_survive_next_to_lockfiles() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let layer = tar_of(&[
-            ("app/package-lock.json", b"{"),
-            ("var/lib/rpm/rpmdb.sqlite", b"data"),
-        ]);
+        let layer = tar_of(&[("app/package-lock.json", b"{"), (RPM_NAMES_ONLY, b"data")]);
         let manifest = json!({ "layers": [{ "digest": sha256(&layer) }] });
         let manifest = manifest.to_string().into_bytes();
         write_layout(
@@ -3092,9 +3137,9 @@ mod tests {
             }
             let doc = scanner.scan_path(dir.path()).expect("scan");
             assert_eq!(unread(&doc), ["app/package-lock.json"], "{with_lockfile}");
-            let warned = doc.warnings.iter().any(|w| w.contains("rpmdb.sqlite"));
+            let warned = doc.warnings.iter().any(|w| w.contains(RPM_NAMES_ONLY));
             assert!(warned, "{with_lockfile}: {:?}", doc.warnings);
-            assert_eq!(doc.unread_rpm_databases, ["var/lib/rpm/rpmdb.sqlite"]);
+            assert_eq!(doc.unread_rpm_databases, [RPM_NAMES_ONLY]);
         }
     }
 }

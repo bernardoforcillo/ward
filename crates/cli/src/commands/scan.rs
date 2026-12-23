@@ -14,6 +14,7 @@ use ward_core::report::{
 use ward_core::sanitize::terminal;
 use ward_core::sbom::{Profile, bsi_compliance_warnings, compliance_warnings};
 use ward_core::scope::Scope;
+use ward_core::vexfile::{ROOT_FILE, VexInput};
 use ward_core::workspace::{WorkspaceScanResult, discover_workspace_scoped, run_workspace_scan};
 use ward_core::{ScanOptions, run_scan};
 
@@ -56,7 +57,7 @@ impl ScanOutcome {
         }
     }
 
-    fn apply_vex(&mut self, vex: &ward_core::vexfile::VexInput) -> usize {
+    fn apply_vex(&mut self, vex: &VexInput) -> usize {
         match self {
             Self::Single(res) => vex.apply(res),
             Self::Workspace(ws) => vex.apply_workspace(ws),
@@ -95,11 +96,8 @@ impl ScanOutcome {
     /// Why no `fmt` document can be written for this scan, if so.
     fn no_document(&self, fmt: OutputFormat) -> Option<String> {
         let (findings, components) = match self {
-            Self::Single(res) => (res.matches.len(), res.sbom.components.len()),
-            Self::Workspace(ws) => (
-                ws.projects.iter().map(|p| p.result.matches.len()).sum(),
-                ws.summary.total_components,
-            ),
+            Self::Single(res) => (res.all_findings().count(), res.sbom.components.len()),
+            Self::Workspace(ws) => (ws.all_findings().count(), ws.summary.total_components),
         };
         (requires_findings(fmt) && findings == 0).then(|| {
             no_findings_message(
@@ -249,8 +247,8 @@ fn signature_path(path: &Path) -> PathBuf {
     signature.into()
 }
 
-/// Refuse an `--output` file that is also a `--vex` input: the triage decisions in it would be
-/// replaced by the result, which no longer has them, or removed.
+/// Refuse an `--output` file that is also a VEX input: the triage decisions in it would be replaced
+/// by the result, which has only those that match a finding, or removed.
 fn check_outputs_spare_inputs(
     files: &[(OutputFormat, PathBuf)],
     vex: &[PathBuf],
@@ -266,8 +264,13 @@ fn check_outputs_spare_inputs(
             .find(|input| same(output, input) || same(&signature, input))
         {
             return Err(format!(
-                "'{}' is read with --vex, so --output must not replace it. Choose another output file.",
-                input.display()
+                "'{}' is read {}, so --output must not replace it. Choose another output file.",
+                input.display(),
+                if input.ends_with(ROOT_FILE) {
+                    "with --vex or from the scan root (see --no-vex)"
+                } else {
+                    "with --vex"
+                }
             ));
         }
     }
@@ -322,6 +325,23 @@ fn resolve_target(dir: Option<&Path>, target: &str) -> String {
         return inside.to_string_lossy().into_owned();
     }
     target.to_string()
+}
+
+/// The VEX file at the root of the directory the user chose, if it applies: not with `--no-vex`, and
+/// not when `--vex` names it already. Files deeper in the tree are never applied on their own,
+/// because a dependency or a nested repository could rule out its own findings with them.
+fn root_vex_file(args: &ScanArgs) -> Option<PathBuf> {
+    let root = PathBuf::from(resolve_target(args.scope.dir.as_deref(), &args.target));
+    let file = root.join(ROOT_FILE);
+    if args.no_vex || !root.is_dir() || std::fs::symlink_metadata(&file).is_err() {
+        return None;
+    }
+    let real = file.canonicalize().ok();
+    let named = args
+        .vex
+        .iter()
+        .any(|path| real.is_some() && path.canonicalize().ok() == real);
+    (!named).then_some(file)
 }
 
 /// How the scan covers its target.
@@ -406,7 +426,9 @@ pub fn run(args: ScanArgs, log: LogArgs) -> ExitCode {
         Ok(files) => files,
         Err(msg) => return exit_with(2, Some(&msg)),
     };
-    if let Err(msg) = check_outputs_spare_inputs(&files, &args.vex) {
+    let root_vex = root_vex_file(&args);
+    let vex_files: Vec<PathBuf> = args.vex.iter().chain(&root_vex).cloned().collect();
+    if let Err(msg) = check_outputs_spare_inputs(&files, &vex_files) {
         return exit_with(2, Some(&msg));
     }
     // Stdout: the explicit `--format`, else the table, unless files were requested instead.
@@ -535,9 +557,16 @@ pub fn run(args: ScanArgs, log: LogArgs) -> ExitCode {
 
     let mut outcome = outcome;
     // Applied together: the CVEs of one advisory may be covered by statements in several files.
-    let mut vex = ward_core::vexfile::VexInput::default();
+    let mut vex = VexInput::default();
     let mut vex_inputs: Vec<Vec<u8>> = Vec::new();
-    for path in &args.vex {
+    if let Some(file) = root_vex.as_ref().filter(|file| !file.is_file()) {
+        let file = terminal(&file.display().to_string());
+        return exit_with(
+            2,
+            Some(&format!("{file} is not a file. Use --no-vex to ignore it.")),
+        );
+    }
+    for path in &vex_files {
         let text = match std::fs::read_to_string(path) {
             Ok(t) => t,
             Err(e) => {
@@ -547,20 +576,27 @@ pub fn run(args: ScanArgs, log: LogArgs) -> ExitCode {
                 );
             }
         };
-        match ward_core::vexfile::VexInput::parse(&text) {
+        match VexInput::parse(&text) {
             Ok(v) => vex.extend(v),
             Err(e) => return exit_with(2, Some(&format!("{}: {e}", path.display()))),
         }
         vex_inputs.push(text.into_bytes());
     }
-    if !args.vex.is_empty() {
+    if !vex_files.is_empty() {
         let suppressed = outcome.apply_vex(&vex);
+        if let Some(file) = &root_vex {
+            // Even with --quiet: nothing on the command line says that this file is applied.
+            eprintln!(
+                "ward: applied {} from the scan root; its statements can rule out findings. Use --no-vex to ignore it.",
+                terminal(&file.display().to_string())
+            );
+        }
         if !log.quiet {
             eprintln!(
                 "ward: VEX {} — {suppressed} finding(s) suppressed ({} not_affected statement(s)).",
-                args.vex
+                vex_files
                     .iter()
-                    .map(|path| path.display().to_string())
+                    .map(|path| terminal(&path.display().to_string()))
                     .collect::<Vec<_>>()
                     .join(", "),
                 vex.len()
@@ -832,7 +868,7 @@ pub fn run(args: ScanArgs, log: LogArgs) -> ExitCode {
                     serde_json::json!({
                         "target": args.target, "directory": args.scope.dir,
                         "project": args.scope.project, "exclude": args.scope.exclude,
-                        "workspace": !args.no_workspace, "vex": args.vex,
+                        "workspace": !args.no_workspace, "vex": vex_files,
                     }),
                     git_head(Path::new("."), "the saved check has no Git commit"),
                 )

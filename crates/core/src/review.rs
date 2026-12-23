@@ -39,6 +39,7 @@ struct Index<'a> {
     components: BTreeSet<Key<'a>>,
     licenses: BTreeSet<Key<'a>>,
     matches: BTreeMap<Key<'a>, &'a VulnMatch>,
+    triaged: Vec<(Key<'a>, &'a VulnMatch)>,
     skipped: usize,
     unverified: usize,
     warnings: usize,
@@ -56,14 +57,14 @@ impl<'a> Index<'a> {
                 self.licenses.insert((project, id, license));
             }
         }
-        for m in &scan.matches {
-            let id = m
-                .osv_id
-                .as_deref()
-                .or(m.cve_id.as_deref())
-                .unwrap_or("unknown");
-            self.matches.insert((project, &m.purl, id), m);
-        }
+        let key = |m: &'a VulnMatch| {
+            let id = m.osv_id.as_deref().or(m.cve_id.as_deref());
+            (project, m.purl.as_str(), id.unwrap_or("unknown"))
+        };
+        self.matches
+            .extend(scan.matches.iter().map(|m| (key(m), m)));
+        self.triaged
+            .extend(scan.triaged.iter().map(|m| (key(m), m)));
     }
     fn from_report(report: &'a Report) -> Self {
         let mut index = Self::default();
@@ -149,9 +150,9 @@ fn newly_exploited<'a>(
 pub struct Review<'a> {
     /// Unique project/component/version combinations.
     pub components: usize,
-    /// Current findings.
+    /// Current open findings.
     pub findings: usize,
-    /// Current exploited findings.
+    /// Current open findings that are exploited.
     pub exploited: usize,
     /// Components without a usable package identity.
     pub skipped: usize,
@@ -179,6 +180,9 @@ pub struct Review<'a> {
     pub changes: Vec<Finding<'a>>,
     /// No longer observed. This alone does not establish remediation.
     pub removed: Vec<Finding<'a>>,
+    /// Current findings an applied VEX statement rules out, one for each CVE. They count neither as
+    /// findings nor as removed.
+    pub triaged: Vec<Finding<'a>>,
 }
 
 /// Compare by project, versioned PURL and OSV identifier (falling back to CVE).
@@ -208,6 +212,12 @@ pub fn review<'a>(current: &'a Report, base: Option<&'a Report>) -> Review<'a> {
         .matches
         .iter()
         .filter(|(k, _)| !now.matches.contains_key(*k))
+        .filter(|(k, _)| !now.triaged.iter().any(|(triaged, _)| triaged == *k))
+        .map(|(key, m)| Finding::new(key, m))
+        .collect();
+    let triaged = now
+        .triaged
+        .iter()
         .map(|(key, m)| Finding::new(key, m))
         .collect();
     Review {
@@ -230,6 +240,7 @@ pub fn review<'a>(current: &'a Report, base: Option<&'a Report>) -> Review<'a> {
         newly_exploited,
         changes,
         removed,
+        triaged,
     }
 }
 
@@ -277,6 +288,26 @@ mod tests {
         assert_eq!(review(&current, Some(&base)).changes.len(), 1);
         assert!(newly(&current, Some(&current)).is_empty());
         assert!(newly(&current, None).is_empty());
+    }
+
+    #[test]
+    fn a_finding_vex_rules_out_is_neither_new_nor_removed() {
+        let row = json!({"purl": "pkg:npm/a@1.0.0", "osv_id": "OSV-1", "in_kev": true});
+        let open = report(json!([row]));
+        let empty = report(json!([]));
+        let triaged: Report = serde_json::from_value(json!({
+            "target": ".", "scanned_at": "2026-01-01T00:00:00Z", "sbom": {}, "triaged": [row],
+        }))
+        .expect("report");
+        for base in [&open, &empty, &triaged] {
+            let review = review(&triaged, Some(base));
+            assert_eq!((review.findings, review.exploited), (0, 0));
+            assert!(review.changes.is_empty() && review.newly_exploited.is_empty());
+            assert!(review.removed.is_empty());
+            assert_eq!(review.triaged.len(), 1);
+        }
+        // Without the statement the finding is open again.
+        assert_eq!(review(&open, Some(&triaged)).changes.len(), 1);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! Atomic Package URL (PURL) validation, canonicalization, and synthesis.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use serde_json::{Map, Value};
 
@@ -64,7 +64,7 @@ fn percent_decode(text: &str) -> String {
 }
 
 /// Percent-encode a qualifier value, so it cannot introduce further qualifiers.
-fn percent_encode(text: &str) -> String {
+pub(crate) fn percent_encode(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for byte in text.bytes() {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b'~') {
@@ -151,25 +151,18 @@ fn os_purl_parts(purl: &str) -> Option<(&str, &str)> {
 /// when the `distro` qualifier is missing or names an unsupported release.
 pub fn os_source_package(purl: &str) -> Option<OsSourcePackage> {
     let (distro, rest) = os_purl_parts(purl)?;
-    let (path, qualifiers) = rest.split('#').next()?.split_once('?')?;
+    let (path, _) = rest.split('#').next()?.split_once('?')?;
     let (name, version) = path.split_once('@')?;
     if name.is_empty() || name.contains('/') || version.is_empty() {
         return None;
     }
-    let qualifier = |key: &str| {
-        qualifiers
-            .split('&')
-            .filter_map(|pair| pair.split_once('='))
-            .find(|(k, _)| *k == key)
-            .map(|(_, value)| percent_decode(value))
-    };
-    let release = qualifier("distro")?;
+    let release = qualifier(purl, "distro")?;
     let release = release
         .strip_prefix(distro)
         .and_then(|r| r.strip_prefix('-'))
         .unwrap_or(&release);
     let ecosystem = release_ecosystem(distro, release)?;
-    let upstream = qualifier("upstream").unwrap_or_default();
+    let upstream = qualifier(purl, "upstream").unwrap_or_default();
     let (source_name, source_version) = match upstream.split_once('@') {
         Some((n, v)) => (n, v),
         None => (upstream.as_str(), ""),
@@ -194,6 +187,442 @@ pub fn os_source_package(purl: &str) -> Option<OsSourcePackage> {
 pub(crate) fn is_os_package_without_release(purl: &str) -> bool {
     os_purl_parts(purl).is_some_and(|(distro, _)| !matches!(distro, "wolfi" | "chainguard"))
         && os_source_package(purl).is_none()
+}
+
+/// OSV ecosystems of RPM distributions, as they appeared in the OSV database in December 2026.
+///
+/// An unknown ecosystem has no advisories, which would look like a clean result, so a release
+/// must be listed here to be looked up.
+const RPM_ECOSYSTEMS: [&str; 37] = [
+    "AlmaLinux:8",
+    "AlmaLinux:9",
+    "AlmaLinux:10",
+    "Rocky Linux:8",
+    "Rocky Linux:9",
+    "Rocky Linux:10",
+    "Azure Linux:2",
+    "Azure Linux:3",
+    "Mageia:7",
+    "Mageia:8",
+    "Mageia:9",
+    "Mageia:10",
+    "openEuler:20.03-LTS",
+    "openEuler:20.03-LTS-SP1",
+    "openEuler:20.03-LTS-SP2",
+    "openEuler:20.03-LTS-SP3",
+    "openEuler:20.03-LTS-SP4",
+    "openEuler:22.03-LTS",
+    "openEuler:22.03-LTS-SP1",
+    "openEuler:22.03-LTS-SP2",
+    "openEuler:22.03-LTS-SP3",
+    "openEuler:22.03-LTS-SP4",
+    "openEuler:24.03-LTS",
+    "openEuler:24.03-LTS-SP1",
+    "openEuler:24.03-LTS-SP2",
+    "openEuler:24.03-LTS-SP3",
+    "openEuler:24.03-LTS-SP4",
+    "openSUSE:Leap 15.0",
+    "openSUSE:Leap 15.1",
+    "openSUSE:Leap 15.2",
+    "openSUSE:Leap 15.3",
+    "openSUSE:Leap 15.4",
+    "openSUSE:Leap 15.5",
+    "openSUSE:Leap 15.6",
+    "openSUSE:Leap 16.0",
+    "openSUSE:Leap 16.1",
+    "openSUSE:Tumbleweed",
+];
+
+/// OSV ecosystem of a `distro` qualifier such as `rocky-9.4`, and how the vendor field of the
+/// distribution's own packages starts.
+pub(crate) fn rpm_ecosystem(distro: &str) -> Option<(&'static str, &'static [&'static str])> {
+    let lower = distro.to_ascii_lowercase();
+    let release = |id: &str| lower.strip_prefix(id)?.strip_prefix('-');
+    let major = |id: &str| release(id)?.split('.').next();
+    let (name, vendors): (String, &[&str]) =
+        if let Some(r) = major("almalinux").or_else(|| major("alma")) {
+            // CloudLinux built the first packages of AlmaLinux.
+            (format!("AlmaLinux:{r}"), &["AlmaLinux", "CloudLinux"])
+        } else if let Some(r) = major("rocky") {
+            (format!("Rocky Linux:{r}"), &["Rocky"])
+        } else if let Some(r) = major("azurelinux").or_else(|| major("mariner")) {
+            (format!("Azure Linux:{r}"), &["Microsoft"])
+        } else if let Some(r) = major("mageia") {
+            (format!("Mageia:{r}"), &["Mageia"])
+        } else if let Some(r) = release("openeuler") {
+            (format!("openEuler:{r}"), &["openEuler"])
+        } else if let Some(r) = release("opensuse-leap") {
+            (format!("openSUSE:Leap {r}"), &["SUSE", "openSUSE"])
+        } else if lower.starts_with("opensuse-tumbleweed") {
+            ("openSUSE:Tumbleweed".to_string(), &["SUSE", "openSUSE"])
+        } else {
+            return None;
+        };
+    let known = RPM_ECOSYSTEMS
+        .iter()
+        .find(|e| e.eq_ignore_ascii_case(&name))?;
+    Some((known, vendors))
+}
+
+/// OSV ecosystems that are certain to apply to a `distro` of Red Hat or SUSE, such as `rhel-9.4`.
+///
+/// OSV files these advisories by product, and a PURL does not say from which one a package comes.
+/// These are the repositories of the base system, so advisories of other products may be missing.
+fn product_ecosystems(distro: &str) -> Vec<String> {
+    let lower = distro.to_ascii_lowercase();
+    let Some((id, release)) = lower.split_once('-') else {
+        return Vec::new();
+    };
+    let (major, minor) = release.split_once('.').unwrap_or((release, "0"));
+    match (id, major) {
+        ("rhel" | "redhat", "5" | "6" | "7") => {
+            vec![format!("Red Hat:enterprise_linux:{major}::server")]
+        }
+        ("rhel" | "redhat", "8" | "9") => ["baseos", "appstream", "crb"]
+            .map(|part| format!("Red Hat:enterprise_linux:{major}::{part}"))
+            .to_vec(),
+        // Filed by the minor release that brought the fix.
+        ("rhel" | "redhat", "10") => ["0", "1", "2", "3"]
+            .map(|minor| format!("Red Hat:enterprise_linux:10.{minor}"))
+            .to_vec(),
+        ("sles" | "sled" | "sles_sap", "12" | "15")
+            if !minor.is_empty() && minor.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            let pack = match minor {
+                "0" => major.to_string(),
+                minor => format!("{major} SP{minor}"),
+            };
+            // Service packs out of general support get their advisories as LTSS.
+            let mut names = vec![format!("SUSE:Linux Enterprise Server {pack}-LTSS")];
+            names.push(if major == "15" {
+                format!("SUSE:Linux Enterprise Module for Basesystem {pack}")
+            } else {
+                format!("SUSE:Linux Enterprise Server {pack}")
+            });
+            names
+        }
+        ("sles" | "sled" | "sles_sap", "16") => {
+            vec![format!("SUSE:Linux Enterprise Server 16.{minor}")]
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Split the file name of a source package, `<name>-<version>-<release>.src.rpm`, into name and
+/// `<version>-<release>`.
+pub(crate) fn split_source_rpm(file: &str) -> Option<(&str, &str)> {
+    let stem = file
+        .strip_suffix(".src.rpm")
+        .or_else(|| file.strip_suffix(".nosrc.rpm"))?;
+    let (rest, _) = stem.rsplit_once('-')?;
+    let (name, _) = rest.rsplit_once('-')?;
+    (!name.is_empty()).then(|| (name, &stem[name.len() + 1..]))
+}
+
+fn qualifier(purl: &str, key: &str) -> Option<String> {
+    let (_, qualifiers) = purl.split('#').next()?.split_once('?')?;
+    qualifiers
+        .split('&')
+        .filter_map(|pair| pair.split_once('='))
+        .find(|(k, _)| *k == key)
+        .map(|(_, value)| percent_decode(value))
+}
+
+/// Starts the reason of a package that was looked up although its advisories may be incomplete.
+pub(crate) const LOOKED_UP_IN_PART: &str = "looked up only in part: ";
+
+/// How to look up an RPM package.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct RpmPlan {
+    /// PURLs to query. The advisories found for any of them are those of the package.
+    pub(crate) purls: Vec<String>,
+    /// Why advisories may be missing. It starts with [`LOOKED_UP_IN_PART`] when there may be some.
+    pub(crate) gap: Option<String>,
+}
+
+/// Whether `vendor` starts with one of the names in `own`. openEuler has stated its address instead:
+/// `http://openeuler.org`.
+fn is_own_vendor(vendor: &str, own: &[&str]) -> bool {
+    let name = vendor
+        .strip_prefix("http://")
+        .or_else(|| vendor.strip_prefix("https://"))
+        .unwrap_or(vendor);
+    own.iter().any(|known| {
+        let start = name.get(..known.len());
+        start.is_some_and(|start| start.eq_ignore_ascii_case(known))
+    })
+}
+
+/// Namespaces of RPM PURLs that OSV resolves, per `osv/purl_helpers.py` of OSV.
+const OSV_RPM_NAMESPACES: [&str; 8] = [
+    "almalinux",
+    "azure-linux",
+    "mageia",
+    "openeuler",
+    "opensuse",
+    "redhat",
+    "rocky-linux",
+    "suse",
+];
+
+/// How to look up `purl`, or `None` when it is not one of an RPM package. `vendor` is the vendor the
+/// package states.
+///
+/// A package that Ward `installed`-scanned itself is only looked up where the answer is about its
+/// distribution release. For one listed in an SBOM file, OSV is always asked. Where Ward cannot tell
+/// the release, that is a query by the bare PURL, which finds the advisories of every release: it
+/// may name one that does not apply, but a gate must not pass because Ward left the package out.
+pub(crate) fn rpm_plan(purl: &str, vendor: Option<&str>, installed: bool) -> Option<RpmPlan> {
+    let path = purl.strip_prefix("pkg:rpm/")?;
+    let namespace = path.split_once('/').map(|(namespace, _)| namespace);
+    // OSV does not read the qualifiers of a PURL. It reads an epoch in the version, which the records
+    // of these distributions have. Those of the others have none, so one would be newer than any fix.
+    let bare = || {
+        let bare = purl.split(['?', '#']).next().unwrap_or(purl);
+        let versioned = bare.rsplit_once('@').filter(|_| {
+            namespace.is_some_and(|n| matches!(n, "almalinux" | "redhat" | "rocky-linux"))
+        });
+        vec![match versioned {
+            Some((name, version)) => {
+                let epoch = qualifier(purl, "epoch");
+                let version = with_epoch(epoch.as_deref(), &percent_decode(version));
+                format!("{name}@{}", percent_encode(&version))
+            }
+            None => bare.to_string(),
+        }]
+    };
+    let precise = !rpm_lookups(purl).is_empty();
+    let distro = qualifier(purl, "distro");
+    let release = distro.as_deref().map(|d| (d, rpm_ecosystem(d)));
+    let (reason, purls) = match release {
+        None => (
+            "the distribution of the RPM package is not known".to_string(),
+            bare(),
+        ),
+        Some((distro, None)) if product_ecosystems(distro).is_empty() => (
+            format!("Ward knows no OSV advisories for RPM packages of {distro}"),
+            bare(),
+        ),
+        Some(_) if !precise => ("RPM package without a version".to_string(), bare()),
+        Some((distro, ecosystem)) => {
+            let vendors = match ecosystem {
+                Some((_, vendors)) => vendors,
+                None if distro.starts_with(['r', 'R']) => &["Red Hat"],
+                None => &["SUSE"],
+            };
+            let mut purls = vec![purl.to_string()];
+            let mut gap = None;
+            if ecosystem.is_none() {
+                gap = Some(format!(
+                    "{LOOKED_UP_IN_PART}OSV files the advisories for RPM packages of {distro} by product, which Ward does not determine"
+                ));
+                if !installed {
+                    purls.extend(bare());
+                }
+            }
+            match vendor.filter(|vendor| !is_own_vendor(vendor, vendors)) {
+                None => return Some(RpmPlan { purls, gap }),
+                Some(vendor) => {
+                    let advisories = ecosystem.map_or(distro, |(name, _)| name);
+                    let reason = format!(
+                        "RPM packages that {advisories} advisories do not cover, by {vendor}"
+                    );
+                    (reason, purls)
+                }
+            }
+        }
+    };
+    if installed {
+        return Some(RpmPlan {
+            purls: Vec::new(),
+            gap: Some(reason),
+        });
+    }
+    let answered = namespace.is_some_and(|n| OSV_RPM_NAMESPACES.contains(&n))
+        || purls.iter().any(|p| !rpm_lookups(p).is_empty());
+    Some(RpmPlan {
+        purls,
+        gap: Some(if answered {
+            format!("{LOOKED_UP_IN_PART}{reason}")
+        } else {
+            reason
+        }),
+    })
+}
+
+/// `version` without the epoch in front of it, if there is one.
+pub(crate) fn without_epoch(version: &str) -> &str {
+    match version.split_once(':') {
+        Some((epoch, rest)) if !epoch.is_empty() && epoch.bytes().all(|b| b.is_ascii_digit()) => {
+            rest
+        }
+        _ => version,
+    }
+}
+
+/// `version` with `epoch` in front, unless the epoch is 0, not a number or already there.
+fn with_epoch(epoch: Option<&str>, version: &str) -> String {
+    match epoch.map(|e| e.trim_start_matches('0')) {
+        Some(epoch)
+            if !epoch.is_empty()
+                && epoch.bytes().all(|b| b.is_ascii_digit())
+                && without_epoch(version) == version =>
+        {
+            format!("{epoch}:{version}")
+        }
+        _ => version.to_string(),
+    }
+}
+
+/// What the PURL of an RPM package says about it.
+pub(crate) struct RpmPackage {
+    pub(crate) name: String,
+    /// `[<epoch>:]<version>-<release>`.
+    pub(crate) version: String,
+    /// Name of the source package, or of the package itself where the PURL names none.
+    pub(crate) source: String,
+    /// Like `version`. When it differs from that of the package, its epoch may not be known.
+    pub(crate) source_version: String,
+    pub(crate) distro: Option<String>,
+    /// Module, stream, version and context: `php:8.3:9060020250109:rhel9`.
+    pub(crate) module: Option<String>,
+}
+
+/// Read the PURL of an RPM package that has a version.
+pub(crate) fn rpm_package(purl: &str) -> Option<RpmPackage> {
+    let path = purl.strip_prefix("pkg:rpm/")?.split(['?', '#']).next()?;
+    let (name, version) = path.rsplit('/').next()?.split_once('@')?;
+    let (name, version) = (percent_decode(name), percent_decode(version));
+    if name.is_empty() || version.is_empty() {
+        return None;
+    }
+    let epoch = qualifier(purl, "epoch");
+    let full = with_epoch(epoch.as_deref(), &version);
+    let upstream = qualifier(purl, "upstream").unwrap_or_default();
+    let (source, source_version) = match split_source_rpm(&upstream) {
+        // As written by Syft, which leaves the epoch of the source out. That of the package is only
+        // the same when both have the same version, as `perl-Errno` 1.30 of `perl` 4:5.32.1 shows.
+        Some((source, v)) if v == without_epoch(&version) => (source.to_string(), full.clone()),
+        Some((source, v)) => (source.to_string(), v.to_string()),
+        None => match upstream.split_once('@') {
+            Some((source, v)) => (source.to_string(), v.to_string()),
+            None if upstream.is_empty() => (name.clone(), full.clone()),
+            None => (upstream, full.clone()),
+        },
+    };
+    Some(RpmPackage {
+        name,
+        version: full,
+        source,
+        source_version,
+        distro: qualifier(purl, "distro"),
+        // The names that Syft and Trivy use.
+        module: qualifier(purl, "rpmmod").or_else(|| qualifier(purl, "modularitylabel")),
+    })
+}
+
+/// Epochs of the source packages whose file name Syft gives in `purls`, from the packages that have
+/// the version of their source.
+pub(crate) fn source_epochs<'a>(purls: impl Iterator<Item = &'a str>) -> HashMap<String, u32> {
+    let mut epochs = HashMap::new();
+    for purl in purls.filter(|purl| purl.starts_with("pkg:rpm/")) {
+        let Some(file) = qualifier(purl, "upstream") else {
+            continue;
+        };
+        let (Some((_, version)), Some(package)) = (split_source_rpm(&file), rpm_package(purl))
+        else {
+            continue;
+        };
+        if version == without_epoch(&package.version) {
+            let epoch = package.version.split_once(':');
+            let epoch = epoch.and_then(|(epoch, _)| epoch.parse().ok()).unwrap_or(0);
+            // The lowest can only find more.
+            let known = epochs.entry(file).or_insert(epoch);
+            *known = epoch.min(*known);
+        }
+    }
+    epochs
+}
+
+/// `purl` with the epoch of its source package from `epochs`, or `None` when there is none to add
+/// or the package has the version of its source and so states the epoch itself.
+pub(crate) fn with_source_epoch(purl: &str, epochs: &HashMap<String, u32>) -> Option<String> {
+    if epochs.is_empty() || !purl.starts_with("pkg:rpm/") {
+        return None;
+    }
+    let file = qualifier(purl, "upstream")?;
+    let epoch = epochs.get(&file).filter(|epoch| **epoch > 0)?;
+    let (name, version) = split_source_rpm(&file)?;
+    if version == without_epoch(&rpm_package(purl)?.version) {
+        return None;
+    }
+    let upstream = percent_encode(&format!("{name}@{epoch}:{version}"));
+    let (start, qualifiers) = purl.split_once('?')?;
+    let pairs: Vec<String> = qualifiers
+        .split('&')
+        .map(|pair| match pair.split_once('=') {
+            Some(("upstream", _)) => format!("upstream={upstream}"),
+            _ => pair.to_string(),
+        })
+        .collect();
+    Some(format!("{start}?{}", pairs.join("&")))
+}
+
+/// What to look up in OSV for an RPM package; empty without a known ecosystem.
+///
+/// The OSV schema files all these advisories under the source package. The records of AlmaLinux
+/// name every binary package instead, and those of Rocky Linux do so in part, so both names are
+/// looked up there. Those of Red Hat name every binary package too.
+pub(crate) fn rpm_lookups(purl: &str) -> Vec<OsSourcePackage> {
+    let Some(package) = rpm_package(purl) else {
+        return Vec::new();
+    };
+    let ecosystems = match package.distro.as_deref().map(|d| (d, rpm_ecosystem(d))) {
+        None => return Vec::new(),
+        Some((_, Some((ecosystem, _)))) => vec![ecosystem.to_string()],
+        Some((distro, None)) => product_ecosystems(distro),
+    };
+    let Some(ecosystem) = ecosystems.first() else {
+        return Vec::new();
+    };
+    let RpmPackage {
+        name,
+        version: full,
+        source: source_name,
+        source_version,
+        ..
+    } = &package;
+    let lookup_in = |ecosystem: &String, name: &str, version: &str| OsSourcePackage {
+        ecosystem: ecosystem.clone(),
+        name: name.to_string(),
+        version: version.to_string(),
+    };
+    let lookup = |name: &str, version: &str| lookup_in(ecosystem, name, version);
+    if ecosystem.starts_with("Red Hat") {
+        let all = ecosystems.iter().map(|e| lookup_in(e, name, full));
+        return all.collect();
+    }
+    if ecosystem.starts_with("AlmaLinux") || ecosystem.starts_with("Rocky") {
+        let mut lookups = vec![lookup(name, full)];
+        let source = lookup(source_name, source_version);
+        if source != lookups[0] {
+            lookups.push(source);
+        }
+        return lookups;
+    }
+    // The records of the others have no epoch. One in the query would be newer than every fix.
+    let mut version = without_epoch(source_version);
+    // Those of Azure Linux have no distribution tag either: `3.3.7-9`, not `3.3.7-9.azl3`.
+    if ecosystem.starts_with("Azure")
+        && let Some((rest, tag)) = version.rsplit_once('.')
+        && let Some(number) = tag.strip_prefix("azl").or_else(|| tag.strip_prefix("cm"))
+        && !number.is_empty()
+        && number.bytes().all(|b| b.is_ascii_digit())
+    {
+        version = rest;
+    }
+    let all = ecosystems.iter();
+    all.map(|e| lookup_in(e, source_name, version)).collect()
 }
 
 fn validate_and_canonicalize_purl(raw: &str) -> Option<String> {
@@ -399,6 +828,246 @@ mod os_source_tests {
         }
         assert!(!is_os_package_without_release("pkg:apk/wolfi/curl@8.0-r0"));
         assert!(!is_os_package_without_release("pkg:npm/debian/x@1"));
+    }
+
+    #[test]
+    fn rpm_purls_map_to_the_names_and_versions_osv_uses() {
+        let lookups = |purl: &str| -> Vec<String> {
+            rpm_lookups(purl)
+                .into_iter()
+                .map(|s| format!("{} {} {}", s.ecosystem, s.name, s.version))
+                .collect()
+        };
+        for (purl, expected) in [
+            (
+                "pkg:rpm/rocky/openssl-libs@3.0.7-27.el9?distro=rocky-9.4&epoch=1&upstream=openssl",
+                &[
+                    "Rocky Linux:9 openssl-libs 1:3.0.7-27.el9",
+                    "Rocky Linux:9 openssl 1:3.0.7-27.el9",
+                ][..],
+            ),
+            (
+                "pkg:rpm/almalinux/perl-Errno@1.30-481.el9?distro=almalinux-9.4&upstream=perl%404%3A5.32.1-481.el9",
+                &[
+                    "AlmaLinux:9 perl-Errno 1.30-481.el9",
+                    "AlmaLinux:9 perl 4:5.32.1-481.el9",
+                ],
+            ),
+            // As written by Syft.
+            (
+                "pkg:rpm/almalinux/openssl-libs@3.0.7-27.el9?distro=almalinux-9.4&epoch=1&upstream=openssl-3.0.7-27.el9.src.rpm",
+                &[
+                    "AlmaLinux:9 openssl-libs 1:3.0.7-27.el9",
+                    "AlmaLinux:9 openssl 1:3.0.7-27.el9",
+                ],
+            ),
+            (
+                "pkg:rpm/rocky/perl-Module-Loaded@0.08-481.el9?distro=rocky-9.4&epoch=1&upstream=perl-5.32.1-481.el9.src.rpm",
+                &[
+                    "Rocky Linux:9 perl-Module-Loaded 1:0.08-481.el9",
+                    "Rocky Linux:9 perl 5.32.1-481.el9",
+                ],
+            ),
+            (
+                "pkg:rpm/rocky/bash@5.1.8-9.el9?distro=rocky-9.4&epoch=0",
+                &["Rocky Linux:9 bash 5.1.8-9.el9"],
+            ),
+            // The epoch and the tag would hide every advisory of these ecosystems.
+            (
+                "pkg:rpm/mageia/glibc@2.36-59.mga9?distro=mageia-9&epoch=6",
+                &["Mageia:9 glibc 2.36-59.mga9"],
+            ),
+            (
+                "pkg:rpm/azurelinux/openssl-libs@3.3.7-9.azl3?distro=azurelinux-3.0&upstream=openssl",
+                &["Azure Linux:3 openssl 3.3.7-9"],
+            ),
+            (
+                "pkg:rpm/mariner/bash@5.1.8-4.cm2?distro=mariner-2.0",
+                &["Azure Linux:2 bash 5.1.8-4"],
+            ),
+            (
+                "pkg:rpm/opensuse/libstdc%2B%2B6@13.2-1.1?distro=opensuse-leap-15.6&upstream=gcc13",
+                &["openSUSE:Leap 15.6 gcc13 13.2-1.1"],
+            ),
+            (
+                "pkg:rpm/opensuse/bash@5.3-1.1?distro=opensuse-tumbleweed-20261221",
+                &["openSUSE:Tumbleweed bash 5.3-1.1"],
+            ),
+            (
+                "pkg:rpm/openeuler/bash@5.2-1.oe2403sp1?distro=openeuler-24.03-LTS-SP1",
+                &["openEuler:24.03-LTS-SP1 bash 5.2-1.oe2403sp1"],
+            ),
+            (
+                "pkg:rpm/redhat/openssl-libs@3.0.7-27.el9?distro=rhel-9.4&epoch=1&upstream=openssl",
+                &[
+                    "Red Hat:enterprise_linux:9::baseos openssl-libs 1:3.0.7-27.el9",
+                    "Red Hat:enterprise_linux:9::appstream openssl-libs 1:3.0.7-27.el9",
+                    "Red Hat:enterprise_linux:9::crb openssl-libs 1:3.0.7-27.el9",
+                ],
+            ),
+            (
+                "pkg:rpm/suse/libopenssl3@3.1.4-150600.5.7.1?distro=sles-15.6&upstream=openssl-3",
+                &[
+                    "SUSE:Linux Enterprise Server 15 SP6-LTSS openssl-3 3.1.4-150600.5.7.1",
+                    "SUSE:Linux Enterprise Module for Basesystem 15 SP6 openssl-3 3.1.4-150600.5.7.1",
+                ],
+            ),
+            ("pkg:rpm/fedora/bash@5.2-1.fc41?distro=fedora-41", &[]),
+            ("pkg:npm/x@1?distro=rocky-9", &[]),
+        ] {
+            assert_eq!(lookups(purl), expected, "{purl}");
+        }
+    }
+
+    #[test]
+    fn rpm_packages_ward_scanned_are_looked_up_for_their_release_only() {
+        let plan = |purl: &str, vendor| rpm_plan(purl, vendor, true).expect(purl);
+        let covered = "pkg:rpm/almalinux/bash@5.1.8-9.el9?distro=almalinux-9.4";
+        let openeuler = "pkg:rpm/openeuler/bash@5.0-14.oe1?distro=openeuler-20.03-LTS-SP1";
+        for (purl, vendor) in [
+            (covered, None),
+            (covered, Some("AlmaLinux")),
+            (covered, Some("CloudLinux")),
+            (openeuler, Some("openEuler")),
+            (openeuler, Some("http://openeuler.org")),
+        ] {
+            assert_eq!(
+                plan(purl, vendor),
+                RpmPlan {
+                    purls: vec![purl.to_string()],
+                    gap: None
+                }
+            );
+        }
+        assert_eq!(rpm_plan("pkg:deb/debian/bash@5", None, true), None);
+        for (purl, vendor, expected) in [
+            (covered, Some("Fedora Project"), "by Fedora Project"),
+            (openeuler, Some("http://example.org"), "by http://"),
+            (
+                "pkg:rpm/almalinux/bash@5?distro=almalinux-99",
+                None,
+                "almalinux-99",
+            ),
+            (
+                "pkg:rpm/amzn/bash@5?distro=amzn-2023",
+                None,
+                "no OSV advisories",
+            ),
+            (
+                "pkg:rpm/redhat/docker-ce@5?distro=rhel-9.4",
+                Some("Docker"),
+                "by Docker",
+            ),
+            ("pkg:rpm/redhat/bash@5", None, "is not known"),
+            (
+                "pkg:rpm/redhat/bash?distro=rhel-9.4",
+                None,
+                "without a version",
+            ),
+            (
+                "pkg:rpm/rocky/bash?distro=rocky-9",
+                None,
+                "without a version",
+            ),
+        ] {
+            let RpmPlan { purls, gap } = plan(purl, vendor);
+            assert!(purls.is_empty(), "{purl}");
+            let reason = gap.expect(purl);
+            assert!(reason.contains(expected), "{purl}: {reason}");
+            assert!(!reason.starts_with(LOOKED_UP_IN_PART));
+        }
+        let ubi = "pkg:rpm/redhat/bash@4.4.20-6.el8_10?distro=rhel-8.10";
+        let RpmPlan { purls, gap } = plan(ubi, Some("Red Hat, Inc."));
+        assert_eq!(purls, [ubi]);
+        assert!(gap.is_some_and(|gap| gap.starts_with(LOOKED_UP_IN_PART)));
+    }
+
+    #[test]
+    fn a_query_without_a_release_has_the_epoch_where_osv_records_have_it() {
+        let asked = |purl: &str| rpm_plan(purl, None, false).expect(purl).purls;
+        // `go/purl` and `osv/purl_helpers.py` of OSV decode the version, and compare it as
+        // `<epoch>:<version>-<release>`.
+        for (purl, bare) in [
+            (
+                "pkg:rpm/redhat/openssl-libs@3.5.5-99.el9?distro=rhel-9.9&epoch=1",
+                "pkg:rpm/redhat/openssl-libs@1%3A3.5.5-99.el9",
+            ),
+            (
+                "pkg:rpm/almalinux/openssl-libs@3.5.5-99.el9?epoch=1",
+                "pkg:rpm/almalinux/openssl-libs@1%3A3.5.5-99.el9",
+            ),
+            (
+                "pkg:rpm/redhat/openssl-libs@1%3A3.5.5-99.el9?epoch=1",
+                "pkg:rpm/redhat/openssl-libs@1%3A3.5.5-99.el9",
+            ),
+            (
+                "pkg:rpm/redhat/bash@5.1.8-9.el9?epoch=0",
+                "pkg:rpm/redhat/bash@5.1.8-9.el9",
+            ),
+            (
+                "pkg:rpm/redhat/bash@5.1.8-9.el9?epoch=x%26",
+                "pkg:rpm/redhat/bash@5.1.8-9.el9",
+            ),
+            ("pkg:rpm/redhat/bash?epoch=1", "pkg:rpm/redhat/bash"),
+            // The records of SUSE have no epoch.
+            (
+                "pkg:rpm/suse/shadow@4.8.1-1?distro=sles-15.5&epoch=1",
+                "pkg:rpm/suse/shadow@4.8.1-1",
+            ),
+        ] {
+            assert_eq!(asked(purl).last().map(String::as_str), Some(bare), "{purl}");
+        }
+    }
+
+    #[test]
+    fn every_rpm_package_of_an_sbom_file_is_sent_to_osv() {
+        let bare = |purl: &str| purl.split('?').next().unwrap_or_default().to_string();
+        // PURL, vendor, whether the bare PURL is queried, and whether OSV may know advisories.
+        for (purl, vendor, by_bare, partly) in [
+            (
+                "pkg:rpm/redhat/glibc@2.28-225.el8?distro=rhel-8.8",
+                None,
+                true,
+                true,
+            ),
+            ("pkg:rpm/redhat/glibc@2.28-225.el8", None, true, true),
+            (
+                "pkg:rpm/suse/glibc@2.31-1?distro=sles-15.5",
+                None,
+                true,
+                true,
+            ),
+            ("pkg:rpm/almalinux/glibc@2.34-60.el9", None, true, true),
+            (
+                "pkg:rpm/almalinux/glibc@2.34-60.el9?distro=almalinux-9.2",
+                Some("Example"),
+                false,
+                true,
+            ),
+            (
+                "pkg:rpm/almalinux/glibc?distro=almalinux-9.2",
+                None,
+                true,
+                true,
+            ),
+            (
+                "pkg:rpm/fedora/glibc@2.39-1.fc41?distro=fedora-41",
+                None,
+                true,
+                false,
+            ),
+            ("pkg:rpm/glibc@2.39-1", None, true, false),
+        ] {
+            let RpmPlan { purls, gap } = rpm_plan(purl, vendor, false).expect(purl);
+            assert_eq!(purls.contains(&bare(purl)), by_bare, "{purl}");
+            assert!(!purls.is_empty(), "{purl}");
+            let gap = gap.expect(purl);
+            assert_eq!(gap.starts_with(LOOKED_UP_IN_PART), partly, "{purl}: {gap}");
+        }
+        // As Trivy writes it.
+        let alma = "pkg:rpm/almalinux/glibc@2.34-60.el9?distro=alma-9.2";
+        let plan = rpm_plan(alma, None, false).expect("plan");
+        assert_eq!((plan.purls, plan.gap), (vec![alma.to_string()], None));
     }
 
     #[test]

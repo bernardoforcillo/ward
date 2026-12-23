@@ -9,7 +9,9 @@ use crate::cache::Cache;
 use crate::error::Result;
 use crate::http::{self, HTTP_TIMEOUT};
 use crate::kev::extract_cves;
-use crate::sbom::purl::{is_os_package_without_release, os_source_package};
+use crate::sbom::purl::{
+    OsSourcePackage, is_os_package_without_release, os_source_package, rpm_lookups,
+};
 
 /// OSV batch query endpoint.
 pub const OSV_QUERYBATCH: &str = "https://api.osv.dev/v1/querybatch";
@@ -196,18 +198,24 @@ struct ChunkOutcome {
     warnings: Vec<String>,
 }
 
-/// Build the OSV query for `purl`: by source package and release for OS packages, else by PURL.
+/// Build the OSV queries for `purl`: by source package and release for OS packages, else by PURL.
+/// Some RPM distributions need a second one for the name of the binary package.
 ///
 /// The query depends on the PURL alone, so the PURL (with its `distro` and `upstream` qualifiers)
 /// is also a sufficient cache key.
-fn osv_query(purl: &str) -> Value {
-    match os_source_package(purl) {
-        Some(source) => json!({
+fn osv_queries(purl: &str) -> Vec<Value> {
+    let mut packages = rpm_lookups(purl);
+    packages.extend(os_source_package(purl));
+    if packages.is_empty() {
+        return vec![json!({ "package": { "purl": purl } })];
+    }
+    let query = |source: OsSourcePackage| {
+        json!({
             "package": { "ecosystem": source.ecosystem, "name": source.name },
             "version": source.version,
-        }),
-        None => json!({ "package": { "purl": purl } }),
-    }
+        })
+    };
+    packages.into_iter().map(query).collect()
 }
 
 /// Send one `querybatch` request and return its JSON body, or a description of the failure.
@@ -229,7 +237,7 @@ fn query_chunk(
     let mut pending: Vec<(usize, Value)> = chunk
         .iter()
         .enumerate()
-        .map(|(idx, purl)| (idx, osv_query(purl)))
+        .flat_map(|(idx, purl)| osv_queries(purl).into_iter().map(move |q| (idx, q)))
         .collect();
     let mut incomplete: BTreeSet<usize> = BTreeSet::new();
 
@@ -475,6 +483,28 @@ mod tests {
             json!([{"package": {"purl": purls[0]}, "page_token": "p2"}])
         );
         assert_eq!(cache.get_osv(&purls[0]).unwrap().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn both_names_of_an_rpm_package_are_looked_up() {
+        let (_dir, cache) = open_cache();
+        let purl =
+            "pkg:rpm/rocky/openssl-libs@3.0.7-27.el9?distro=rocky-9.4&epoch=1&upstream=openssl";
+        let purls = [purl.to_string(), "pkg:npm/a@1".to_string()];
+        let result = query_batch_with(&purls, &cache, |payload| {
+            let queries = payload["queries"].as_array().unwrap();
+            let names: Vec<&Value> = queries.iter().map(|q| &q["package"]).collect();
+            assert_eq!(names[0]["name"], "openssl-libs");
+            assert_eq!(names[1]["name"], "openssl");
+            assert_eq!(names[2]["purl"], "pkg:npm/a@1");
+            let found = |id: &str| json!({"vulns": [{"id": id, "aliases": ["CVE-2024-1"]}]});
+            Ok(json!({"results": [found("RLSA-1"), found("RLSA-2"), {}]}))
+        })
+        .unwrap();
+        let ids: Vec<&str> = result.advisories[purl].iter().map(vuln_id).collect();
+        assert_eq!(ids, ["RLSA-1", "RLSA-2"]);
+        assert!(result.advisories["pkg:npm/a@1"].is_empty());
+        assert!(result.unverified_purls.is_empty());
     }
 
     #[test]

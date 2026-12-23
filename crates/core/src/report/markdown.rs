@@ -1,7 +1,9 @@
 //! Markdown report rendering for single-target and workspace scans (PR/MR comments).
 
-use crate::models::{ScanResult, UnreadInput};
-use crate::report::{DISCLAIMER, fixed_in};
+use crate::models::{ScanResult, UnreadInput, VulnMatch};
+use crate::report::{
+    DISCLAIMER, fixed_in, open_vex_status, severity_text, triaged_rows, vex_summary,
+};
 use crate::sanitize::markdown_code;
 use crate::workspace::WorkspaceScanResult;
 
@@ -33,14 +35,67 @@ fn push_gaps(lines: &mut Vec<String>, warnings: &[String], unread: &[UnreadInput
     lines.push(String::new());
 }
 
+/// The advisory ID, with the status a VEX statement gives an open finding.
+fn id_cell(m: &VulnMatch) -> String {
+    let id = markdown_code(m.cve_id.as_deref().or(m.osv_id.as_deref()).unwrap_or(""));
+    match open_vex_status(m) {
+        Some(status) => format!("{id} (VEX: {})", markdown_code(&status)),
+        None => id,
+    }
+}
+
+/// The findings a VEX statement rules out, each with the path of its project in a workspace.
+fn push_triaged(lines: &mut Vec<String>, rows: &[(Option<&str>, &VulnMatch)]) {
+    if rows.is_empty() {
+        return;
+    }
+    let workspace = rows.iter().any(|(project, _)| project.is_some());
+    let (head, rule) = if workspace {
+        ("| Project ", "|---")
+    } else {
+        ("", "")
+    };
+    lines.extend([
+        String::new(),
+        "## Triaged by VEX".to_string(),
+        String::new(),
+        "Not counted as open findings. The reasons are those of the applied VEX statements."
+            .to_string(),
+        String::new(),
+        format!("{head}| Package | Version | ID | Exploited (KEV/EUVD) | VEX status |"),
+        format!("{rule}|---|---|---|---|---|"),
+    ]);
+    for row in triaged_rows(rows.iter().copied()) {
+        let m = row.finding();
+        let project = row
+            .project
+            .map_or_else(String::new, |p| format!("| {} ", markdown_code(p)));
+        let mut id = markdown_code(row.id().unwrap_or(""));
+        if row.cves() > 1 {
+            id.push_str(&format!(" ({} CVEs)", row.cves()));
+        }
+        let (in_kev, in_euvd_kev) = row.exploited();
+        let mut exploited = exploited_badge(in_kev, in_euvd_kev).to_string();
+        if let Some(cves) = row.exploited_cves() {
+            exploited.push_str(&format!(" {}", markdown_code(&cves)));
+        }
+        lines.push(format!(
+            "{project}| {} | {} | {id} | {exploited} | {} |",
+            markdown_code(m.component_name.as_deref().unwrap_or(&m.purl)),
+            markdown_code(m.component_version.as_deref().unwrap_or("")),
+            markdown_code(&vex_summary(m)),
+        ));
+    }
+}
+
 /// What a scan did not cover.
 struct Gaps {
     unverified: usize,
     /// Where the unverified components are, in a workspace report.
     place: &'static str,
     unread: usize,
-    /// An image has RPM packages Ward could not read.
-    rpm: bool,
+    /// Which RPM packages were not checked.
+    rpm: Option<String>,
     kev_outdated: bool,
 }
 
@@ -56,16 +111,14 @@ fn no_matches(clean: &str, components: usize, gaps: &Gaps) -> String {
     if gaps.unread > 0 {
         missing.push(format!("{} input(s) could not be read", gaps.unread));
     }
-    if gaps.rpm {
-        missing.push("the RPM packages of the image were not checked".to_string());
-    }
+    missing.extend(gaps.rpm.clone());
     if gaps.kev_outdated {
         missing.push("the CISA KEV catalog is outdated".to_string());
     }
     if !missing.is_empty() {
         let scope = if gaps.unverified > 0 {
             " among verified components"
-        } else if gaps.unread > 0 || gaps.rpm {
+        } else if gaps.unread > 0 || gaps.rpm.is_some() {
             " in what was read"
         } else {
             ""
@@ -106,13 +159,17 @@ pub fn render_markdown(result: &ScanResult) -> String {
 
     if result.matches.is_empty() {
         lines.push(no_matches(
-            "No vulnerability matches found.",
+            if result.triaged.is_empty() {
+                "No vulnerability matches found."
+            } else {
+                "No open vulnerability matches."
+            },
             result.sbom.components.len(),
             &Gaps {
                 unverified: result.unverified_components.len(),
                 place: "",
                 unread: result.sbom.unread_inputs.len(),
-                rpm: !result.sbom.unread_rpm_databases.is_empty(),
+                rpm: result.unchecked_rpm(),
                 kev_outdated: result.kev_outdated(),
             },
         ));
@@ -130,8 +187,8 @@ pub fn render_markdown(result: &ScanResult) -> String {
             for m in &result.matches {
                 let pkg = markdown_code(m.component_name.as_deref().unwrap_or(&m.purl));
                 let ver = markdown_code(m.component_version.as_deref().unwrap_or(""));
-                let id = markdown_code(m.cve_id.as_deref().or(m.osv_id.as_deref()).unwrap_or(""));
-                let sev = markdown_code(m.severity.as_deref().unwrap_or(""));
+                let id = id_cell(m);
+                let sev = markdown_code(&severity_text(m).unwrap_or_default());
                 let epss = m
                     .epss
                     .map(|e| format!("{:.1}%", e * 100.0))
@@ -151,8 +208,8 @@ pub fn render_markdown(result: &ScanResult) -> String {
             for m in &result.matches {
                 let pkg = markdown_code(m.component_name.as_deref().unwrap_or(&m.purl));
                 let ver = markdown_code(m.component_version.as_deref().unwrap_or(""));
-                let id = markdown_code(m.cve_id.as_deref().or(m.osv_id.as_deref()).unwrap_or(""));
-                let sev = markdown_code(m.severity.as_deref().unwrap_or(""));
+                let id = id_cell(m);
+                let sev = markdown_code(&severity_text(m).unwrap_or_default());
                 let exploited = exploited_badge(m.in_kev, m.in_euvd_kev);
                 let fix = markdown_code(&fixed_in(m));
                 lines.push(format!(
@@ -162,6 +219,8 @@ pub fn render_markdown(result: &ScanResult) -> String {
         }
     }
 
+    let triaged: Vec<_> = result.triaged.iter().map(|m| (None, m)).collect();
+    push_triaged(&mut lines, &triaged);
     let mut out = lines.join("\n");
     out.push('\n');
     out
@@ -222,15 +281,27 @@ pub fn render_workspace_markdown(result: &WorkspaceScanResult) -> String {
     lines.push("## Findings".to_string());
     lines.push(String::new());
 
+    let triaged: Vec<_> = result
+        .projects
+        .iter()
+        .flat_map(|p| {
+            let path = Some(p.relative_path.as_str());
+            p.result.triaged.iter().map(move |m| (path, m))
+        })
+        .collect();
     if result.summary.total_matches == 0 {
         lines.push(no_matches(
-            "No vulnerability matches across workspace.",
+            if triaged.is_empty() {
+                "No vulnerability matches across workspace."
+            } else {
+                "No open vulnerability matches across workspace."
+            },
             result.summary.total_components,
             &Gaps {
                 unverified: result.summary.total_unverified,
                 place: " across the workspace",
                 unread: unread.len(),
-                rpm: result.has_unread_rpm(),
+                rpm: result.unchecked_rpm(),
                 kev_outdated: result.kev_outdated(),
             },
         ));
@@ -244,8 +315,8 @@ pub fn render_workspace_markdown(result: &WorkspaceScanResult) -> String {
             for m in &p.result.matches {
                 let pkg = markdown_code(m.component_name.as_deref().unwrap_or(&m.purl));
                 let ver = markdown_code(m.component_version.as_deref().unwrap_or(""));
-                let id = markdown_code(m.cve_id.as_deref().or(m.osv_id.as_deref()).unwrap_or(""));
-                let sev = markdown_code(m.severity.as_deref().unwrap_or(""));
+                let id = id_cell(m);
+                let sev = markdown_code(&severity_text(m).unwrap_or_default());
                 let exploited = exploited_badge(m.in_kev, m.in_euvd_kev);
                 let fix = markdown_code(&fixed_in(m));
                 lines.push(format!(
@@ -256,6 +327,7 @@ pub fn render_workspace_markdown(result: &WorkspaceScanResult) -> String {
         }
     }
 
+    push_triaged(&mut lines, &triaged);
     let mut out = lines.join("\n");
     out.push('\n');
     out

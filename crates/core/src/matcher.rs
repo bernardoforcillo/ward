@@ -6,7 +6,8 @@ use std::str::FromStr;
 use serde_json::Value;
 
 use crate::kev::extract_cves;
-use crate::models::{Component, CveStatus, KevEntry, VulnMatch};
+use crate::models::{Component, CveStatus, DistributorRating, KevEntry, VulnMatch};
+use crate::rpm_advisory::InstalledRpms;
 
 fn normalize_severity_label(raw: &str) -> Option<String> {
     match raw.trim().to_ascii_uppercase().as_str() {
@@ -129,7 +130,33 @@ fn extract_severity(vuln: &Value) -> (Option<String>, Option<f64>, Option<f64>) 
     (severity, best_v3, best_v4)
 }
 
+/// Severity that a distributor states only as the first word of the summary, as in
+/// `Important: glibc security update`. Red Hat defined the four words and its rebuilds use them.
+fn distributor_rating(id: &str, summary: &str) -> Option<(&'static str, DistributorRating)> {
+    let (rating, _) = summary.split_once(':')?;
+    let severity = match rating {
+        "Critical" => "CRITICAL",
+        "Important" => "HIGH",
+        "Moderate" => "MEDIUM",
+        "Low" => "LOW",
+        _ => return None,
+    };
+    // Security advisories only: `ALSA-2024:1`, `RLSA-2024:1`, and `RXSA` for Rocky Linux SIGs.
+    let distributor = match id.split_once('-')?.0 {
+        "ALSA" => "AlmaLinux",
+        "RLSA" | "RXSA" => "Rocky Linux",
+        _ => return None,
+    };
+    let stated = DistributorRating {
+        distributor: distributor.to_string(),
+        rating: rating.to_string(),
+    };
+    Some((severity, stated))
+}
+
 /// Merge component PURLs, OSV advisories, and the CISA KEV index into deduplicated [`VulnMatch`] rows.
+///
+/// Advisories of RPM packages whose own record shows that the package is not affected are left out.
 pub fn merge_matches(
     components: &[Component],
     osv_by_purl: &HashMap<String, Vec<Value>>,
@@ -137,6 +164,7 @@ pub fn merge_matches(
 ) -> Vec<VulnMatch> {
     let mut matches = Vec::new();
     let mut seen: HashSet<(String, String)> = HashSet::new();
+    let rpms = InstalledRpms::new(components);
 
     for component in components {
         let Some(purl) = &component.purl else {
@@ -146,6 +174,9 @@ pub fn merge_matches(
             continue;
         };
         for vuln in vulns {
+            if rpms.rules_out(purl, vuln) {
+                continue;
+            }
             let osv_id = vuln
                 .get("id")
                 .and_then(Value::as_str)
@@ -203,7 +234,15 @@ pub fn merge_matches(
                 })
                 .collect();
 
-            let (severity, cvss_v3, cvss_v4) = extract_severity(vuln);
+            let (mut severity, cvss_v3, cvss_v4) = extract_severity(vuln);
+            let summary = vuln.get("summary").and_then(Value::as_str);
+            let mut stated = None;
+            if severity.is_none()
+                && let Some((label, rating)) = distributor_rating(&osv_id, summary.unwrap_or(""))
+            {
+                severity = Some(label.to_string());
+                stated = Some(rating);
+            }
             let mut found = VulnMatch {
                 fixed_versions: fixed_versions(vuln, purl),
                 purl: purl.clone(),
@@ -216,6 +255,7 @@ pub fn merge_matches(
                 },
                 cve_id,
                 severity,
+                distributor_rating: stated,
                 cvss_v3,
                 cvss_v4,
                 score_incomplete: false,
@@ -230,13 +270,12 @@ pub fn merge_matches(
                 aliases,
                 upstream,
                 cves,
+                advisory_cves: None,
                 malicious: false,
                 status: "open".to_string(),
                 vex_status: None,
-                summary: vuln
-                    .get("summary")
-                    .and_then(Value::as_str)
-                    .map(ToString::to_string),
+                triage: None,
+                summary: summary.map(ToString::to_string),
             };
             // An advisory may cover several exploited CVEs: report the most urgent one.
             found.report_most_urgent_cve();
@@ -409,6 +448,90 @@ mod tests {
         );
         assert!(!found.in_kev);
         assert_eq!(found.cve_id.as_deref(), Some("CVE-2021-44228"));
+    }
+
+    #[test]
+    fn a_severity_word_of_the_distributor_counts_when_there_is_no_score() {
+        use crate::models::FailOn;
+
+        let rated = |id: &str, summary: &str, score: Option<&str>| {
+            let severity: Vec<Value> = score
+                .iter()
+                .map(|score| json!({"type": "CVSS_V3", "score": score}))
+                .collect();
+            let found = merge(
+                json!({"id": id, "summary": summary, "severity": severity}),
+                json!([]),
+            );
+            let word = found
+                .distributor_rating
+                .map(|r| format!("{}: {}", r.distributor, r.rating));
+            (found.severity.unwrap_or_default(), word.unwrap_or_default())
+        };
+        let text = |a: &str, b: &str| (a.to_string(), b.to_string());
+        // Summaries as they are in the OSV export of AlmaLinux and Rocky Linux.
+        assert_eq!(
+            rated("ALSA-2023:5453", "Important: glibc security update", None),
+            text("HIGH", "AlmaLinux: Important")
+        );
+        assert_eq!(
+            rated("ALSA-2024:1", "Moderate: openssl security update", None),
+            text("MEDIUM", "AlmaLinux: Moderate")
+        );
+        assert_eq!(
+            rated("RLSA-2024:1", "Critical: firefox security update", None),
+            text("CRITICAL", "Rocky Linux: Critical")
+        );
+        // A score decides, and other records have no such word.
+        assert_eq!(
+            rated("RLSA-2024:1", "Important: x", Some("5.0")),
+            text("MEDIUM", "")
+        );
+        assert_eq!(
+            rated("ALBA-2019:0973", "container-tools bug fix update", None),
+            text("", "")
+        );
+        assert_eq!(
+            rated("GHSA-1", "Critical: remote code execution", None),
+            text("", "")
+        );
+        assert_eq!(
+            rated("AZL-1", "CVE-2023-44487 affecting package nginx", None),
+            text("", "")
+        );
+
+        let mut scan: crate::models::ScanResult = serde_json::from_value(json!({
+            "target": "x", "scanned_at": "2026-12-01T10:00:00Z", "sbom": {},
+        }))
+        .unwrap();
+        let summary = "Important: glibc security update";
+        scan.matches = vec![merge(
+            json!({"id": "ALSA-1", "summary": summary}),
+            json!([]),
+        )];
+        assert!(scan.fails(FailOn::High) && !scan.fails(FailOn::Critical));
+        assert!(!scan.matches[0].is_unscored());
+    }
+
+    #[test]
+    fn an_rpm_advisory_that_shows_the_package_is_fixed_is_no_match() {
+        let versions = ["5.3.20-11.1", "4.3-1.1"];
+        let purl =
+            |v: &str| format!("pkg:rpm/opensuse/bash@{v}?distro=opensuse-tumbleweed-20261221");
+        let components: Vec<Component> = versions
+            .iter()
+            .map(|v| serde_json::from_value(json!({"name": "bash", "purl": purl(v)})).unwrap())
+            .collect();
+        let advisory = json!({"id": "openSUSE-SU-2024:10106-1", "affected": [{
+            "package": {"ecosystem": "openSUSE:Tumbleweed", "name": "bash"},
+            "ranges": [{"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": "7.0-92.1"}]}],
+            "ecosystem_specific": {"binaries": [{"bash": "4.4-92.1", "libreadline7": "7.0-92.1"}]},
+        }]});
+        let advisories: HashMap<String, Vec<Value>> =
+            versions.map(|v| (purl(v), vec![advisory.clone()])).into();
+        let found = merge_matches(&components, &advisories, &HashMap::new());
+        let found: Vec<String> = found.into_iter().map(|m| m.purl).collect();
+        assert_eq!(found, [purl("4.3-1.1")]);
     }
 
     #[test]

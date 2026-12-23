@@ -272,9 +272,16 @@ pub struct ScanArgs {
     pub no_workspace: bool,
 
     /// Apply VEX statements (OpenVEX or CycloneDX VEX; repeatable). Findings marked
-    /// `not_affected` for the exact component PURL are removed and logged as warnings.
+    /// `not_affected` for the exact component PURL are no longer open: they do not count for
+    /// `--fail-on`, and reports and VEX files list them apart with the reason. A `ward.openvex.json` in the
+    /// scanned directory itself is applied without this option, with a notice.
     #[arg(long, help_heading = "Input")]
     pub vex: Vec<PathBuf>,
+
+    /// Do not apply the `ward.openvex.json` of the scanned directory. Files given with `--vex`
+    /// still apply.
+    #[arg(long = "no-vex", help_heading = "Input")]
+    pub no_vex: bool,
 
     #[command(flatten)]
     pub scope: ScopeArgs,

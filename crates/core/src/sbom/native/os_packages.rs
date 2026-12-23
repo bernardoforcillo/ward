@@ -1,12 +1,12 @@
 //! Pure-Rust OS package database parsers (`dpkg` for Debian/Ubuntu, `apk` for Alpine)
 //! with installed dependency graph resolution.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
 use crate::models::Component;
 use crate::sbom::native::LockfileParser;
-use crate::sbom::native::util::{parse_author_entity, push_unique};
+use crate::sbom::native::util::parse_author_entity;
 use crate::sbom::purl::{normalize_purl, os_package_qualifiers};
 
 /// Extract lowercase distro ID (e.g. `"ubuntu"`, `"debian"`, `"alpine"`) from `/etc/os-release`.
@@ -21,6 +21,15 @@ pub fn detect_os_distro(os_release_content: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// Value of `key`, such as `VERSION_ID`, in an `os-release` file.
+pub(crate) fn os_release_value(os_release: &str, key: &str) -> Option<String> {
+    os_release.lines().find_map(|line| {
+        let value = line.trim().strip_prefix(key)?.strip_prefix('=')?;
+        let value = value.trim().trim_matches('"').trim_matches('\'').trim();
+        (!value.is_empty()).then(|| value.to_string())
+    })
 }
 
 fn parse_deb_dep_names(raw: &str) -> Vec<String> {
@@ -98,47 +107,51 @@ fn os_purl(
     normalize_purl(Some(&raw))
 }
 
-struct RawOsStanza {
-    component: Component,
-    depends: Vec<String>,
-    provides: Vec<String>,
+pub(crate) struct RawOsStanza {
+    pub(crate) component: Component,
+    pub(crate) depends: Vec<String>,
+    pub(crate) provides: Vec<String>,
 }
 
-fn resolve_os_stanzas(stanzas: Vec<RawOsStanza>) -> Vec<Component> {
-    let mut name_to_ref: HashMap<String, String> = HashMap::new();
-    for stanza in &stanzas {
-        if let Some(ref_id) = stanza
-            .component
-            .bom_ref
-            .clone()
-            .or_else(|| stanza.component.purl.clone())
-        {
-            name_to_ref.insert(stanza.component.name.clone(), ref_id.clone());
+pub(crate) fn resolve_os_stanzas(stanzas: Vec<RawOsStanza>) -> Vec<Component> {
+    let own_ref = |stanza: &RawOsStanza| {
+        let component = &stanza.component;
+        component.bom_ref.clone().or_else(|| component.purl.clone())
+    };
+    let refs: Vec<Option<String>> = stanzas.iter().map(own_ref).collect();
+    // Borrowed names and indexes: packages can name hundreds of thousands of others.
+    let mut by_name: HashMap<&str, usize> = HashMap::new();
+    for (i, stanza) in stanzas.iter().enumerate() {
+        if refs[i].is_some() {
+            by_name.insert(&stanza.component.name, i);
             for alias in &stanza.provides {
-                name_to_ref
-                    .entry(alias.clone())
-                    .or_insert_with(|| ref_id.clone());
+                by_name.entry(alias).or_insert(i);
             }
         }
     }
+    let resolved: Vec<Vec<String>> = stanzas
+        .iter()
+        .enumerate()
+        .map(|(i, stanza)| {
+            let mut seen: HashSet<&str> = refs[i].as_deref().into_iter().collect();
+            stanza
+                .depends
+                .iter()
+                .filter_map(|name| refs[*by_name.get(name.as_str())?].as_deref())
+                .filter(|target| seen.insert(target))
+                .map(ToString::to_string)
+                .collect()
+        })
+        .collect();
 
-    let mut out = Vec::with_capacity(stanzas.len());
-    for mut stanza in stanzas {
-        let self_ref = stanza
-            .component
-            .bom_ref
-            .clone()
-            .or_else(|| stanza.component.purl.clone());
-        for dep in stanza.depends {
-            if let Some(target_ref) = name_to_ref.get(&dep)
-                && self_ref.as_deref() != Some(target_ref.as_str())
-            {
-                push_unique(&mut stanza.component.dependencies, target_ref.clone());
-            }
-        }
-        out.push(stanza.component);
-    }
-    out
+    stanzas
+        .into_iter()
+        .zip(resolved)
+        .map(|(mut stanza, found)| {
+            stanza.component.dependencies.extend(found);
+            stanza.component
+        })
+        .collect()
 }
 
 /// Parse a Debian/Ubuntu `/var/lib/dpkg/status` file into `pkg:deb/<distro>/...` components

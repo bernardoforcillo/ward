@@ -7,7 +7,7 @@ use std::{
     path::Path,
     process::ExitCode,
 };
-use ward_core::report::DISCLAIMER;
+use ward_core::report::{DISCLAIMER, open_vex_status, severity_text, triaged_rows, vex_summary};
 use ward_core::review::{Finding, Report, Review};
 use ward_core::sanitize::markdown_code;
 
@@ -35,15 +35,19 @@ fn cell(value: &str) -> String {
     markdown_code(&value.chars().take(160).collect::<String>())
 }
 
-/// The advisory ID shown for a finding.
+/// An ID, with the status a VEX statement gives an open finding.
+fn with_status(id: &str, status: Option<&str>) -> String {
+    match status {
+        Some(status) => format!("{} (VEX: {})", cell(id), cell(status)),
+        None => cell(id),
+    }
+}
+
+/// The advisory ID shown for an open finding.
 fn advisory(row: &Finding<'_>) -> String {
     let m = row.finding;
-    cell(
-        m.cve_id
-            .as_deref()
-            .or(m.osv_id.as_deref())
-            .unwrap_or("unknown"),
-    )
+    let id = m.cve_id.as_deref().or(m.osv_id.as_deref());
+    with_status(id.unwrap_or("unknown"), open_vex_status(m).as_deref())
 }
 
 /// Findings whose exploitation status is new, with the catalogs that report it.
@@ -64,7 +68,7 @@ fn newly_exploited(rows: &[Finding<'_>], mut out: impl Write) -> io::Result<()> 
             .map(|c| {
                 (
                     row,
-                    cell(&c.cve_id),
+                    with_status(&c.cve_id, c.vex_status.as_deref()),
                     c.in_kev,
                     c.in_euvd_kev,
                     c.kev_added_at,
@@ -115,6 +119,14 @@ fn markdown(r: &Review<'_>, reports: &Reports, mut out: impl Write) -> io::Resul
         "**{} components** · {} findings · {} known exploited · {} skipped · {} unverified · {} warnings\n",
         r.components, r.findings, r.exploited, r.skipped, r.unverified, r.warnings
     )?;
+    let triaged = triaged_rows(r.triaged.iter().map(|row| (row.project, row.finding)));
+    if !triaged.is_empty() {
+        writeln!(
+            out,
+            "{} more triaged by VEX statements, not counted as findings\n",
+            triaged.len()
+        )?;
+    }
     if r.unverified + r.skipped + r.baseline_unverified + r.baseline_skipped > 0 {
         writeln!(
             out,
@@ -160,7 +172,7 @@ fn markdown(r: &Review<'_>, reports: &Reports, mut out: impl Write) -> io::Resul
                 cell(row.project),
                 cell(&m.purl),
                 advisory(row),
-                cell(m.severity.as_deref().unwrap_or("unknown")),
+                cell(&severity_text(m).unwrap_or_else(|| "unknown".to_string())),
                 if m.is_exploited() { "Yes" } else { "—" },
                 fixes
             )?;
@@ -169,6 +181,31 @@ fn markdown(r: &Review<'_>, reports: &Reports, mut out: impl Write) -> io::Resul
             out,
             "\nVerify compatibility and rescan before adopting any suggested release.\n"
         )?;
+    }
+    if !triaged.is_empty() {
+        writeln!(
+            out,
+            "### Triaged by VEX (showing up to 25)\n\nProject | Package | Advisory | Exploited | VEX status\n---|---|---|---|---"
+        )?;
+        for row in triaged.iter().take(25) {
+            let mut id = cell(row.id().unwrap_or("unknown"));
+            if row.cves() > 1 {
+                id.push_str(&format!(" ({} CVEs)", row.cves()));
+            }
+            let exploited = match (row.exploited(), row.exploited_cves()) {
+                ((false, false), _) => "—".to_string(),
+                (_, Some(cves)) => format!("Yes: {}", cell(&cves)),
+                (_, None) => "Yes".to_string(),
+            };
+            writeln!(
+                out,
+                "{} | {} | {id} | {exploited} | {}",
+                cell(row.project),
+                cell(&row.finding().purl),
+                cell(&vex_summary(row.finding()))
+            )?;
+        }
+        writeln!(out)?;
     }
     for (project, package, license) in r.added_licenses.iter().take(10) {
         writeln!(

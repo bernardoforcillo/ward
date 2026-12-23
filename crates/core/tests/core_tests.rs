@@ -142,6 +142,7 @@ fn kev_and_matcher_merge_and_thresholds() {
         scanned_at: Timestamp::now(),
         sbom: doc,
         matches,
+        triaged: Vec::new(),
         skipped_components: Vec::new(),
         unverified_components: Vec::new(),
         warnings: Vec::new(),
@@ -178,6 +179,7 @@ fn cache_round_trips_kev_osv_and_scans() {
         scanned_at: Timestamp::now(),
         sbom: Default::default(),
         matches: Vec::new(),
+        triaged: Vec::new(),
         skipped_components: Vec::new(),
         unverified_components: Vec::new(),
         warnings: Vec::new(),
@@ -213,6 +215,7 @@ fn nvd_cdx_loader_and_report_export_work() {
         scanned_at: Timestamp::now(),
         sbom: Default::default(),
         matches: Vec::new(),
+        triaged: Vec::new(),
         skipped_components: Vec::new(),
         unverified_components: Vec::new(),
         warnings: Vec::new(),
@@ -981,6 +984,7 @@ fn cvss_vector_scoring_moderate_mapping_and_real_osv_advisories() {
         scanned_at: Timestamp::now(),
         sbom: doc,
         matches,
+        triaged: Vec::new(),
         skipped_components: Vec::new(),
         unverified_components: Vec::new(),
         warnings: Vec::new(),
@@ -1148,6 +1152,7 @@ fn sarif_markdown_and_extension_inference_work() {
         target: "app".to_string(),
         scanned_at: Timestamp::now(),
         sbom: Default::default(),
+        triaged: Vec::new(),
         matches: vec![VulnMatch {
             purl: "pkg:pypi/urllib3@1.26.4".to_string(),
             component_name: Some("urllib3".to_string()),
@@ -1169,10 +1174,13 @@ fn sarif_markdown_and_extension_inference_work() {
             kev_ransomware: None,
             aliases: vec!["CVE-2021-33503".to_string()],
             upstream: Vec::new(),
+            advisory_cves: None,
+            distributor_rating: None,
             cves: Vec::new(),
             malicious: false,
             status: "open".to_string(),
             vex_status: None,
+            triage: None,
             summary: Some("ReDoS in urllib3".to_string()),
         }],
         skipped_components: Vec::new(),
@@ -1203,6 +1211,7 @@ fn sarif_markdown_and_extension_inference_work() {
         scanned_at: Timestamp::now(),
         sbom: Default::default(),
         matches: Vec::new(),
+        triaged: Vec::new(),
         skipped_components: Vec::new(),
         unverified_components: vec![ward_core::models::Component {
             component_type: "library".to_string(),
@@ -1570,10 +1579,13 @@ fn epss_and_euvd_parsers_and_report_rendering() {
         kev_ransomware: None,
         aliases: vec!["CVE-2021-40438".to_string()],
         upstream: Vec::new(),
+        advisory_cves: None,
+        distributor_rating: None,
         cves: Vec::new(),
         malicious: false,
         status: "open".to_string(),
         vex_status: None,
+        triage: None,
         summary: Some("SSRF vulnerability".to_string()),
     };
     apply_euvd_record(&mut enriched_match, euvd);
@@ -1587,6 +1599,7 @@ fn epss_and_euvd_parsers_and_report_rendering() {
         scanned_at: Timestamp::now(),
         sbom: Default::default(),
         matches: vec![enriched_match],
+        triaged: Vec::new(),
         skipped_components: Vec::new(),
         unverified_components: Vec::new(),
         warnings: Vec::new(),
@@ -1866,10 +1879,13 @@ fn euvd_cache_persists_records_negative_hits_and_serves_offline() {
         kev_ransomware: None,
         aliases: Vec::new(),
         upstream: Vec::new(),
+        advisory_cves: None,
+        distributor_rating: None,
         cves: Vec::new(),
         malicious: false,
         status: "open".to_string(),
         vex_status: None,
+        triage: None,
         summary: None,
     }];
     let enricher = EuvdEnricher::new(&cache);
@@ -2225,6 +2241,7 @@ fn sarif_points_each_finding_at_the_lockfile_that_declares_it() {
         scanned_at: Timestamp::now(),
         sbom,
         matches: vec![serde_json::from_value(found).unwrap()],
+        triaged: Vec::new(),
         skipped_components: Vec::new(),
         unverified_components: Vec::new(),
         warnings: Vec::new(),
@@ -2235,6 +2252,40 @@ fn sarif_points_each_finding_at_the_lockfile_that_declares_it() {
     assert_eq!(
         sarif["runs"][0]["results"][0]["locations"][0]["physicalLocation"]["artifactLocation"]["uri"],
         "web/package-lock.json"
+    );
+}
+
+#[test]
+fn markdown_lists_triaged_findings_apart() {
+    let scan = serde_json::json!({
+        "target": ".", "scanned_at": "2026-01-01T00:00:00Z",
+        "sbom": {"components": [{"name": "a"}]},
+        "matches": [{"purl": "pkg:npm/a@1.0.0", "osv_id": "OSV-1", "vex_status": "affected"}],
+        "triaged": [{"purl": "pkg:npm/b@1.0.0", "osv_id": "OSV-2", "in_kev": true,
+            "vex_status": "not_affected", "triage": {"impact_statement": "Not used."}}],
+    });
+    let result: ScanResult = serde_json::from_value(scan.clone()).unwrap();
+    let text = ward_core::report::render_markdown(&result);
+    assert!(text.contains("Matches: 1 · Exploited (KEV/EUVD): 0"));
+    let (open, triaged) = text.split_once("## Triaged by VEX").expect("section");
+    assert!(open.contains("`OSV-1` (VEX: `affected`)") && !open.contains("OSV-2"));
+    assert!(
+        triaged.contains("| `OSV-2` | **KEV** | `not_affected: Not used.` |"),
+        "{triaged}"
+    );
+
+    let workspace = serde_json::from_value(serde_json::json!({
+        "root": ".", "scanned_at": "2026-01-01T00:00:00Z", "projects": [
+            {"name": "web", "relative_path": "web", "ecosystems": [], "result": scan}],
+        "summary": {"project_count": 1, "ecosystems": [], "total_components": 1,
+            "total_matches": 1, "total_kev_hits": 0, "total_unverified": 0},
+    }))
+    .unwrap();
+    let text = ward_core::report::render_workspace_markdown(&workspace);
+    let (_, triaged) = text.split_once("## Triaged by VEX").expect("section");
+    assert!(
+        triaged.contains("| `web` | `pkg:npm/b@1.0.0` |"),
+        "{triaged}"
     );
 }
 
@@ -2251,6 +2302,7 @@ fn workspace_markdown_names_unread_rpm_packages() {
                 ..Default::default()
             },
             matches: Vec::new(),
+            triaged: Vec::new(),
             skipped_components: Vec::new(),
             unverified_components: Vec::new(),
             warnings: Vec::new(),

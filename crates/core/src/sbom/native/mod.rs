@@ -28,6 +28,7 @@ pub mod perl;
 pub mod platformio;
 pub mod python;
 pub mod r;
+pub mod rpm;
 pub mod ruby;
 pub mod swift;
 pub mod terraform;
@@ -74,6 +75,7 @@ use crate::sbom::native::perl::CpanSnapshotParser;
 use crate::sbom::native::platformio::{PlatformIoLibraryJsonParser, PlatformIoParser};
 use crate::sbom::native::python::{PythonTomlLockParser, RequirementsTxtParser};
 use crate::sbom::native::r::RenvLockParser;
+use crate::sbom::native::rpm::RpmDatabaseParser;
 use crate::sbom::native::ruby::GemfileLockParser;
 use crate::sbom::native::swift::SwiftResolvedParser;
 use crate::sbom::native::terraform::TerraformLockParser;
@@ -105,7 +107,7 @@ go.mod, composer.lock, pom.xml, gradle.lockfile, Gemfile.lock, packages.lock.jso
 Package.resolved, mix.lock, conan.lock, vcpkg.json, sketch.yaml, library.properties, \
 platformio.ini, dependencies.lock (ESP-IDF), west.yml (Zephyr), Podfile.lock, renv.lock, \
 Manifest.toml (Julia), build.zig.zon, rebar.lock, shard.lock, cabal.project.freeze, \
-cpanfile.snapshot, .terraform.lock.hcl, dpkg/apk/opkg OS DBs, Go/Rust binaries, Docker/OCI images";
+cpanfile.snapshot, .terraform.lock.hcl, dpkg/apk/opkg/rpm OS DBs, Go/Rust binaries, Docker/OCI images";
 
 /// Atomic parser trait for adding new language ecosystems or package databases.
 pub trait LockfileParser: Send + Sync {
@@ -672,6 +674,7 @@ impl NativeSbomScanner {
                 Box::new(TerraformLockParser),
                 Box::new(DpkgStatusParser),
                 Box::new(ApkInstalledParser),
+                Box::new(RpmDatabaseParser),
             ],
         }
     }
@@ -874,6 +877,7 @@ impl NativeSbomScanner {
             sources,
             unread_inputs,
             unread_rpm_databases,
+            scanned_by_ward: true,
             warnings,
             ..SbomDocument::default()
         };
@@ -946,6 +950,17 @@ impl NativeSbomScanner {
         if !matching.is_empty() {
             found.recognized += 1;
             let label = input_label(root, path);
+            if RpmDatabaseParser.matches(path) {
+                let (components, problem) = rpm::read_database_file(path);
+                if let Some(reason) = problem.or_else(|| inputs::find_undecodable(&components)) {
+                    found.unread.push(UnreadInput::new(&label, &reason));
+                }
+                let parsed = ParsedLockfile {
+                    components,
+                    ..ParsedLockfile::default()
+                };
+                return found.add_parsed(parsed, false);
+            }
             let input = match inputs::read_input(path) {
                 Ok(input) => input,
                 Err(reason) => {

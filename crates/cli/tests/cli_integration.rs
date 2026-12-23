@@ -952,6 +952,9 @@ fn a_scan_without_findings_writes_no_openvex_or_csaf_and_the_bundle_says_so() {
             }]})],
         )
         .expect("save osv");
+    cache
+        .save_osv("pkg:pypi/flask@3.0.1", &[])
+        .expect("save osv");
     drop(cache);
     let project = dir.path().join("app");
     fs::create_dir_all(&project).expect("mkdir");
@@ -985,6 +988,51 @@ fn a_scan_without_findings_writes_no_openvex_or_csaf_and_the_bundle_says_so() {
     assert!(dir.path().join("app.openvex.json").is_file());
     assert!(dir.path().join("evidence/vex.csaf.json").is_file());
 
+    // A finding that VEX rules out is no open one, but still a statement to publish.
+    let triaged = ward_in(
+        dir.path(),
+        &[
+            "scan",
+            "app",
+            "--vex",
+            "decisions.json",
+            "--format",
+            "openvex",
+            "--bundle",
+            "evidence",
+        ],
+    );
+    assert_eq!(triaged.status.code(), Some(0), "{triaged:?}");
+    let openvex: Value = serde_json::from_slice(&triaged.stdout).expect("OpenVEX");
+    let statement = &openvex["statements"][0];
+    assert_eq!(statement["status"], "not_affected");
+    assert_eq!(statement["justification"], "vulnerable_code_not_present");
+    let read = |name: &str| -> Value {
+        let file = dir.path().join("evidence").join(name);
+        serde_json::from_slice(&fs::read(file).expect(name)).expect(name)
+    };
+    let csaf = &read("vex.csaf.json")["vulnerabilities"][0];
+    assert_eq!(csaf["flags"][0]["label"], "vulnerable_code_not_present");
+    let result = read("result.json");
+    assert_eq!(result["target"], "app");
+    assert_eq!(result["matches"], json!([]));
+    assert_eq!(result["triaged"][0]["vex_status"], "not_affected");
+    assert!(
+        result["warnings"]
+            .to_string()
+            .contains("VEX suppressed CVE-2024-1111")
+    );
+    let table = ward_in(dir.path(), &["report"]);
+    let table = String::from_utf8_lossy(&table.stdout).into_owned();
+    assert!(table.contains("Matches: 0"), "{table}");
+    assert!(table.contains("Triaged by VEX (1)"), "{table}");
+    assert!(
+        table.contains("not_affected: vulnerable_code_not_present"),
+        "{table}"
+    );
+    assert!(!table.contains("Clean scan"), "{table}");
+
+    fs::write(project.join("requirements.txt"), "flask==3.0.1\n").expect("write");
     let clean = ward_in(
         dir.path(),
         &[
@@ -1051,17 +1099,7 @@ fn a_scan_without_findings_writes_no_openvex_or_csaf_and_the_bundle_says_so() {
 
     let evidence = dir.path().join("evidence");
     assert!(!evidence.join("vex.csaf.json").exists());
-    let read = |name: &str| -> Value {
-        serde_json::from_slice(&fs::read(evidence.join(name)).expect(name)).expect(name)
-    };
     assert_eq!(read("manifest.json")["omitted"][0]["name"], "vex.csaf.json");
-    let result = read("result.json");
-    assert_eq!(result["target"], "app");
-    assert!(
-        result["warnings"]
-            .to_string()
-            .contains("VEX suppressed CVE-2024-1111")
-    );
     assert_eq!(
         fs::read_to_string(evidence.join("vex-input-1.json")).expect("copy"),
         vex
@@ -1088,7 +1126,9 @@ fn review_and_mcp_report_a_known_finding_that_became_exploited() {
         if let (Some(finding), Some(extra)) = (finding.as_object_mut(), exploited.as_object()) {
             finding.extend(extra.clone());
         }
-        json!({"target": ".", "scanned_at": "2026-01-01T00:00:00Z", "sbom": {}, "matches": [finding]})
+        json!({"target": ".", "scanned_at": "2026-01-01T00:00:00Z", "sbom": {}, "matches": [finding],
+            "triaged": [{"purl": "pkg:npm/off@1.0.0", "osv_id": "OSV-2", "in_kev": true,
+                "vex_status": "not_affected", "triage": {"impact_statement": "Not used."}}]})
             .to_string()
     };
     fs::write(dir.path().join("base.json"), scan(json!({}))).expect("base");
@@ -1104,6 +1144,9 @@ fn review_and_mcp_report_a_known_finding_that_became_exploited() {
     );
     let markdown = String::from_utf8(review.stdout).expect("md");
     assert!(markdown.contains("1 newly exploited · 0 new findings"));
+    assert!(markdown.contains("1 findings · 1 known exploited"));
+    assert!(markdown.contains("### Triaged by VEX"));
+    assert!(markdown.contains("`OSV-2` | Yes | `not_affected: Not used.`"));
     assert!(markdown.contains("`pkg:npm/demo@1.2.0` | `OSV-1` | CISA KEV | 2026-02-03"));
     let metrics = fs::read_to_string(dir.path().join("metrics")).expect("metrics");
     assert!(metrics.contains("newly-exploited=1\nnew-findings=0\n"));
@@ -1121,6 +1164,10 @@ fn review_and_mcp_report_a_known_finding_that_became_exploited() {
         (
             2,
             json!({"name": "ward_findings", "arguments": {"view": "newly_exploited"}}),
+        ),
+        (
+            3,
+            json!({"name": "ward_findings", "arguments": {"view": "triaged"}}),
         ),
     ] {
         writeln!(
@@ -1142,6 +1189,13 @@ fn review_and_mcp_report_a_known_finding_that_became_exploited() {
     assert_eq!(content(0)["changes"], 0);
     assert_eq!(content(1)["total"], 1);
     assert_eq!(content(1)["items"][0]["osv_id"], "OSV-1");
+    assert_eq!(content(0)["findings"], 1);
+    assert_eq!(content(0)["triaged"], 1);
+    assert_eq!(content(2)["items"][0]["osv_id"], "OSV-2");
+    assert_eq!(
+        content(2)["items"][0]["triage"]["impact_statement"],
+        "Not used."
+    );
 }
 
 #[test]
@@ -1181,6 +1235,120 @@ fn review_names_the_cve_of_an_advisory_that_became_exploited() {
     );
     assert!(markdown.contains("`CVE-2024-0002` | CISA KEV | 2026-03-04"));
     assert!(!markdown.contains("2024-02-03"));
+}
+
+#[test]
+fn an_advisory_with_several_cves_shows_its_vex_decisions_in_every_list() {
+    let dir = tempdir().expect("tempdir");
+    let cache = Cache::open(dir.path().join("cache.db")).expect("open cache");
+    cache
+        .save_kev_catalog(&json!({ "vulnerabilities": [{"cveID": "CVE-2024-0002"}] }))
+        .expect("save kev");
+    let advisory = |id: &str, cves: [&str; 3]| {
+        json!({"id": id, "upstream": cves, "affected": [{
+            "package": {"purl": "pkg:pypi/flask"},
+            "ranges": [{"type": "SEMVER", "events": [{"introduced": "0"}]}]}]})
+    };
+    let advisories = [
+        advisory("ADV-1", ["CVE-2024-0001", "CVE-2024-0002", "CVE-2024-0003"]),
+        advisory("ADV-2", ["CVE-2024-0011", "CVE-2024-0012", "CVE-2024-0013"]),
+    ];
+    for (id, detail) in ["ADV-1", "ADV-2"].iter().zip(&advisories) {
+        cache.save_osv_vuln(id, detail).expect("save detail");
+    }
+    cache
+        .save_osv("pkg:pypi/flask@3.0.0", &advisories)
+        .expect("save osv");
+    drop(cache);
+    let project = dir.path().join("app");
+    fs::create_dir_all(&project).expect("mkdir");
+    fs::write(project.join("requirements.txt"), "flask==3.0.0\n").expect("write");
+    let vex = json!({"@context": "https://openvex.dev/ns/v0.2.0", "statements": [
+        {"vulnerability": {"name": "ADV-1"}, "status": "not_affected",
+            "justification": "vulnerable_code_not_present",
+            "products": [{"@id": "pkg:pypi/flask@3.0.0"}]},
+        {"vulnerability": {"name": "CVE-2024-0012"}, "status": "affected",
+            "action_statement": "Patch it.", "products": [{"@id": "pkg:pypi/flask@3.0.0"}]},
+    ]});
+    fs::write(project.join("ward.openvex.json"), vex.to_string()).expect("vex");
+
+    let scan = ward_in(
+        dir.path(),
+        &[
+            "scan",
+            "app",
+            "-o",
+            "scan.json",
+            "-o",
+            "scan.md",
+            "-o",
+            "scan.sarif",
+        ],
+    );
+    assert_eq!(scan.status.code(), Some(0), "{scan:?}");
+    assert!(String::from_utf8_lossy(&scan.stderr).contains("1 triaged by VEX."));
+    let table = String::from_utf8(ward_in(dir.path(), &["report"]).stdout).expect("table");
+    for text in [
+        "Triaged by VEX (1)",
+        "ADV-1 (3 CVEs)  flask 3.0.0  not_affected: vulnerable_code_not_present  [EXPLOITED: KEV, CVE-2024-0002]",
+        "[VEX: CVE-2024-0012 affected]",
+    ] {
+        assert!(table.contains(text), "{text}: {table}");
+    }
+    let read = |name: &str| fs::read_to_string(dir.path().join(name)).expect(name);
+    let markdown = read("scan.md");
+    assert!(
+        markdown.contains("| `ADV-1` (3 CVEs) | **KEV** `CVE-2024-0002` |"),
+        "{markdown}"
+    );
+    assert!(
+        markdown.contains("(VEX: `CVE-2024-0012 affected`)"),
+        "{markdown}"
+    );
+    let sarif: Value = serde_json::from_str(&read("scan.sarif")).expect("SARIF");
+    let results = &sarif["runs"][0]["results"];
+    assert_eq!(results.as_array().map(Vec::len), Some(1));
+    assert_eq!(
+        results[0]["properties"]["vex_cves"],
+        json!([{"cve_id": "CVE-2024-0012", "vex_status": "affected"}])
+    );
+    // The JSON report names every CVE.
+    let result: Value = serde_json::from_str(&read("scan.json")).expect("JSON");
+    assert_eq!(result["triaged"].as_array().map(Vec::len), Some(3));
+
+    let review = ward_in(dir.path(), &["review", "scan.json"]);
+    let review = String::from_utf8(review.stdout).expect("review");
+    for text in [
+        "1 more triaged by VEX statements",
+        "`ADV-1` (3 CVEs) | Yes: `CVE-2024-0002` |",
+        "(VEX: `CVE-2024-0012 affected`)",
+    ] {
+        assert!(review.contains(text), "{text}: {review}");
+    }
+
+    let mut mcp = Command::new(ward_bin())
+        .current_dir(dir.path())
+        .args(["mcp", "scan.json"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("mcp");
+    let request = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "ward_findings"}});
+    std::io::Write::write_all(
+        &mut mcp.stdin.take().expect("stdin"),
+        format!("{request}\n").as_bytes(),
+    )
+    .expect("request");
+    let output = mcp.wait_with_output().expect("mcp output");
+    let reply: Value = serde_json::from_slice(&output.stdout).expect("reply");
+    let item = &reply["result"]["structuredContent"]["items"][0];
+    assert_eq!(item["vex_status"], Value::Null);
+    let cves = item["vex_cves"].as_array().expect("vex_cves");
+    assert_eq!(cves.len(), 1);
+    assert_eq!(cves[0]["cve_id"], "CVE-2024-0012");
+    assert_eq!(cves[0]["vex_status"], "affected");
+    assert_eq!(cves[0]["triage"]["action_statement"], "Patch it.");
 }
 
 #[test]
@@ -1965,6 +2133,69 @@ fn an_outdated_kev_catalog_is_requested_once_and_never_called_clean() {
 }
 
 #[test]
+fn only_the_vex_file_at_the_chosen_root_applies_on_its_own() {
+    let home = offline_home(&[]);
+    let cache = Cache::open(home.path().join("cache.db")).expect("open cache");
+    cache
+        .save_kev_catalog(&json!({"vulnerabilities": [{"cveID": "CVE-2024-0011"}]}))
+        .expect("save kev");
+    let purl = "pkg:pypi/flask@3.0.0";
+    cache
+        .save_osv(
+            purl,
+            &[json!({"id": "OSV-1", "aliases": ["CVE-2024-0011"]})],
+        )
+        .expect("save osv");
+    drop(cache);
+    let app = home.path().join("repo/app");
+    fs::create_dir_all(&app).expect("mkdir");
+    fs::write(app.join("requirements.txt"), "flask==3.0.0\n").expect("write");
+    let vex = json!({"@context": "https://openvex.dev/ns/v0.2.0", "statements": [{
+        "vulnerability": {"name": "CVE-2024-0011"}, "products": [{"@id": purl}],
+        "status": "not_affected", "impact_statement": "Flask is not started."}]})
+    .to_string();
+    fs::write(app.join("ward.openvex.json"), &vex).expect("write vex");
+    let run = |args: &[&str]| {
+        let mut all = vec!["--quiet", "scan"];
+        all.extend(args);
+        let output = ward_in(home.path(), &all);
+        (
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        )
+    };
+
+    // The file lies in a folder below the chosen root.
+    let (code, stderr) = run(&["repo"]);
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(!stderr.contains("ward.openvex.json"), "{stderr}");
+
+    let (code, stderr) = run(&["repo/app"]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(stderr.contains("applied repo/app/ward.openvex.json"));
+    assert_eq!(run(&[".", "--dir", "repo/app"]).0, Some(0));
+    let (code, stderr) = run(&["repo/app", "--no-vex"]);
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(!stderr.contains("applied"), "{stderr}");
+    let (code, stderr) = run(&[
+        "repo/app",
+        "--no-vex",
+        "--vex",
+        "repo/app/ward.openvex.json",
+    ]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(!stderr.contains("applied"), "{stderr}");
+
+    let (code, stderr) = run(&["repo/app", "-o", "repo/app/ward.openvex.json"]);
+    assert_eq!(code, Some(2), "{stderr}");
+    let kept = fs::read_to_string(app.join("ward.openvex.json")).expect("kept");
+    assert_eq!(kept, vex);
+    // A file that cannot be used is not passed over in silence.
+    fs::write(app.join("ward.openvex.json"), "{}").expect("write");
+    assert_eq!(run(&["repo/app"]).0, Some(2));
+}
+
+#[test]
 fn a_vex_statement_on_one_cve_keeps_an_advisory_with_another_exploited_one() {
     let purl = "pkg:deb/debian/libssl3@3.0.11-1";
     let home = offline_home(&[]);
@@ -2257,7 +2488,7 @@ fn tar_of(files: &[(&str, &[u8])]) -> Vec<u8> {
 fn an_image_with_unread_rpm_packages_is_never_called_clean() {
     let home = offline_home(&["pkg:pypi/flask@3.0.0"]);
     let requirements: (&str, &[u8]) = ("app/requirements.txt", b"flask==3.0.0\n");
-    let manifest: (&str, &[u8]) = ("var/lib/rpmmanifest/container-manifest-2", b"glibc\t2.38\n");
+    let manifest: (&str, &[u8]) = ("var/lib/rpmmanifest/container-manifest-1", b"glibc-2.38\n");
     let read = tar_of(&[requirements]);
     fs::write(home.path().join("read.tar"), read).expect("write");
     let rpm = tar_of(&[requirements, manifest]);
@@ -2360,4 +2591,88 @@ fn a_bundle_of_a_signed_sbom_is_intact_without_a_key_of_its_own() {
         serde_json::from_slice(&fs::read(check.path()).expect("read")).expect("json");
     assert_eq!(check["ward_check"]["commit"], commit);
     assert_eq!(check["ward_check"]["ref"], "x/main");
+}
+
+#[test]
+fn an_exploited_red_hat_package_of_an_sbom_file_fails_the_gate() {
+    let glibc = "pkg:rpm/redhat/glibc@2.28-225.el8";
+    let bash = "pkg:rpm/redhat/bash@4.4.20-4.el8";
+    let full = |purl: &str| format!("{purl}?arch=x86_64&distro=rhel-8.8");
+    let home = offline_home(&[glibc, bash, &full(glibc), &full(bash)]);
+    let cache = Cache::open(home.path().join("cache.db")).expect("open cache");
+    let kev = json!({ "vulnerabilities": [{ "cveID": "CVE-2023-4911" }] });
+    cache.save_kev_catalog(&kev).expect("save kev");
+    // OSV does not read the qualifiers, so the answer is that for the bare PURL.
+    let advisory = json!({"id": "RHSA-2023:5455", "aliases": ["CVE-2023-4911"]});
+    cache.save_osv(glibc, &[advisory]).expect("save osv");
+    drop(cache);
+    for (purl, code, expected) in [
+        (glibc, 1, "EXPLOITED: KEV"),
+        (bash, 0, "advisories for 1 RPM package(s) may be missing"),
+    ] {
+        let sbom = json!({
+            "bomFormat": "CycloneDX", "specVersion": "1.6",
+            "components": [{"type": "library", "name": "x", "version": "1", "purl": full(purl)}]
+        });
+        fs::write(home.path().join("rhel.cdx.json"), sbom.to_string()).expect("write");
+        let out = ward_in(home.path(), &["scan", "rhel.cdx.json"]);
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(out.status.code(), Some(code), "{text}");
+        assert!(text.contains(expected), "{text}");
+        assert!(!text.contains("vulnerability matches found."), "{text}");
+    }
+}
+
+#[test]
+fn rpm_packages_without_osv_advisories_are_listed_and_never_called_clean() {
+    let home = offline_home(&["pkg:rpm/rocky/bash@5.1.8-9.el9?arch=x86_64&distro=rocky-9.4"]);
+    let line: &[u8] = b"bash\t5.1.8-9.el9\t1\t1\t(none)\t(none)\t1\tx86_64\t0\t(none)\n";
+    let manifest = "var/lib/rpmmanifest/container-manifest-2";
+    for (image, release, content, code) in [
+        ("rocky.tar", "ID=rocky\nVERSION_ID=9.4\n", line, 0),
+        ("fedora.tar", "ID=fedora\nVERSION_ID=41\n", line, 0),
+        ("damaged.tar", "ID=rocky\nVERSION_ID=9.4\n", b"bash", 2),
+    ] {
+        let files = [("etc/os-release", release.as_bytes()), (manifest, content)];
+        fs::write(home.path().join(image), tar_of(&files)).expect("write");
+        for format in ["table", "markdown"] {
+            let out = ward_in(home.path(), &["scan", image, "--format", format]);
+            let text = String::from_utf8_lossy(&out.stdout);
+            assert_eq!(out.status.code(), Some(code), "{image}: {text}");
+            let clean = image == "rocky.tar";
+            assert_eq!(
+                text.contains("vulnerability matches found."),
+                clean,
+                "{text}"
+            );
+            let unchecked = image == "fedora.tar";
+            assert_eq!(
+                text.contains("1 RPM package(s) were not checked"),
+                unchecked,
+                "{text}"
+            );
+            assert_eq!(
+                text.contains("no OSV advisories for RPM packages of fedora-41"),
+                unchecked
+            );
+        }
+    }
+
+    // The same database in an unpacked root filesystem.
+    let root = home.path().join("rootfs");
+    for (name, content) in [
+        ("etc/os-release", &b"ID=fedora\nVERSION_ID=41\n"[..]),
+        (manifest, line),
+    ] {
+        let path = root.join(name);
+        fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        fs::write(path, content).expect("write");
+    }
+    let out = ward_in(home.path(), &["scan", "rootfs", "--format", "json"]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(
+        text.contains("pkg:rpm/fedora/bash@5.1.8-9.el9?arch=x86_64&distro=fedora-41"),
+        "{text}"
+    );
 }

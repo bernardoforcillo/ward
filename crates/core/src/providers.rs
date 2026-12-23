@@ -438,6 +438,7 @@ fn apply_scores(m: &mut VulnMatch, scores: &[Option<f64>]) {
     });
     if raise {
         m.severity = Some(from_score);
+        m.distributor_rating = None;
     }
     if fill && (derive || raise || scores.len() > 1) {
         m.score_incomplete = scores.iter().any(|s| !s.as_ref().is_some_and(valid));

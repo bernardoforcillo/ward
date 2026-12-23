@@ -134,7 +134,7 @@ Source repository: [github.com/bernardoforcillo/ward](https://github.com/bernard
 | **Outputs** | Repeatable `-o` writes several files from one scan; `--bundle` writes a signed evidence bundle |
 | **Application ecosystems (25)** | Rust, JS/TS (npm/Yarn/pnpm/Bun), Python (pip/Poetry/uv), Go (+ `go.sum`), PHP, Java/Kotlin (Maven/Gradle), Ruby, .NET/NuGet, Dart/Flutter, Swift, Elixir, CocoaPods, R, Julia, Zig, Erlang, Crystal, Haskell, Perl, Terraform |
 | **C/C++ & Embedded / IoT (8)** | Conan, vcpkg, Arduino (`sketch.yaml`, `library.properties`), PlatformIO, ESP-IDF, Zephyr RTOS (`west.yml`), OpenWrt/Yocto (`opkg`) |
-| **OS & Container images** | `dpkg` (Debian/Ubuntu), `apk` (Alpine), `opkg`, installed Python (`*.dist-info`) and npm (`node_modules`) packages, Docker `save` tarballs, OCI Image Layouts (with `.wh.` whiteouts), remote OCI Distribution Spec v2 registries |
+| **OS & Container images** | `dpkg` (Debian/Ubuntu), `apk` (Alpine), `rpm` (see [RPM packages](#rpm-packages) for the distributions that are looked up), `opkg`, installed Python (`*.dist-info`) and npm (`node_modules`) packages, Docker `save` tarballs, OCI Image Layouts (with `.wh.` whiteouts), remote OCI Distribution Spec v2 registries |
 | **Compiled binaries** | Go `BuildInfo` (modules, `replace` directives, standard library; streamed so large binaries are covered) and Rust `cargo-auditable` (runtime crates only) |
 | **Caching** | Bundled WAL-mode SQLite cache (`~/.ward/cache.db`) with explicit `--allow-partial` gating |
 | **Runtime dependencies** | None (single executable; no Syft, no Docker daemon, no system SQLite or OpenSSL) |
@@ -327,7 +327,8 @@ ward mcp current.json --baseline base.json
 Configure the second command as a stdio server with absolute paths. Omit `--baseline` for one scan.
 The server exposes `ward_summary`, searchable `ward_findings`, `ward_license_changes`,
 `ward_history` and `ward_compare_checks`. `ward_findings` with `view: newly_exploited` lists
-findings that became exploited since the baseline. For an advisory that covers several CVEs,
+findings that became exploited since the baseline, and `view: triaged` those that an applied VEX
+statement rules out. For an advisory that covers several CVEs,
 `newly_exploited_cves` names the new ones. Snapshot tools load the selected reports at startup.
 History reads the configured store on demand and is also available through
 `ward history --limit 10`. `ward_summary` and `ward_findings` name the loaded reports with their target and scan time.
@@ -380,6 +381,10 @@ jobs:
           sarif_file: ward.sarif
 ```
 
+The SARIF file holds open findings only. GitHub code scanning does not read the `suppressions` of
+SARIF, so Ward leaves out what a [VEX statement](#vex-and-signatures) rules out instead of marking it.
+The table, Markdown, JSON and VEX formats keep these decisions.
+
 To sign `cyclonedx` or `vex` output, store an Ed25519 PKCS#8 PEM private key as a
 secret and pass it with the `sbom-sign-key` input:
 
@@ -403,6 +408,7 @@ Action inputs
 | `workspace` | `auto` | `false` adds `--no-workspace` |
 | `exclude` | | `--exclude` (comma-separated globs) |
 | `project` | | `--project` (comma-separated names or paths) |
+| `no-vex` | `false` | `--no-vex` (unreleased) |
 | `format` | `table` | `--format`; with `output` set, it becomes `--output FORMAT=PATH` |
 | `output` | | `--output` |
 | `bundle` | | `--bundle` |
@@ -420,6 +426,14 @@ The unreleased Action exposes numeric outputs `components`, `findings`, `exploit
 `skipped`, `unverified` and `scan-exit-code`. A baseline adds `newly-exploited`,
 `new-findings` and `removed-findings`. Read these with `${{ steps.ward.outputs.findings }}` after
 assigning `id: ward`. Missing metrics indicate a failed review or missing scan.
+
+**VEX decisions in pull requests (unreleased).** The Action applies a `ward.openvex.json` at the root
+of the scanned directory without any input. A pull request can add or change this file and so rule
+out its own findings and pass `fail-on`. You can notice this in three places: the job log says
+`ward: applied … from the scan root`, the job summary lists what the file rules out under
+"Triaged by VEX", and the pull request shows the change of the file. Require a review for the file,
+for example with `CODEOWNERS`, or set `no-vex: true` for pull requests you do not trust. See
+[Project decisions](#vex-and-signatures).
 
 ### Container image (Docker / Podman)
 
@@ -439,6 +453,7 @@ ward scan [TARGET]                         (flags are grouped like in `ward scan
   Input
     --no-workspace                         (a directory with several projects is a workspace by default)
     --vex FILE                             (repeatable; OpenVEX or CycloneDX VEX)
+    --no-vex                               (do not apply ward.openvex.json of the scanned directory)
   Output
     --format {table,json,cyclonedx,spdx,spdx3,vex,openvex,csaf-vex,sarif,markdown}   (stdout; default table)
     -o, --output [FORMAT=]PATH             (repeatable; format from the extension unless FORMAT= is given)
@@ -559,7 +574,8 @@ than silently writing another format.
   `sketch.yaml`, `library.properties`, `platformio.ini`, `dependencies.lock`
   (ESP-IDF), `west.yml` (Zephyr RTOS), `opkg` (OpenWrt/Yocto).
 - **OS package databases:** `dpkg` (`/var/lib/dpkg/status`), `apk`
-  (`/lib/apk/db/installed`), `opkg` (`/usr/lib/opkg/status`). In Debian, Ubuntu and
+  (`/lib/apk/db/installed`), `opkg` (`/usr/lib/opkg/status`) and `rpm`
+  (see [RPM packages](#rpm-packages)). In Debian, Ubuntu and
   Alpine images Ward looks up advisories by source package and distribution release,
   as OSV files them, and reports them on the installed binary package. The PURL
   records both, e.g. `pkg:deb/debian/libssl3@3.0.11-1?arch=amd64&distro=debian-12&upstream=openssl`.
@@ -587,25 +603,76 @@ than silently writing another format.
   the scanned platform and counts the others. In an OCI layout, images whose manifest is
   present are preferred and the missing platforms are named. A directory holding both an OCI layout and lockfiles reports both.
 
+### RPM packages
+
+Ward reads the RPM database of container images and extracted root filesystems: `rpmdb.sqlite`,
+`Packages.db` (NDB) and `Packages` (Berkeley DB) in `/var/lib/rpm`, `/usr/lib/sysimage/rpm` or
+`/usr/share/rpm`, and the `container-manifest-2` of distroless Azure Linux images. A database also
+gives the license, vendor and dependencies of a package. All packages are in the SBOM. Whether they
+are checked for vulnerabilities depends on the distribution:
+
+| Coverage | Distributions |
+|---|---|
+| **Looked up** for the release | AlmaLinux 8–10, Rocky Linux 8–10, Azure Linux 3 and 2 (CBL-Mariner 2.0), Mageia 7–10, openEuler 20.03, 22.03 and 24.03 LTS with service packs up to SP4, openSUSE Leap 15.0–15.6, 16.0 and 16.1, openSUSE Tumbleweed |
+| **Incomplete** | Red Hat Enterprise Linux 5–10 (also UBI) and SUSE Linux Enterprise 12, 15 and 16. OSV files their advisories by product, which the package database does not name. Ward looks in the repositories of the base system, so advisories for other products can be missing |
+| **Listed only** | Fedora, Amazon Linux, Oracle Linux, CentOS, Photon OS, and every distribution or release not named above, because Ward knows no advisories for them in OSV. In images and root filesystems also packages whose stated vendor is not the distribution, for example from EPEL |
+
+Packages that are listed only or looked up incompletely are named in a warning and in
+`skipped_components`. An incompletely checked package can still have findings. The table, Markdown
+and `ward report` never call such a scan clean, but the exit code does not change: exit code 0 does
+not mean that these packages have no known vulnerabilities.
+
+- **Gates.** RPM packages count for `--fail-on` like all others. A scan of an RPM-based image can
+  therefore report findings and fail, also with the default `kev`, where earlier versions of Ward
+  passed because they did not read these packages.
+- **Severity.** Many AlmaLinux and some Rocky Linux advisories have no score. Ward then uses the
+  rating in their title (Critical, Important, Moderate or Low, read as CRITICAL, HIGH, MEDIUM and
+  LOW) and marks it as the rating of the distributor. In December 2026 the OSV records of openSUSE,
+  SUSE and Mageia state no severity, and neither do most of Azure Linux and some of Red Hat.
+  `--fail-on critical` and `high` do not consider findings without a severity and print a warning
+  with their number. Add `--enrich nvd` to look up scores. `--fail-on kev` does not need a severity.
+- **Advisories that do not apply.** Ward leaves out a match when the OSV record itself shows that
+  the installed package is not affected. For openSUSE and SUSE it compares the package with the
+  fixed version that the record lists for this binary package, because the one version given for the
+  source package is sometimes that of another package. For AlmaLinux and Rocky Linux it leaves out
+  an advisory whose title names another stream of the module the package comes from, such as
+  `php:8.4` for a package of `php:8.3`, and one that matched only because the epoch of the source
+  package is not known, when the package has the version of the fix and no older release. A stream
+  without support gets no advisories of its own any more, so check that yours is maintained. The
+  module is the `rpmmod` qualifier of the PURL. Without it, as in an SBOM file that states neither
+  `rpmmod` nor `modularitylabel`, and for Red Hat Enterprise Linux, advisories of newer streams are
+  reported for older ones. Rule those out with a VEX file.
+- **SBOM files.** RPM packages of a scanned SBOM file are always sent to OSV, by release when the
+  `distro` qualifier of the PURL names one of the first two rows. Without a known release, and in
+  addition for Red Hat and SUSE, Ward asks by package name, version and, for Red Hat, AlmaLinux and
+  Rocky Linux, epoch alone. State the epoch in the `epoch` qualifier: without it, a package that has
+  one looks older than every fix. OSV then answers with the advisories of all releases, so some may
+  not apply, and the SBOM of a Red Hat image can give many more findings than a scan of the image
+  itself. A PURL written by Syft names the source package without its epoch. Ward takes the epoch
+  from another package of the same source in the SBOM.
+- **Unread databases.** A database that is damaged, holds fewer entries than it states, has changes
+  in a write-ahead log, takes SQLite more than 30 seconds or whose packages need more than about 256
+  MiB of memory is reported as not read, and the scan exits with code 2 unless `--allow-partial` is
+  passed. The `container-manifest-1` of Azure Linux images holds only names. For an image that has
+  no other list, Ward prints a warning, names the file in `sbom.unread_rpm_databases` and does not
+  call the scan clean, but keeps the exit code.
+
 ### Known limitations
 
-- **RPM** databases (RHEL, Amazon Linux, Fedora, rpm-ostree images) and the package manifests of
-  distroless Azure Linux and Mariner images are not read yet. OS packages of such an image are not
-  checked. Ward prints a warning and does not call the scan clean in the table, Markdown and
-  `ward report`, but does not change the exit code. JSON lists the files in
-  `sbom.unread_rpm_databases`.
+- **RPM packages** of several distributions are not checked for vulnerabilities, or only in part. See
+  [RPM packages](#rpm-packages).
 - **Manifests without a lockfile** (`package.json`, `pyproject.toml`, `*.csproj` and similar) and
   lockfiles in other formats (`Pipfile.lock`, `pdm.lock`, `deno.lock`, the binary `bun.lockb` and
   similar) are not resolved. Ward names them in a warning and does not change the exit code. In container
   images only the unsupported lockfiles are named, not manifests without a lockfile.
 - **Truncated YAML and plain-text lockfiles** cannot always be told apart from complete ones.
 - **Symbolic links** are not followed.
-- **OS packages of an unknown release** (Debian sid, Alpine edge, other distributions, or a root
-  filesystem scanned as a plain directory) are looked up by binary package name. Advisories filed
-  under the source package can be missed, and the scan prints a warning.
+- **`dpkg` and `apk` packages of an unknown release** (Debian sid, Alpine edge, other distributions,
+  or a root filesystem scanned as a plain directory) are looked up by binary package name.
+  Advisories filed under the source package can be missed, and the scan prints a warning.
 - **Image limits:** an image may hold up to 64 GiB of decompressed data, 5 million files
-  and 1 GiB of package metadata, with lockfiles up to 64 MiB each. Larger images fail
-  with exit code 2 instead of being scanned partially.
+  and 1 GiB of package metadata, with lockfiles up to 64 MiB and RPM databases up to 256 MiB
+  each. Larger images fail with exit code 2 instead of being scanned partially.
 - **Image archives:** only one image of a `docker save` archive (the first) or of an OCI
   layout, and only one platform of a multi-platform image, is scanned; Ward warns when there are others. An OCI layout packed in a tar without a Docker `manifest.json` must be extracted first.
 - **Scope:** after a single `--project` selection anchored `--exclude` patterns are relative to
@@ -713,10 +780,11 @@ This is off by default because it adds network traffic.
 `ward scan . --bundle ./evidence` writes, from one scan:
 
 - `sbom.cdx.json` and `sbom.spdx3.json`
-- `vex.cdx.json`, and `vex.csaf.json` when there are findings
+- `vex.cdx.json`, and `vex.csaf.json` when there are open or triaged findings
 - `result.json`, the Ward JSON result with warnings, VEX suppressions, skipped and unverified
   components, unread files and the date of the CISA KEV catalog
-- `vex-input-1.json` and so on, copies of the files applied with `--vex`
+- `vex-input-1.json` and so on, copies of the applied VEX files: those given with `--vex`, then
+  `ward.openvex.json`
 - `manifest.json` with each file's SHA-256 and size, the Ward version, the target, the product name
   and version if known, the generation time, documents left out and why (`omitted`), and `git_head`,
   the commit checked out in the scanned directory. Uncommitted changes are not recorded. Ward reads
@@ -733,7 +801,7 @@ signing key set, CycloneDX files are signed, and the CSAF file and the manifest 
 unchanged, that nothing was added and that the signatures are valid. It exits 1 when a check fails
 and 2 when the bundle cannot be read. Without `--public-key` it does not confirm who signed, and an
 unsigned bundle can be rewritten together with its manifest. A bundle in which Ward signed a file
-but the manifest has no signature, or one by another key, fails. Copies of `--vex` files may carry
+but the manifest has no signature, or one by another key, fails. Copies of VEX files may carry
 the signature of their author, and so may `sbom.cdx.json` when you scan a signed SBOM without a key
 of your own; a note says so. Somebody who removes every signature can still make a bundle look
 unsigned, so pass `--public-key` when you expect a signed one. Use a directory of its own for the
@@ -795,47 +863,76 @@ so the link matches: `ward scan . -o sbom.cdx.json -o vex=vex.json`, or `ward re
 after the scan, which renders the whole last scan, including every project of a monorepo. A signed SBOM
 without a serial number cannot be linked this way, and the reference is left out.
 
-**OpenVEX.** `--format openvex` (or an `.openvex.json` output path) writes an OpenVEX
-v0.2.0 document: one statement per vulnerability and status, with `under_investigation`,
-`affected` (with an `action_statement`), `not_affected` (with an `impact_statement`) or
-`fixed`. With `--sign-key`, a file written with `--output` gets a detached `.sig`.
+**OpenVEX.** `--format openvex` (or an `.openvex.json` output path) writes an OpenVEX v0.2.0
+document: one statement per vulnerability, status and reason. A finding is `under_investigation`
+unless an applied VEX file says `affected`, `not_affected` or `fixed`. Justification, impact
+statement, action statement, notes and time of the applied statement are carried over. OpenVEX and
+CSAF have an action only for affected products, so that of any other statement is written into the
+notes as `Action: …`. If the applied file gives no reason for `not_affected`, the statement says so.
+With `--sign-key`, a file written with `--output` gets a detached `.sig`.
+
+In all three VEX formats an advisory that covers several CVEs gives one entry for each CVE. In the
+CycloneDX format, severity and scores of such an entry are those of the whole advisory.
 
 **No findings.** The OpenVEX and CSAF schemas require at least one statement. For a scan without
-findings Ward writes neither document, says so on stderr and keeps the exit code. A regular file
-from an earlier scan at the same `--output` path, and its `.sig`, is removed so that it is not
-mistaken for the current result. If the path is a link, Ward leaves it and the file behind it in
-place and says on stderr that the content is not from this scan.
+open or triaged findings Ward writes neither document, says so on stderr and keeps the exit code. A
+regular file from an earlier scan at the same `--output` path, and its `.sig`, is removed so that it
+is not mistaken for the current result. If the path is a link, Ward leaves it and the file behind it
+in place and says on stderr that the content is not from this scan.
 
-**CSAF.** `--format csaf-vex` (or a `.csaf.json` path) writes a CSAF 2.0 `csaf_vex`
-document that validates against the official OASIS JSON schema, when there is at least one finding. Products are identified by
-PURL, one vulnerability entry is emitted per CVE (or OSV/EUVD id when no CVE exists), and each
-status maps to `known_affected` (with a remediation), `known_not_affected` (with an impact
-threat), `fixed` or `under_investigation`. The `publisher` is taken from `--supplier` or
-`--author`; without either it is `unspecified` with the namespace `urn:ward:unspecified`,
-so set one before publishing. With `--sign-key` a CSAF file gets a detached Ed25519 `.sig`; this
-is not the OpenPGP signature the CSAF provider rules ask for. Ward does not submit documents to any
-platform, and it does not populate CVSS `scores` because
-it keeps the base score, not the full vector.
+**CSAF.** `--format csaf-vex` (or a `.csaf.json` path) writes a CSAF 2.0 `csaf_vex` document that
+validates against the official OASIS JSON schema, when there is at least one open or triaged
+finding. Products are identified by PURL, one vulnerability entry is emitted per CVE (or OSV/EUVD id
+when no CVE exists), and each status maps to `known_affected` (with a remediation),
+`known_not_affected` (with a justification flag, an impact threat, or both), `fixed` or
+`under_investigation`. The `publisher` is taken from `--supplier` or `--author`; without either it
+is `unspecified` with the namespace `urn:ward:unspecified`, so set one before publishing. With
+`--sign-key` a CSAF file gets a detached Ed25519 `.sig`; this is not the OpenPGP signature the CSAF
+provider rules ask for. Ward does not submit documents to any platform, and it does not populate
+CVSS `scores` because it keeps the base score, not the full vector.
 
-**Consuming VEX.** `ward scan --vex FILE` (repeatable) reads an OpenVEX or CycloneDX VEX file and
-removes findings it marks `not_affected` (or CycloneDX `false_positive`) for the **exact component
-PURL**, ignoring qualifiers. `affected`, `fixed` and `under_investigation` statements never suppress
-anything. Each suppression is added to the scan warnings and a count is printed on stderr, so
-`--fail-on` and every output reflect the VEX while the decision stays auditable. A statement for
-another version of the same package does not match. When several statements cover the same
-vulnerability and PURL, in one file or in several `--vex` files, the newest one decides, so a later
-`affected` reopens a finding. The time is the statement's `timestamp`, or that of its document
+**Consuming VEX.** `ward scan --vex FILE` (repeatable) reads an OpenVEX or CycloneDX VEX file.
+Findings it marks `not_affected` (or CycloneDX `false_positive`) for the **exact component PURL**,
+ignoring qualifiers, become triaged: they no longer count for `--fail-on`, as open findings or as
+new findings in `ward review`. The table, Markdown, JSON (`triaged`), `ward review` and MCP list
+them apart with the reason, and the VEX formats publish the decision. SARIF leaves them out. JSON,
+MCP and the VEX formats have one entry for each CVE of an advisory. The table, Markdown and `ward
+review` show and count one row for an advisory and package, with the number of CVEs, when all of
+them are ruled out with the same status and reason. Each finding is also added to the scan warnings,
+and a count is printed on stderr. `affected`, `fixed` and `under_investigation` statements never
+close a finding: it stays open and shows that status, and the VEX formats carry it. When the open
+CVEs of an advisory do not all have the same statement, the finding shows the status by CVE, such as
+`CVE-2024-0012 affected`. The table, Markdown and `ward review` name up to five of them, the
+`vex_cves` of SARIF and MCP all. For `fixed` Ward warns that the advisory still covers the version.
+A statement for another version of the same package does not match. When several statements cover
+the same vulnerability and PURL, in one file or in several VEX files, the newest one decides, so a
+later `affected` reopens a finding. The time is the statement's `timestamp`, or that of its document
 (CycloneDX: `analysis.lastUpdated`, `analysis.firstIssued`, then `metadata.timestamp`). If the times
-are equal, missing or unreadable, `affected` and `under_investigation` win over `not_affected`, and
-Ward prints a warning. A statement on a PURL without a version can reopen a finding in every
-version, but never suppresses one. The order of the `--vex` arguments does not matter. An `--output`
-file must not be one of the `--vex` files: Ward exits with code 2 before scanning, because writing
-the result would destroy your triage decisions. A distribution advisory such as a DSA or USN can
-cover several CVEs. A `not_affected` statement on one of them does not suppress the finding: it is
-suppressed when statements cover all its CVEs, or name the advisory itself. Statements from several
-`--vex` files count together. Ward warns which CVEs are not covered. Only those decide whether the
-finding counts as exploited, so `--fail-on kev` passes when the exploited CVE is covered and the
-others are not exploited. Severity and scores stay those of the whole advisory.
+are equal, missing or unreadable, `affected` and `under_investigation` win over `not_affected` and
+give the finding its status, and Ward prints a warning. A statement on a PURL without a version can
+reopen a finding in every version, but never suppresses one. The order of the `--vex` arguments does
+not matter. An `--output` file must not be one of the applied VEX files: Ward exits with code 2
+before scanning, because writing the result would destroy your triage decisions. A distribution
+advisory such as a DSA or USN can cover several CVEs. A `not_affected` statement on one of them
+triages that CVE only: the finding stays open until statements cover all its CVEs, or name the
+advisory itself. Statements from several VEX files count together. Ward warns which CVEs are not
+covered. Only those decide whether the finding counts as exploited, so `--fail-on kev` passes when
+the exploited CVE is covered and the others are not exploited. Severity and scores stay those of the
+whole advisory.
+
+**Project decisions.** `ward scan` applies an OpenVEX file named `ward.openvex.json` in the scanned
+directory itself (the `TARGET` or `--dir` you give) without `--vex`. It says `ward: applied … from
+the scan root` on stderr, also with `--quiet`. A file with that name in a subfolder, in a project of
+a monorepo or inside an image is not applied. A file that cannot be read as VEX ends the scan with
+exit code 2. The file can rule out findings and so change the exit code, and everybody who can
+change the repository, or open a pull request that you scan, can change it. Review changes to it
+like code. `--no-vex` switches it off; files given with `--vex` still apply. To gate a pull request
+with the decisions of its base branch, name the file of a separate checkout, or leave out `--vex`
+when the base branch has none:
+
+```sh
+ward scan ./current --no-vex --vex ./base/ward.openvex.json
+```
 
 **Signing.** `--sign-key` signs `cyclonedx` and `vex` output with an Ed25519 key,
 using a JSF `signature` object over the RFC 8785 canonical form of the document. OpenVEX and CSAF

@@ -1,10 +1,12 @@
 //! Canonical scan, SBOM, and KEV data models.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+
+use crate::sbom::purl::LOOKED_UP_IN_PART;
 
 /// Supported CLI output formats.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -244,8 +246,36 @@ pub struct Component {
     pub skipped_reason: Option<String>,
 }
 
+impl Component {
+    /// Whether the component was looked up, but its advisories may be incomplete.
+    pub(crate) fn is_looked_up_in_part(&self) -> bool {
+        let reason = self.skipped_reason.as_deref();
+        reason.is_some_and(|reason| reason.starts_with(LOOKED_UP_IN_PART))
+    }
+}
+
 fn default_library_type() -> String {
     "library".to_string()
+}
+
+/// What an applied VEX statement says besides its status.
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct Triage {
+    /// Justification code as given: an OpenVEX or CycloneDX value, or other text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub justification: Option<String>,
+    /// Why or how the product is affected or not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub impact_statement: Option<String>,
+    /// What users of the product should do.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_statement: Option<String>,
+    /// Other notes on the status.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<String>,
+    /// When the statement was made, if it says so in a readable way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decided_at: Option<Timestamp>,
 }
 
 /// Exploitation status of one CVE of an advisory that covers several.
@@ -271,6 +301,21 @@ pub struct CveStatus {
     /// CISA KEV known ransomware campaign use indicator.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kev_ransomware: Option<String>,
+    /// VEX status of this CVE, from an applied VEX statement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vex_status: Option<String>,
+    /// Details of that VEX statement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub triage: Option<Triage>,
+}
+
+/// Severity rating that a distributor states for its advisory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DistributorRating {
+    /// Distribution whose advisory it is, e.g. `AlmaLinux`.
+    pub distributor: String,
+    /// The word it uses, e.g. `Important`.
+    pub rating: String,
 }
 
 /// A matched vulnerability for a component, enriched with CISA KEV status.
@@ -296,6 +341,10 @@ pub struct VulnMatch {
     /// Normalized severity label (e.g., `"CRITICAL"`, `"HIGH"`).
     #[serde(default)]
     pub severity: Option<String>,
+    /// Set when [`Self::severity`] is only the word the distributor uses for the advisory, because the
+    /// advisory has no score.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub distributor_rating: Option<DistributorRating>,
     /// CVSS v3 base score, if available.
     #[serde(default)]
     pub cvss_v3: Option<f64>,
@@ -341,6 +390,10 @@ pub struct VulnMatch {
     /// Empty for a single CVE, whose status is that of the match.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cves: Vec<CveStatus>,
+    /// Number of CVEs the advisory covers when this entry stands for only one of them. Severity and
+    /// scores are those of the whole advisory then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub advisory_cves: Option<usize>,
     /// Whether the package itself is reported as malicious (OSV `MAL-*` advisories).
     /// Read it with [`VulnMatch::is_malicious`], which also covers older reports.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -348,9 +401,13 @@ pub struct VulnMatch {
     /// Triage status (defaults to `"open"`).
     #[serde(default = "default_status")]
     pub status: String,
-    /// Optional VEX status.
+    /// Status an applied VEX statement gives, such as `affected` or `not_affected`. When an
+    /// advisory covers several CVEs with different statuses, only [`Self::cves`] has them.
     #[serde(default)]
     pub vex_status: Option<String>,
+    /// Details of the VEX statement behind [`Self::vex_status`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub triage: Option<Triage>,
     /// Short advisory summary.
     #[serde(default)]
     pub summary: Option<String>,
@@ -373,6 +430,56 @@ impl VulnMatch {
         self.kev_due_date = reported.kev_due_date;
         self.kev_added_at = reported.kev_added_at;
         self.kev_ransomware = reported.kev_ransomware;
+    }
+
+    /// This finding once for each of `ids`, CVEs of an advisory that covers `covered` of them.
+    /// Severity and scores stay those of the whole advisory. The entries do not name its other CVEs,
+    /// of which there may be hundreds; [`Self::advisory_cves`] says how many the advisory has.
+    pub(crate) fn for_each_cve<'a>(
+        &'a self,
+        ids: impl IntoIterator<Item = &'a str>,
+        covered: usize,
+    ) -> impl Iterator<Item = Self> {
+        let statuses: HashMap<String, &CveStatus> = self
+            .cves
+            .iter()
+            .map(|c| (c.cve_id.to_ascii_uppercase(), c))
+            .collect();
+        // A flag of an enricher that does not say which CVE it is about stays.
+        let euvd_explained = self.cves.iter().any(|c| c.in_euvd_kev);
+        let mut common = self.clone();
+        // Aliases of the advisory name the other CVEs too, which are other vulnerabilities.
+        common.aliases.clear();
+        common.upstream.clear();
+        common.cves.clear();
+        common.euvd_id = None;
+        common.advisory_cves = Some(covered);
+        ids.into_iter().map(move |cve| {
+            let mut one = common.clone();
+            one.cve_id = Some(cve.to_string());
+            let reported = self.cve_id.as_deref();
+            if reported.is_some_and(|id| id.eq_ignore_ascii_case(cve)) {
+                one.euvd_id.clone_from(&self.euvd_id);
+            }
+            if let Some(status) = statuses.get(&cve.to_ascii_uppercase()) {
+                one.in_kev = status.in_kev;
+                one.kev_due_date = status.kev_due_date;
+                one.kev_added_at = status.kev_added_at;
+                one.kev_ransomware.clone_from(&status.kev_ransomware);
+                if euvd_explained {
+                    one.in_euvd_kev = status.in_euvd_kev;
+                }
+                if status.vex_status.is_some() {
+                    one.vex_status.clone_from(&status.vex_status);
+                    one.triage.clone_from(&status.triage);
+                }
+                if status.euvd_id.is_some() {
+                    one.euvd_id.clone_from(&status.euvd_id);
+                }
+            }
+            one.aliases.extend(one.euvd_id.clone());
+            one
+        })
     }
 
     /// Return `true` when this vulnerability is flagged as actively exploited
@@ -537,10 +644,14 @@ pub struct SbomDocument {
     /// Inputs that could not be read: the component list may be incomplete.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unread_inputs: Vec<UnreadInput>,
-    /// RPM databases and manifests of an image, whose packages were not checked. Unlike
-    /// `unread_inputs` they do not make a scan incomplete, but it must not be called clean.
+    /// Lists of the RPM packages of an image that Ward does not read, so that the packages were not
+    /// checked. Older versions name every RPM database here. Unlike `unread_inputs` they do not make a scan incomplete, but it must not be called clean.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unread_rpm_databases: Vec<String>,
+    /// Whether Ward found the components itself, in lockfiles, images or directories, rather than in
+    /// an SBOM file.
+    #[serde(skip)]
+    pub scanned_by_ward: bool,
     /// Notes on what the SBOM does not cover. A scan moves them to [`ScanResult::warnings`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
@@ -582,6 +693,7 @@ impl Default for SbomDocument {
             sources: std::collections::BTreeMap::new(),
             unread_inputs: Vec::new(),
             unread_rpm_databases: Vec::new(),
+            scanned_by_ward: false,
             warnings: Vec::new(),
             raw: serde_json::Map::new(),
         }
@@ -599,6 +711,37 @@ pub struct KevCatalogStatus {
     pub outdated: bool,
 }
 
+/// Which RPM packages `results` did not check, or not completely: those of an image with an unread
+/// list, and packages whose advisories are not or not all in OSV.
+pub(crate) fn unchecked_rpm<'a>(
+    results: impl IntoIterator<Item = &'a ScanResult>,
+) -> Option<String> {
+    let (mut unread, mut skipped, mut partly) = (false, 0, 0);
+    for result in results {
+        unread |= !result.sbom.unread_rpm_databases.is_empty();
+        for component in &result.skipped_components {
+            let purl = component.purl.as_deref().unwrap_or_default();
+            if component.is_looked_up_in_part() {
+                partly += 1;
+            } else if purl.starts_with("pkg:rpm/") {
+                skipped += 1;
+            }
+        }
+    }
+    let mut gaps = Vec::new();
+    if unread {
+        gaps.push("the RPM packages of the image were not checked".to_string());
+    } else if skipped > 0 {
+        gaps.push(format!("{skipped} RPM package(s) were not checked"));
+    }
+    if partly > 0 {
+        gaps.push(format!(
+            "advisories for {partly} RPM package(s) may be missing"
+        ));
+    }
+    (!gaps.is_empty()).then(|| gaps.join(" and "))
+}
+
 /// Complete output of a scan run.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ScanResult {
@@ -608,10 +751,15 @@ pub struct ScanResult {
     pub scanned_at: Timestamp,
     /// Normalized SBOM document.
     pub sbom: SbomDocument,
-    /// Vulnerability matches across all components.
+    /// Open vulnerability matches across all components.
     #[serde(default)]
     pub matches: Vec<VulnMatch>,
-    /// Dependencies that could not be looked up, for the cause in `skipped_reason`. Packages of
+    /// Matches an applied VEX statement rules out, one for each CVE. They are no open findings:
+    /// `--fail-on` and the counts do not consider them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub triaged: Vec<VulnMatch>,
+    /// Dependencies that could not be looked up, or only in part, for the cause in `skipped_reason`.
+    /// Those looked up in part may have matches. Packages of
     /// the scanned project itself have no PURL either and are only in `sbom`.
     #[serde(default)]
     pub skipped_components: Vec<Component>,
@@ -637,7 +785,18 @@ impl ScanResult {
     pub fn has_unverified(&self) -> bool {
         !self.unverified_components.is_empty() || !self.sbom.unread_inputs.is_empty()
     }
-    /// Return all matches flagged as actively exploited (CISA KEV or ENISA EUVD).
+
+    /// Which RPM packages were not checked, or `None`. A scan with some must not be called clean.
+    pub fn unchecked_rpm(&self) -> Option<String> {
+        unchecked_rpm([self])
+    }
+
+    /// The open matches and those that a VEX statement rules out.
+    pub fn all_findings(&self) -> impl Iterator<Item = &VulnMatch> {
+        self.matches.iter().chain(&self.triaged)
+    }
+
+    /// Return all open matches flagged as actively exploited (CISA KEV or ENISA EUVD).
     pub fn kev_hits(&self) -> Vec<&VulnMatch> {
         self.matches.iter().filter(|m| m.is_exploited()).collect()
     }
@@ -717,6 +876,7 @@ mod kev_overdue_tests {
             scanned_at: Timestamp::now(),
             sbom: SbomDocument::default(),
             matches: vec![m],
+            triaged: vec![],
             skipped_components: vec![],
             unverified_components: vec![],
             warnings: vec![],

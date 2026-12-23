@@ -1,38 +1,122 @@
 //! Composable scan pipeline orchestrating SBOM, advisory, threat-intel, and enricher stages.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use jiff::Timestamp;
 
 use crate::error::Result;
 use crate::matcher;
-use crate::models::{Component, ScanResult};
-use crate::providers::{AdvisoryProvider, MatchEnricher, SbomProvider, ThreatIntelProvider};
+use crate::models::{Component, SbomDocument, ScanResult};
+use crate::providers::{
+    AdvisoryBatchResult, AdvisoryProvider, MatchEnricher, SbomProvider, ThreatIntelProvider,
+};
 use crate::sbom::native::coverage::list_files;
 use crate::sbom::native::util::is_own_package;
+use crate::sbom::purl::{LOOKED_UP_IN_PART, rpm_plan, source_epochs, with_source_epoch};
 
-/// Extract deduplicated valid PURLs and skipped components from an SBOM component slice.
-/// Workspace members and other packages of the scanned project itself are in neither list.
-pub fn partition_components(components: &[Component]) -> (Vec<String>, Vec<Component>) {
-    let skipped = components
-        .iter()
-        .filter(|c| c.purl.is_none() && !is_own_package(c))
-        .cloned()
-        .collect();
-    let valid_purls = components
-        .iter()
-        .filter_map(|c| c.purl.clone())
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
-    (valid_purls, skipped)
+/// Epochs of the source packages of an SBOM. A PURL gives the version of a source package without it.
+fn epochs_of(document: &SbomDocument) -> HashMap<String, u32> {
+    source_epochs(document.components.iter().filter_map(|c| c.purl.as_deref()))
 }
 
-/// Warning that names `skipped` components by cause, or `None` when there are none.
-fn skipped_warning(skipped: &[Component]) -> Option<String> {
+/// PURLs of `component` to query, and why its advisories may be missing.
+fn lookup_plan(
+    component: &Component,
+    scanned_by_ward: bool,
+    epochs: &HashMap<String, u32>,
+) -> (Vec<String>, Option<String>) {
+    let Some(purl) = &component.purl else {
+        return (Vec::new(), None);
+    };
+    let vendor = component.supplier.as_ref().map(|s| s.name.as_str());
+    let completed = with_source_epoch(purl, epochs);
+    match rpm_plan(completed.as_ref().unwrap_or(purl), vendor, scanned_by_ward) {
+        Some(plan) => (plan.purls, plan.gap),
+        None => (vec![purl.clone()], None),
+    }
+}
+
+/// Deduplicated PURLs to look up for the components of an SBOM, and the components that cannot be
+/// looked up or only in part. Those are RPM packages whose advisories are not all in OSV.
+/// Workspace members and other packages of the scanned project itself are in neither list.
+pub fn partition_components(document: &SbomDocument) -> (Vec<String>, Vec<Component>) {
+    let mut skipped = Vec::new();
+    let mut valid_purls = BTreeSet::new();
+    let epochs = epochs_of(document);
+    for component in &document.components {
+        if component.purl.is_none() {
+            if !is_own_package(component) {
+                skipped.push(component.clone());
+            }
+            continue;
+        }
+        let (purls, gap) = lookup_plan(component, document.scanned_by_ward, &epochs);
+        valid_purls.extend(purls);
+        if gap.is_some() {
+            skipped.push(Component {
+                skipped_reason: gap,
+                ..component.clone()
+            });
+        }
+    }
+    (valid_purls.into_iter().collect(), skipped)
+}
+
+/// Give a component that was looked up by other PURLs than its own the answers for all of them.
+fn collect_answers(document: &SbomDocument, batch: &mut AdvisoryBatchResult) {
+    let mut unverified: HashSet<String> = batch.unverified_purls.iter().cloned().collect();
+    let mut done: HashSet<&str> = HashSet::new();
+    let epochs = epochs_of(document);
+    for component in &document.components {
+        let Some(own) = component.purl.as_ref().filter(|purl| done.insert(purl)) else {
+            continue;
+        };
+        let (purls, _) = lookup_plan(component, document.scanned_by_ward, &epochs);
+        for purl in purls.iter().filter(|purl| *purl != own) {
+            if let Some(found) = batch
+                .advisories
+                .get(purl)
+                .filter(|f| !f.is_empty())
+                .cloned()
+            {
+                batch
+                    .advisories
+                    .entry(own.clone())
+                    .or_default()
+                    .extend(found);
+            }
+            if unverified.contains(purl) && unverified.insert(own.clone()) {
+                batch.unverified_purls.push(own.clone());
+            }
+        }
+    }
+}
+
+/// Warnings that name `skipped` components by cause: those that were not looked up, and those that
+/// were in part.
+fn skipped_warnings(skipped: &[Component]) -> Vec<String> {
+    let (partly, not): (Vec<_>, Vec<_>) = skipped.iter().partition(|c| c.is_looked_up_in_part());
+    [
+        (not, "could not be looked up for vulnerabilities"),
+        (
+            partly,
+            "were looked up, but some of their advisories may be missing",
+        ),
+    ]
+    .into_iter()
+    .filter(|(components, _)| !components.is_empty())
+    .map(|(components, what)| {
+        let causes = causes(&components);
+        format!("{} component(s) {what}. {causes}.", components.len())
+    })
+    .collect()
+}
+
+fn causes(skipped: &[&Component]) -> String {
     let mut causes: BTreeMap<&str, Vec<String>> = BTreeMap::new();
     for comp in skipped {
         let reason = comp.skipped_reason.as_deref().unwrap_or("no PURL");
+        let reason = reason.strip_prefix(LOOKED_UP_IN_PART).unwrap_or(reason);
         // Reasons may quote a detail of the one component: "version not pinned (`>=2.0`)".
         let cause = reason.split(" (").next().unwrap_or(reason);
         let cause = cause.split(" `").next().unwrap_or(cause);
@@ -46,13 +130,7 @@ fn skipped_warning(skipped: &[Component]) -> Option<String> {
         .into_iter()
         .map(|(cause, names)| format!("{cause}: {}", list_files(&names)))
         .collect();
-    (!causes.is_empty()).then(|| {
-        format!(
-            "{} component(s) could not be looked up for vulnerabilities. {}.",
-            skipped.len(),
-            causes.join("; ")
-        )
-    })
+    causes.join("; ")
 }
 
 /// Composable dependency vulnerability scanning pipeline.
@@ -87,14 +165,15 @@ impl<'a> ScanPipeline<'a> {
     /// Execute the configured pipeline against `target` and return a normalized [`ScanResult`].
     pub fn execute(&self, target: &str) -> Result<ScanResult> {
         let mut document = self.sbom.load_sbom(target)?;
-        let (valid_purls, skipped_components) = partition_components(&document.components);
+        let (valid_purls, skipped_components) = partition_components(&document);
 
         let mut warnings = std::mem::take(&mut document.warnings);
-        warnings.extend(skipped_warning(&skipped_components));
+        warnings.extend(skipped_warnings(&skipped_components));
 
         let kev = self.threat_intel.load_kev()?;
         warnings.extend(kev.warnings);
-        let batch = self.advisories.query_purls(&valid_purls)?;
+        let mut batch = self.advisories.query_purls(&valid_purls)?;
+        collect_answers(&document, &mut batch);
         warnings.extend(batch.warnings);
 
         let unverified_purls: HashSet<&str> =
@@ -123,6 +202,7 @@ impl<'a> ScanPipeline<'a> {
             scanned_at: Timestamp::now(),
             sbom: document,
             matches,
+            triaged: Vec::new(),
             skipped_components,
             unverified_components,
             warnings,
@@ -143,7 +223,7 @@ mod tests {
         }
         let scanner = NativeSbomScanner::with_default_parsers();
         let document = scanner.scan_path(dir.path()).expect("scan");
-        let (_, skipped) = partition_components(&document.components);
+        let (_, skipped) = partition_components(&document);
         (document.components.len(), skipped)
     }
 
@@ -173,7 +253,7 @@ mod tests {
         ]);
         assert_eq!(components, 5);
         assert!(skipped.is_empty(), "{skipped:?}");
-        assert_eq!(skipped_warning(&skipped), None);
+        assert!(skipped_warnings(&skipped).is_empty());
     }
 
     #[test]
@@ -197,14 +277,101 @@ mod tests {
             ),
         ]);
         assert_eq!(
-            skipped_warning(&skipped).as_deref(),
-            Some(
+            skipped_warnings(&skipped),
+            [
                 "9 component(s) could not be looked up for vulnerabilities. \
                  installed from Git, not from crates.io: fork@2.0.0; \
                  installed from a path or URL, not from PyPI: x; \
                  local archive, not an npm registry release: packed@1.0.0; \
                  version not pinned: a, b, c, d, e and 1 more."
-            )
+            ]
+        );
+    }
+
+    #[test]
+    fn the_epoch_of_a_source_package_is_taken_from_another_package_of_the_sbom() {
+        let errno = "pkg:rpm/rocky/perl-Errno@1.30-484.el9_8?distro=rocky-9.8&upstream=perl-5.32.1-484.el9_8.src.rpm";
+        let libs = "pkg:rpm/rocky/perl-libs@5.32.1-484.el9_8?distro=rocky-9.8&epoch=4&upstream=perl-5.32.1-484.el9_8.src.rpm";
+        let asked = "pkg:rpm/rocky/perl-Errno@1.30-484.el9_8?distro=rocky-9.8&upstream=perl%404%3A5.32.1-484.el9_8";
+        let document = |purls: &[&str]| SbomDocument {
+            components: purls
+                .iter()
+                .map(|purl| {
+                    serde_json::from_value(serde_json::json!({"name": "x", "purl": purl}))
+                        .expect("component")
+                })
+                .collect(),
+            ..SbomDocument::default()
+        };
+        let both = document(&[errno, libs]);
+        assert_eq!(partition_components(&both).0, [asked, libs]);
+        assert_eq!(partition_components(&document(&[errno])).0, [errno]);
+
+        // The answer is still that of the package as the SBOM names it.
+        let found = vec![serde_json::json!({"id": "RLSA-1"})];
+        let mut batch = AdvisoryBatchResult {
+            advisories: [(asked.to_string(), found.clone())].into(),
+            unverified_purls: vec![asked.to_string()],
+            warnings: Vec::new(),
+        };
+        collect_answers(&both, &mut batch);
+        assert_eq!(batch.advisories.get(errno), Some(&found));
+        assert!(batch.unverified_purls.contains(&errno.to_string()));
+    }
+
+    #[test]
+    fn rpm_packages_of_an_sbom_file_keep_their_answers_and_the_note_that_some_may_be_missing() {
+        struct File(SbomDocument);
+        impl SbomProvider for File {
+            fn load_sbom(&self, _: &str) -> Result<SbomDocument> {
+                Ok(self.0.clone())
+            }
+        }
+        struct Osv;
+        impl AdvisoryProvider for Osv {
+            fn query_purls(&self, purls: &[String]) -> Result<AdvisoryBatchResult> {
+                let bare = "pkg:rpm/redhat/glibc@2.28-225.el8".to_string();
+                assert!(purls.contains(&bare), "{purls:?}");
+                let advisory = serde_json::json!({
+                    "id": "RHSA-2023:5455", "upstream": ["CVE-2023-4911"],
+                });
+                Ok(AdvisoryBatchResult {
+                    advisories: [(bare.clone(), vec![advisory])].into(),
+                    unverified_purls: vec![bare],
+                    warnings: Vec::new(),
+                })
+            }
+        }
+        struct Kev;
+        impl ThreatIntelProvider for Kev {
+            fn load_kev_index(
+                &self,
+            ) -> Result<std::collections::HashMap<String, crate::models::KevEntry>> {
+                Ok(Default::default())
+            }
+        }
+        let purl = "pkg:rpm/redhat/glibc@2.28-225.el8?arch=x86_64&distro=rhel-8.8";
+        let component = serde_json::from_value(serde_json::json!({
+            "name": "glibc", "version": "2.28-225.el8", "purl": purl,
+        }))
+        .expect("component");
+        let file = File(SbomDocument {
+            components: vec![component],
+            ..SbomDocument::default()
+        });
+        let result = ScanPipeline::new(&file, &Osv, &Kev)
+            .execute("x")
+            .expect("scan");
+        assert_eq!(result.matches.len(), 1);
+        assert_eq!(result.matches[0].purl, purl);
+        assert_eq!(result.unverified_components.len(), 1);
+        assert_eq!(result.skipped_components.len(), 1);
+        assert!(result.warnings[0].starts_with(
+            "1 component(s) were looked up, but some of their advisories may be missing. OSV files"
+        ));
+        assert_eq!(
+            result.unchecked_rpm().as_deref(),
+            Some("advisories for 1 RPM package(s) may be missing")
         );
     }
 }

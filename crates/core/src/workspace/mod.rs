@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::models::{
     Completeness, Component, FailOn, SbomDocument, SbomMetadata, SbomTool, ScanResult, UnreadInput,
+    VulnMatch,
 };
 use crate::sbom::native::util::push_unique;
 use crate::sbom::native::{detect_root_project_metadata, mark_roots_incomplete};
@@ -120,11 +121,9 @@ impl WorkspaceScanResult {
             .collect()
     }
 
-    /// Return `true` if an image in any project has RPM packages that were not checked.
-    pub fn has_unread_rpm(&self) -> bool {
-        self.projects
-            .iter()
-            .any(|p| !p.result.sbom.unread_rpm_databases.is_empty())
+    /// Which RPM packages of any project were not checked, or `None`.
+    pub fn unchecked_rpm(&self) -> Option<String> {
+        crate::models::unchecked_rpm(self.projects.iter().map(|p| &p.result))
     }
 
     /// Return `true` if the KEV catalog was too old to rely on for any project.
@@ -134,6 +133,11 @@ impl WorkspaceScanResult {
     /// Return `true` if any project in the workspace meets the `--fail-on` threshold.
     pub fn fails(&self, threshold: FailOn) -> bool {
         self.projects.iter().any(|p| p.result.fails(threshold))
+    }
+
+    /// The open matches of every project and those that a VEX statement rules out.
+    pub fn all_findings(&self) -> impl Iterator<Item = &VulnMatch> {
+        self.projects.iter().flat_map(|p| p.result.all_findings())
     }
 
     /// Count total CRITICAL vulnerability matches across all projects.
@@ -280,6 +284,7 @@ mod tests {
                 scanned_at: Timestamp::UNIX_EPOCH,
                 sbom,
                 matches: Vec::new(),
+                triaged: Vec::new(),
                 skipped_components: Vec::new(),
                 unverified_components: Vec::new(),
                 warnings: Vec::new(),

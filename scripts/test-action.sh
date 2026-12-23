@@ -30,3 +30,12 @@ grep -q '^removed-findings=0$' "$GITHUB_OUTPUT"
 status=0
 INPUT_BASELINE="$tmp/missing.json" sh scripts/action-entrypoint.sh || status=$?
 test "$status" = 2
+# A VEX file at the root of the scanned directory is applied unless `no-vex` is set.
+unset INPUT_BASELINE
+export INPUT_TARGET="$tmp/source" INPUT_OUTPUT="$tmp/vex.json"
+mkdir "$INPUT_TARGET"
+printf '%s' '{"@context":"https://openvex.dev/ns/v0.2.0","statements":[]}' > "$INPUT_TARGET/ward.openvex.json"
+sh scripts/action-entrypoint.sh 2> "$tmp/log"
+grep -q '^ward: applied .*ward.openvex.json from the scan root' "$tmp/log"
+INPUT_NO_VEX=true sh scripts/action-entrypoint.sh 2> "$tmp/log"
+if grep -q 'ward: applied' "$tmp/log"; then exit 1; fi

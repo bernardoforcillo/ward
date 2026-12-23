@@ -4,6 +4,7 @@ pub mod csaf;
 pub mod markdown;
 pub mod openvex;
 pub mod sarif;
+pub(crate) mod triage;
 pub mod vex;
 
 use std::fs;
@@ -18,6 +19,7 @@ pub use csaf::{render_csaf, render_workspace_csaf};
 pub use markdown::{render_markdown, render_workspace_markdown};
 pub use openvex::{render_openvex, render_workspace_openvex};
 pub use sarif::{render_sarif, render_workspace_sarif};
+pub use triage::{TriagedRow, cves_with_status, open_vex_status, triaged_rows, vex_summary};
 pub use vex::{render_vex, render_workspace_vex};
 
 /// CRA Article 14 readiness notice included in human-facing reports.
@@ -25,8 +27,8 @@ pub const DISCLAIMER: &str = "\
 CRA Art. 14 notice: Exploited (KEV/EUVD) matches are triage candidates, not legal awareness — \
 notification deadlines begin only after human assessment.";
 
-/// Whether `fmt` can only be written when there is a finding: the OpenVEX and CSAF schemas
-/// require at least one statement, so a scan without findings has no valid document.
+/// Whether `fmt` can only be written when there is a finding, open or triaged: the OpenVEX and CSAF
+/// schemas require at least one statement, so a scan without findings has no valid document.
 pub fn requires_findings(fmt: OutputFormat) -> bool {
     matches!(fmt, OutputFormat::Openvex | OutputFormat::CsafVex)
 }
@@ -51,6 +53,16 @@ pub fn fixed_in(m: &VulnMatch) -> String {
     }
 }
 
+/// Severity of a finding, with the distributor's own word when that is all it is based on. `None`
+/// when no severity is known.
+pub fn severity_text(m: &VulnMatch) -> Option<String> {
+    let severity = m.severity.clone()?;
+    Some(match &m.distributor_rating {
+        Some(stated) => format!("{severity} ({}: {})", stated.distributor, stated.rating),
+        None => severity,
+    })
+}
+
 /// Infer an [`OutputFormat`] from an output file's extension.
 ///
 /// The recognized suffixes are listed in [`OutputFormat::SUFFIXES`].
@@ -69,7 +81,7 @@ pub fn infer_format_from_path(path: &Path) -> Option<OutputFormat> {
 ///
 /// Fails for a scan without findings when the format [`requires_findings`].
 pub fn format_payload(result: &ScanResult, fmt: OutputFormat) -> Result<String> {
-    check_findings(fmt, result.matches.len())?;
+    check_findings(fmt, result.all_findings().count())?;
     let text = match fmt {
         OutputFormat::Table => String::new(),
         OutputFormat::Json => serde_json::to_string_pretty(result)?,
@@ -103,10 +115,7 @@ pub fn write_output(result: &ScanResult, fmt: OutputFormat, path: &Path) -> Resu
 ///
 /// Fails for a scan without findings when the format [`requires_findings`].
 pub fn format_workspace_payload(result: &WorkspaceScanResult, fmt: OutputFormat) -> Result<String> {
-    check_findings(
-        fmt,
-        result.projects.iter().map(|p| p.result.matches.len()).sum(),
-    )?;
+    check_findings(fmt, result.all_findings().count())?;
     let text = match fmt {
         OutputFormat::Table => String::new(),
         OutputFormat::Json => serde_json::to_string_pretty(result)?,

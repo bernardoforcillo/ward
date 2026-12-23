@@ -12,6 +12,7 @@ use uuid::Uuid;
 
 use crate::models::{SbomDocument, ScanResult, VulnMatch};
 use crate::report::openvex::{VexState, vex_state};
+use crate::report::triage::{NO_REASON, action_text, openvex_reason, statements, status_notes};
 use crate::workspace::WorkspaceScanResult;
 
 fn is_cve(id: &str) -> bool {
@@ -44,6 +45,30 @@ struct Group {
     ids: Vec<(String, String)>,
     summary: Option<String>,
     kev: bool,
+    /// Notes of VEX statements, which name their product.
+    notes: Vec<String>,
+    /// Products by justification label and date.
+    flags: BTreeMap<(&'static str, Option<Timestamp>), Vec<String>>,
+    /// Products by impact text and date.
+    threats: BTreeMap<(String, Option<Timestamp>), Vec<String>>,
+    /// Products by category, text and date.
+    remediations: BTreeMap<(&'static str, String, Option<Timestamp>), Vec<String>>,
+}
+
+fn add_product(list: &mut Vec<String>, product: &str) {
+    if !list.iter().any(|known| known == product) {
+        list.push(product.to_string());
+    }
+}
+
+/// An entry about `products`, with the date of the decision if it is known.
+fn dated(mut entry: Value, date: Option<Timestamp>, mut products: Vec<String>) -> Value {
+    products.sort();
+    entry["product_ids"] = json!(products);
+    if let Some(date) = date {
+        entry["date"] = json!(date.to_string());
+    }
+    entry
 }
 
 /// `VexState` is not `Ord`; this wrapper gives the statuses a stable output order.
@@ -68,7 +93,8 @@ fn add_id(group: &mut Group, system: &str, text: &str) {
     }
 }
 
-fn build(sbom: &SbomDocument, matches: &[VulnMatch]) -> Value {
+fn build<'a>(sbom: &SbomDocument, findings: impl Iterator<Item = &'a VulnMatch>) -> Value {
+    let matches = statements(findings);
     // Stable product ids, one per distinct PURL.
     let mut purls: Vec<&str> = matches.iter().map(|m| m.purl.as_str()).collect();
     purls.sort_unstable();
@@ -99,7 +125,7 @@ fn build(sbom: &SbomDocument, matches: &[VulnMatch]) -> Value {
         .collect();
 
     let mut groups: BTreeMap<String, Group> = BTreeMap::new();
-    for m in matches {
+    for m in &matches {
         let id = primary_id(m);
         let g = groups.entry(id).or_default();
         if let Some(osv) = &m.osv_id {
@@ -112,10 +138,39 @@ fn build(sbom: &SbomDocument, matches: &[VulnMatch]) -> Value {
             g.summary.clone_from(&m.summary);
         }
         g.kev |= m.in_kev;
-        let list = g.products.entry(VexStateKey::of(vex_state(m))).or_default();
+        let state = vex_state(m);
         let pid = product_id(&m.purl);
-        if !list.contains(&pid) {
-            list.push(pid);
+        add_product(g.products.entry(VexStateKey::of(state)).or_default(), &pid);
+
+        let triage = m.triage.clone().unwrap_or_default();
+        let date = triage.decided_at;
+        let (flag, impact) = openvex_reason(&triage);
+        let mut impact = impact;
+        if state == VexState::NotAffected {
+            // The VEX profile requires a flag or an impact statement.
+            if let Some(label) = flag {
+                add_product(g.flags.entry((label, date)).or_default(), &pid);
+            } else if impact.is_none() {
+                impact = Some(NO_REASON.to_string());
+            }
+        }
+        if let Some(text) = impact {
+            add_product(g.threats.entry((text, date)).or_default(), &pid);
+        }
+        if state == VexState::Affected {
+            let category = if triage.action_statement.is_none() && !m.fixed_versions.is_empty() {
+                "vendor_fix"
+            } else {
+                "mitigation"
+            };
+            let key = (category, action_text(m), date);
+            add_product(g.remediations.entry(key).or_default(), &pid);
+        }
+        if let Some(text) = status_notes(&triage, state) {
+            let note = format!("{}: {text}", m.purl);
+            if !g.notes.contains(&note) {
+                g.notes.push(note);
+            }
         }
     }
 
@@ -151,40 +206,46 @@ fn build(sbom: &SbomDocument, matches: &[VulnMatch]) -> Value {
                     "text": "Listed in the CISA Known Exploited Vulnerabilities catalog.",
                 }));
             }
+            for text in &g.notes {
+                notes.push(json!({ "category": "details", "title": "Status", "text": text }));
+            }
             if !notes.is_empty() {
                 v.insert("notes".into(), Value::Array(notes));
             }
 
             let mut status = serde_json::Map::new();
-            let mut threats = Vec::new();
-            let mut remediations = Vec::new();
             for (key, ids) in &g.products {
                 let mut ids = ids.clone();
                 ids.sort();
-                match key.0 {
-                    0 => {
-                        status.insert("known_affected".into(), json!(ids));
-                        remediations.push(json!({
-                            "category": "mitigation",
-                            "details": "Review the advisory and upgrade the component to a version that is not affected.",
-                            "product_ids": ids,
-                        }));
-                    }
-                    1 => {
-                        status.insert("known_not_affected".into(), json!(ids));
-                        threats.push(json!({
-                            "category": "impact",
-                            "details": "Assessed by the maintainer as not affecting this product.",
-                            "product_ids": ids,
-                        }));
-                    }
-                    2 => {
-                        status.insert("fixed".into(), json!(ids));
-                    }
-                    _ => {
-                        status.insert("under_investigation".into(), json!(ids));
-                    }
-                }
+                let name = match key.0 {
+                    0 => "known_affected",
+                    1 => "known_not_affected",
+                    2 => "fixed",
+                    _ => "under_investigation",
+                };
+                status.insert(name.into(), json!(ids));
+            }
+            let flags: Vec<Value> = g
+                .flags
+                .into_iter()
+                .map(|((label, date), ids)| dated(json!({ "label": label }), date, ids))
+                .collect();
+            let threats: Vec<Value> = g
+                .threats
+                .into_iter()
+                .map(|((text, date), ids)| {
+                    dated(json!({ "category": "impact", "details": text }), date, ids)
+                })
+                .collect();
+            let remediations: Vec<Value> = g
+                .remediations
+                .into_iter()
+                .map(|((category, text, date), ids)| {
+                    dated(json!({ "category": category, "details": text }), date, ids)
+                })
+                .collect();
+            if !flags.is_empty() {
+                v.insert("flags".into(), Value::Array(flags));
             }
             v.insert("product_status".into(), Value::Object(status));
             if !remediations.is_empty() {
@@ -268,17 +329,12 @@ fn publisher(sbom: &SbomDocument) -> (String, String, &'static str) {
 
 /// Render a CSAF 2.0 `csaf_vex` document for one scan.
 pub fn render_csaf(result: &ScanResult) -> Value {
-    build(&result.sbom, &result.matches)
+    build(&result.sbom, result.all_findings())
 }
 
 /// Render one CSAF 2.0 `csaf_vex` document for a whole workspace.
 pub fn render_workspace_csaf(result: &WorkspaceScanResult) -> Value {
-    let matches: Vec<VulnMatch> = result
-        .projects
-        .iter()
-        .flat_map(|p| p.result.matches.iter().cloned())
-        .collect();
-    build(&result.merged_sbom(), &matches)
+    build(&result.merged_sbom(), result.all_findings())
 }
 
 #[cfg(test)]
@@ -296,7 +352,7 @@ mod tests {
     fn document_has_required_csaf_vex_structure() {
         let doc = build(
             &SbomDocument::default(),
-            &[
+            [
                 vuln("pkg:cargo/a@1.0.0", Some("CVE-2024-0001"), "GHSA-1", None),
                 vuln(
                     "pkg:cargo/b@1.0.0",
@@ -306,7 +362,8 @@ mod tests {
                 ),
                 vuln("pkg:cargo/a@1.0.0", None, "GHSA-2", Some("exploitable")),
                 vuln("pkg:cargo/c@1.0.0", None, "GHSA-3", Some("not_affected")),
-            ],
+            ]
+            .iter(),
         );
         assert_eq!(doc["document"]["category"], "csaf_vex");
         assert_eq!(doc["document"]["csaf_version"], "2.0");

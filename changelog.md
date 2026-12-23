@@ -22,8 +22,8 @@ All notable changes to this project will be documented here.
 - `-r` includes in requirements files are followed when they stay inside the scanned directory.
 - Container layers compressed with zstd are scanned.
 - Warnings when an archive, OCI layout or multi-platform image holds several images and only one is
-  scanned, when an image contains an RPM database or manifest, when an image contains a lockfile in
-  an unsupported format, and when a lockfile inside a third-party package is skipped.
+  scanned, when an image contains a lockfile in an unsupported format, and when a lockfile inside a
+  third-party package is skipped.
 - `ward review`, the GitHub output `newly-exploited` and MCP report findings that became exploited
   (CISA KEV or ENISA EUVD) since the baseline, also when the finding itself is not new. Each CVE of an
   advisory is compared on its own, and `newly_exploited_cves` names the new ones when the advisory
@@ -31,7 +31,7 @@ All notable changes to this project will be documented here.
 - `ward bundle verify DIR` checks the hashes and signatures of an evidence bundle and reports missing,
   extra and changed files. A file that Ward signed in a bundle without a manifest signature, or signed
   with another key than the manifest, is reported too.
-- The evidence bundle contains the Ward JSON result and copies of the applied `--vex` files. Its
+- The evidence bundle contains the Ward JSON result and copies of the applied VEX files. Its
   manifest names the product, the Git commit and the documents left out. The commit is read
   from the repository files, also without the `git` program, and Ward says when it cannot be read.
 - The table, Markdown, SARIF and CycloneDX VEX output show the fixed version when Ward knows it.
@@ -49,6 +49,27 @@ All notable changes to this project will be documented here.
   reads the fields where the TR maps them, in CycloneDX and SPDX 3. License strings in a file are
   checked as they stand.
 - `ward sbom lint` prints notes for checks that could not be evaluated.
+- RPM packages of container images and root filesystems are read from SQLite, NDB and Berkeley DB
+  databases and from the `container-manifest-2` of distroless Azure Linux images, with license, vendor
+  and dependencies. Advisories are looked up for AlmaLinux, Rocky Linux, Azure Linux, Mageia, openEuler
+  and openSUSE, and in part for Red Hat Enterprise Linux and SUSE Linux Enterprise. Packages of other
+  distributions, such as Fedora, Amazon Linux, Oracle Linux and CentOS, are listed but not checked.
+- An RPM advisory is left out when its own record shows that the installed package is not affected: when
+  an openSUSE or SUSE record lists a fixed version for the binary package that is not newer (Shellshock
+  on openSUSE Tumbleweed), when the title of an AlmaLinux or Rocky Linux advisory names another stream
+  of the module the package comes from, and when only the unknown epoch of the source package makes a
+  fixed package look older. PURLs of module packages have the `rpmmod` qualifier.
+- Findings that a VEX file rules out are kept as triaged findings with status, justification, impact
+  statement, action and time. OpenVEX, CSAF and CycloneDX VEX publish these decisions, and the table,
+  Markdown, JSON (`triaged`), `ward review` and MCP list them apart. The table, Markdown and `ward
+  review` show one row for an advisory when one decision covers all its CVEs. SARIF still leaves these
+  findings out, because GitHub code scanning would show them as open alerts.
+- `affected`, `fixed` and `under_investigation` statements of a VEX file are shown on the open
+  finding, by CVE when they cover only some CVEs of an advisory, and carried into the VEX formats.
+  Ward warns when a statement says `fixed` but the advisory still covers the version.
+- `ward scan` applies a `ward.openvex.json` in the scanned directory itself and says so on `stderr`,
+  also with `--quiet`. A pull request can change this file and so rule out its own findings: `--no-vex`,
+  or `no-vex: true` in the Action, switches it off.
 
 ### Changed
 - `Wrote ...` messages of `--output` are printed on `stderr` instead of `stdout`.
@@ -56,8 +77,17 @@ All notable changes to this project will be documented here.
 - The local cache keeps the last five scans instead of all of them and no longer stores components and matches in separate tables.
 - `ward-core`: `Cache::last_scan` returns a `review::Report` (single target or workspace); new `Cache::save_workspace_scan`.
 - Packages from Debian, Ubuntu and Alpine images carry `distro` and, when it differs, `upstream` (source package) qualifiers in their PURL. A comparison with an older baseline shows these packages as changed once.
-- Table and Markdown reports and `ward report` do not call an image clean when its RPM packages were
-  not checked. The exit code is unchanged. JSON lists the files in `sbom.unread_rpm_databases`.
+- Scans of images with RPM packages can report findings and fail `--fail-on`, also the default `kev`,
+  where they passed before, because these packages were not read.
+- RPM packages without advisories in OSV, or with advisories that may be missing, are named in a warning
+  and in `skipped_components`, and the table, Markdown and `ward report` do not call the scan clean. The
+  exit code is unchanged. This also applies to RPM packages of a scanned SBOM file, which are looked up
+  by release when their PURL names a supported one.
+- An RPM database that cannot be read completely makes the scan exit with code 2, unless
+  `--allow-partial` is passed.
+- AlmaLinux and Rocky Linux advisories without a score get the severity of the rating in their title,
+  for example HIGH for `Important`, so `--fail-on critical` or `high` now considers them. Reports mark
+  it as the rating of the distributor (`distributor_rating` in JSON).
 - JSON findings of advisories that cover several CVEs carry `cves`, with the CISA KEV and EUVD status
   of each.
 - Known malicious packages (OSV `MAL-*`) fail every `--fail-on` threshold except `none`, and are CRITICAL in every output.
@@ -80,10 +110,10 @@ All notable changes to this project will be documented here.
   group are treated the same way.
 - Workspace scans load and refresh the CISA KEV catalog once instead of once per project, and look up each CVE once per enrichment source. License, EUVD and NVD lookups reuse their connections.
 - `ward-core`: `NvdEnricher` and `EpssEnricher` are created with `default()`, `KevIndex::entries` is an `Arc`, `VulnMatch` has the field `score_incomplete`, and `fetch_epss_batch_counted` is replaced by `fetch_epss_batch_reporting`, which returns the CVEs that failed.
-- A scan without findings writes no OpenVEX or CSAF document, and a regular file from an earlier scan at
-  the same `--output` path is removed. A file behind a link stays, and Ward says so. The bundle then has
-  no `vex.csaf.json`.
-- `ward scan` exits with code 2 when an `--output` file is also read with `--vex`. Before, the triage
+- A scan without open or triaged findings writes no OpenVEX or CSAF document, and a regular file from an
+  earlier scan at the same `--output` path is removed. A file behind a link stays, and Ward says so. The
+  bundle then has no `vex.csaf.json`.
+- `ward scan` exits with code 2 when an `--output` file is also an applied VEX file. Before, the triage
   file was overwritten.
 - Markdown tables have a `Fix` column.
 - Unknown author, supplier, product version and dependencies are left out of SBOMs instead of being
@@ -112,11 +142,16 @@ All notable changes to this project will be documented here.
   being left out.
 - `ward-core`: `bundle::write_bundle` takes a `Bundle`; new `bundle::git_head`. `review::Finding` has the
   field `newly_exploited_cves`. `format_payload` and `format_workspace_payload`
-  fail for OpenVEX and CSAF when there are no findings.
+  fail for OpenVEX and CSAF when there are no open or triaged findings.
 - `ward-core`: new `Completeness`, `ParsedLockfile`, `LockfileParser::parse_graph`,
   `compliance::evaluate` and `Outcome`; `SbomDocument` has `root_completeness`,
   `dependency_completeness`, `other_refs` and `file_refs`, `ProfileReport` has `notes`.
   `parse_go_sum` returns the `h1:` value as written and leaves out `/go.mod` lines.
+- OpenVEX, CSAF and CycloneDX VEX contain one statement for each CVE of an advisory that covers several.
+- `ward review` does not list a finding as removed when a VEX statement rules it out.
+- `ward-core`: `ScanResult` has `triaged`, `all_findings` and `unchecked_rpm`; `VulnMatch` has `triage`,
+  `advisory_cves` and `distributor_rating`; `CveStatus` has `triage` and `vex_status`; `Review` has
+  `triaged`; `SbomDocument` has `scanned_by_ward`. `partition_components` takes an `SbomDocument`.
 
 ### Fixed
 - `ward report` after a monorepo scan rendered only the last project, so a VEX made this way missed findings and pointed at another SBOM. It now renders the whole scan. Run `ward scan` again after upgrading: a workspace scan cached by an earlier version still shows one project.
@@ -178,6 +213,8 @@ All notable changes to this project will be documented here.
 - `--enrich nvd`, `euvd` and `epss` use the highest score among the CVEs of an advisory instead of the score of the first one. Findings with a CVE that has no known score carry `score_incomplete` in JSON, and `--fail-on critical|high` warns about them.
 - Table and Markdown reports no longer call a scan clean when the CISA KEV catalog is outdated.
 - `--save-check` prints a warning when the check is not stored because the scan is incomplete, also with `--quiet`.
+- Exported VEX documents never contained a triage decision: `not_affected` findings were missing, and
+  `affected` and `fixed` ones were written as `under_investigation`.
 - OpenVEX and CSAF documents of a scan without findings, also in the evidence bundle, did not match
   their schemas.
 - Links to scoped npm packages were broken.

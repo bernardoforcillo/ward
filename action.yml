@@ -35,6 +35,10 @@ inputs:
     description: "Comma-separated monorepo projects to scan, by name or path (default: all)."
     required: false
     default: ""
+  no-vex:
+    description: "Do not apply the ward.openvex.json at the root of the scanned directory, which a pull request can change."
+    required: false
+    default: "false"
   format:
     description: "Output format: table, json, cyclonedx, spdx, spdx3, vex, openvex, csaf-vex, sarif, or markdown."
     required: false
@@ -121,6 +125,7 @@ runs:
     INPUT_WORKSPACE: ${{ inputs.workspace }}
     INPUT_EXCLUDE: ${{ inputs.exclude }}
     INPUT_PROJECT: ${{ inputs.project }}
+    INPUT_NO_VEX: ${{ inputs.no-vex }}
     INPUT_FORMAT: ${{ inputs.format }}
     INPUT_OUTPUT: ${{ inputs.output }}
     INPUT_FAIL_ON: ${{ inputs.fail-on }}

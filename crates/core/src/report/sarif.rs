@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use serde_json::{Value, json};
 
 use crate::models::{ScanResult, VulnMatch};
-use crate::report::fixed_in;
+use crate::report::{cves_with_status, fixed_in};
 use crate::sanitize;
 use crate::workspace::WorkspaceScanResult;
 
@@ -91,6 +91,10 @@ fn message_text(value: &str) -> String {
         .replace(']', "\\]")
 }
 
+/// One document for `entries`, each with the file it is reported on.
+///
+/// Findings a VEX statement rules out are not among them: GitHub code scanning does not read
+/// `suppressions`, so a suppressed result would become an open alert.
 fn build_sarif_document(entries: &[(String, &VulnMatch)]) -> Value {
     let mut rules_by_id: BTreeMap<String, Value> = BTreeMap::new();
     let mut results: Vec<Value> = Vec::with_capacity(entries.len());
@@ -151,7 +155,7 @@ fn build_sarif_document(entries: &[(String, &VulnMatch)]) -> Value {
         );
 
         let clean_uri = artifact_uri.replace('\\', "/");
-        results.push(json!({
+        let mut result = json!({
             "ruleId": rule_id,
             "level": level,
             "message": { "text": message },
@@ -171,8 +175,19 @@ fn build_sarif_document(entries: &[(String, &VulnMatch)]) -> Value {
                 "in_euvd_kev": m.in_euvd_kev,
                 "in_kev": m.in_kev,
                 "fixed_versions": m.fixed_versions,
+                "vex_status": m.vex_status,
             }
-        }));
+        });
+        if let Some(stated) = &m.distributor_rating {
+            result["properties"]["distributor_rating"] = json!(stated);
+        }
+        let cves: Vec<Value> = cves_with_status(m)
+            .map(|c| json!({ "cve_id": c.cve_id, "vex_status": c.vex_status }))
+            .collect();
+        if !cves.is_empty() {
+            result["properties"]["vex_cves"] = json!(cves);
+        }
+        results.push(result);
     }
 
     let rules: Vec<Value> = rules_by_id.into_values().collect();
@@ -247,6 +262,31 @@ mod tests {
         assert!(message(0).ends_with("(fixed in 1.2.6)"), "{}", message(0));
         assert!(message(1).ends_with("(fix unknown)"), "{}", message(1));
         assert_eq!(results[0]["properties"]["fixed_versions"][0], "1.2.6");
+    }
+
+    #[test]
+    fn a_triaged_finding_is_left_out() {
+        let scan = json!({
+            "target": ".", "scanned_at": "2026-01-01T00:00:00Z", "sbom": {},
+            "matches": [{"purl": "pkg:npm/a@1.2.0", "osv_id": "OSV-1"}],
+            "triaged": [{"purl": "pkg:npm/b@1.2.0", "osv_id": "OSV-2", "in_kev": true,
+                "vex_status": "not_affected", "triage": {"impact_statement": "Not used."}}],
+        });
+        let single: ScanResult = serde_json::from_value(scan.clone()).unwrap();
+        let workspace: WorkspaceScanResult = serde_json::from_value(json!({
+            "root": ".", "scanned_at": "2026-01-01T00:00:00Z", "projects": [
+                {"name": "web", "relative_path": "web", "ecosystems": [], "result": scan}],
+            "summary": {"project_count": 1, "ecosystems": [], "total_components": 0,
+                "total_matches": 1, "total_kev_hits": 0, "total_unverified": 0},
+        }))
+        .unwrap();
+        for doc in [render_sarif(&single), render_workspace_sarif(&workspace)] {
+            let run = &doc["runs"][0];
+            assert_eq!(run["results"].as_array().map(Vec::len), Some(1));
+            assert_eq!(run["results"][0]["ruleId"], "OSV-1");
+            let rules = &run["tool"]["driver"]["rules"];
+            assert_eq!(rules.as_array().map(Vec::len), Some(1));
+        }
     }
 
     #[test]

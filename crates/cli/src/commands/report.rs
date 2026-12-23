@@ -49,13 +49,13 @@ pub fn run(args: ReportArgs, log: LogArgs) -> ExitCode {
 
     let (findings, components, unverified, unread) = match &report {
         Report::Single(scan) => (
-            scan.matches.len(),
+            scan.all_findings().count(),
             scan.sbom.components.len(),
             scan.unverified_components.len(),
             scan.sbom.unread_inputs.len(),
         ),
         Report::Workspace(ws) => (
-            ws.projects.iter().map(|p| p.result.matches.len()).sum(),
+            ws.all_findings().count(),
             ws.summary.total_components,
             ws.summary.total_unverified,
             ws.all_unread_inputs().len(),

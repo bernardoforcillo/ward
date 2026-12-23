@@ -18,6 +18,7 @@ pub mod pipeline;
 pub mod providers;
 pub mod report;
 pub mod review;
+mod rpm_advisory;
 pub mod sanitize;
 pub mod sbom;
 pub mod scope;

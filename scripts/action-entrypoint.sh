@@ -10,6 +10,10 @@ if [ "${INPUT_WORKSPACE:-auto}" = "false" ]; then
   set -- "$@" --no-workspace
 fi
 
+if [ "${INPUT_NO_VEX:-false}" = "true" ]; then
+  set -- "$@" --no-vex
+fi
+
 # Scope: comma-separated lists become repeated flags (items may contain spaces, never commas).
 OLD_IFS="$IFS"
 IFS=','

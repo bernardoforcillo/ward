@@ -22,7 +22,7 @@ pub const OSV_TTL_HOURS: i64 = 12;
 pub const EUVD_TTL_HOURS: i64 = 24;
 
 /// Version of the cached content, stored as SQLite `user_version`.
-const CACHE_VERSION: i64 = 1;
+const CACHE_VERSION: i64 = 2;
 
 /// Local SQLite cache for CISA KEV, OSV advisories, and scan history.
 pub struct Cache {
@@ -66,6 +66,8 @@ impl Cache {
     ///
     /// Version 1: advisories cached before had no `upstream` CVEs and could miss result pages,
     /// and an empty KEV catalog could have replaced a good one.
+    /// Version 2: RPM packages were looked up by PURL, for which OSV has no Rocky Linux advisories
+    /// and those of other distributions only under the source package.
     fn migrate(&self) -> Result<()> {
         let db = |e: rusqlite::Error| WardError::Cache(e.to_string());
         let version: i64 = self
@@ -154,11 +156,15 @@ mod tests {
         let path = dir.path().join("cache.db");
         let purl = "pkg:deb/debian/liblog4j2-java@2.0";
         let good = json!({"vulnerabilities": [{"cveID": "CVE-2021-44228"}]});
-        for (catalog, kept) in [(&good, true), (&json!({"vulnerabilities": null}), false)] {
+        let empty = json!({"vulnerabilities": null});
+        for (version, catalog, kept) in [(0, &good, true), (0, &empty, false), (1, &good, true)] {
             let cache = Cache::open(&path).unwrap();
             cache.save_osv(purl, &[]).unwrap();
             cache.save_kev_catalog(catalog).unwrap();
-            cache.conn.execute_batch("PRAGMA user_version = 0").unwrap();
+            cache
+                .conn
+                .pragma_update(None, "user_version", version)
+                .unwrap();
             drop(cache);
             let cache = Cache::open(&path).unwrap();
             assert!(cache.get_osv(purl).unwrap().is_none());

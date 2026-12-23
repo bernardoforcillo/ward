@@ -2,7 +2,8 @@
 //!
 //! Only `not_affected` (and CycloneDX `false_positive`) statements suppress a finding, and only
 //! when the statement's product identifier equals the finding's PURL. Every suppression is
-//! recorded as a scan warning so the decision stays auditable.
+//! recorded as a scan warning so the decision stays auditable, and the finding moves to
+//! [`ScanResult::triaged`] with what the statement says. Other statuses are noted on the open finding.
 //!
 //! Statements replace earlier ones on the same vulnerability and PURL, in all files together. When
 //! their timestamps give no order, one that leaves the vulnerability open wins.
@@ -10,16 +11,20 @@
 //! A distribution advisory can cover several CVEs. A statement on one of them says nothing about
 //! the others, so such a finding stays until all its CVEs, or the advisory itself, are covered.
 
-use std::collections::HashSet;
+use std::cmp::Reverse;
+use std::collections::{HashMap, HashSet};
 
 use jiff::Timestamp;
 use serde_json::Value;
 
 use crate::error::{Result, WardError};
 use crate::kev::extract_cves;
-use crate::models::{ScanResult, VulnMatch};
+use crate::models::{ScanResult, Triage, VulnMatch};
 use crate::providers::{match_cves, set_euvd_id};
 use crate::workspace::WorkspaceScanResult;
+
+/// Name of the OpenVEX file at the scan root that `ward scan` applies without being told to.
+pub const ROOT_FILE: &str = "ward.openvex.json";
 
 /// What a statement says about a vulnerability.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,9 +43,24 @@ struct Assertion {
     /// PURLs the assertion covers, normalized (qualifiers/subpath stripped).
     purls: Vec<String>,
     status: Status,
+    /// The status as the document names it, if Ward knows it.
+    state: Option<&'static str>,
+    triage: Triage,
+}
+
+impl Assertion {
     /// When the statement was made, if it says so in a readable way.
-    time: Option<Timestamp>,
-    reason: String,
+    fn time(&self) -> Option<Timestamp> {
+        self.triage.decided_at
+    }
+
+    fn reason(&self) -> &str {
+        let given = self.triage.justification.as_deref();
+        given
+            .or(self.triage.impact_statement.as_deref())
+            .or(self.state)
+            .unwrap_or_default()
+    }
 }
 
 /// Parsed VEX input ready to be applied.
@@ -49,48 +69,91 @@ pub struct VexInput {
     assertions: Vec<Assertion>,
 }
 
+type ByPurl<'a> = HashMap<&'a str, Vec<&'a Assertion>>;
+
 /// What the statements say about one vulnerability.
 enum Outcome<'a> {
-    /// Nothing that suppresses it.
-    Open,
-    /// A `not_affected` statement is contradicted by one that may be as recent.
-    Contradicted,
-    /// Not affected, for this reason.
-    NotAffected(&'a str),
+    /// Nothing that suppresses it, but maybe a statement that gives another status.
+    Open(Option<&'a Assertion>),
+    /// A `not_affected` statement is contradicted by one that may be as recent, which gives the status.
+    Contradicted(Option<&'a Assertion>),
+    /// Not affected, according to this statement.
+    NotAffected(&'a Assertion),
+}
+
+/// Whether `a` is known to be newer than `b`.
+fn is_later(a: &Assertion, b: &Assertion) -> bool {
+    matches!((a.time(), b.time()), (Some(a), Some(b)) if a > b)
+}
+
+/// The statement that gives the status of a vulnerability no statement suppresses. Of those that
+/// no other one replaces, the least favourable decides.
+fn current<'a>(statements: &[&'a Assertion]) -> Option<&'a Assertion> {
+    let open = || {
+        statements
+            .iter()
+            .filter(|a| a.status != Status::NotAffected)
+    };
+    let rank = |a: &Assertion| match (a.status, a.state) {
+        (Status::Fixed, _) => 0,
+        (_, Some("under_investigation" | "in_triage")) => 1,
+        (_, None) => 2,
+        _ => 3,
+    };
+    open()
+        .filter(|a| !open().any(|b| is_later(b, a)))
+        .max_by_key(|a| (rank(a), a.time(), Reverse((a.state, &a.triage))))
+        .copied()
 }
 
 /// Judge one vulnerability by the newest of the `statements` about it.
 fn judge<'a>(statements: &[&'a Assertion]) -> Outcome<'a> {
     let with = |status| statements.iter().filter(move |a| a.status == status);
     // Of equally recent statements the reason decides, so that the order of the files does not.
-    let Some(newest) =
-        with(Status::NotAffected).max_by_key(|a| (a.time, std::cmp::Reverse(a.reason.as_str())))
+    let Some(newest) = with(Status::NotAffected)
+        .max_by_key(|a| (a.time(), Reverse((a.reason(), a.state, &a.triage))))
     else {
-        return Outcome::Open;
+        return Outcome::Open(current(statements));
     };
-    let later = |a: &&&Assertion| matches!((a.time, newest.time), (Some(a), Some(n)) if a > n);
-    let earlier = |a: &&&Assertion| matches!((a.time, newest.time), (Some(a), Some(n)) if a < n);
+    let later = |a: &&&Assertion| is_later(a, newest);
+    let earlier = |a: &&&Assertion| is_later(newest, a);
     if with(Status::Open)
         .chain(with(Status::Fixed))
         .any(|a| later(&a))
     {
-        Outcome::Open
+        Outcome::Open(current(statements))
     } else if with(Status::Open).all(|a| earlier(&a)) {
-        Outcome::NotAffected(&newest.reason)
+        Outcome::NotAffected(newest)
     } else {
-        Outcome::Contradicted
+        // What the `not_affected` statement replaces does not count.
+        let left: Vec<_> = statements
+            .iter()
+            .filter(|a| !is_later(newest, a))
+            .copied()
+            .collect();
+        Outcome::Contradicted(current(&left))
     }
 }
 
 /// What the statements say about one finding.
 #[derive(Default)]
-struct Verdict {
-    /// Reasons of the statements that rule out a vulnerability.
-    reasons: Vec<String>,
+struct Verdict<'a> {
+    /// Whether the advisory covers several CVEs, each judged on its own.
+    several: bool,
+    /// The vulnerabilities that are ruled out, with the statement that does.
+    covered: Vec<(String, &'a Assertion)>,
+    /// Statements on vulnerabilities that stay open.
+    noted: Vec<(String, &'a Assertion)>,
     /// The vulnerabilities that stay open.
     open: Vec<String>,
     /// Those that stay open because statements contradict each other.
     contradicted: Vec<String>,
+}
+
+/// The text `key` holds, if there is any.
+fn text_of(value: &Value, key: &str) -> Option<String> {
+    let text = value.get(key)?.as_str()?.trim();
+    (!text.is_empty()).then(|| text.to_string())
 }
 
 /// The time `key` holds. A value that cannot be read must not fall back to another time.
@@ -104,15 +167,14 @@ fn time_of(value: &Value, key: &str) -> Option<Option<Timestamp>> {
 /// Severity and scores stay those of the whole advisory, which never understates them.
 fn keep_open_cves(m: &mut VulnMatch, open: &[String]) {
     // Without the status of every open CVE the exploitation flags of the whole advisory stay.
-    if !open
-        .iter()
-        .all(|cve| m.cves.iter().any(|c| c.cve_id == *cve))
-    {
+    let open: HashSet<&str> = open.iter().map(String::as_str).collect();
+    let known = m.cves.iter().filter(|c| open.contains(c.cve_id.as_str()));
+    if known.map(|c| &c.cve_id).collect::<HashSet<_>>().len() < open.len() {
         return;
     }
     // So does a flag of an enricher that does not say which CVE it is about.
     let euvd_explained = m.cves.iter().any(|c| c.in_euvd_kev);
-    m.cves.retain(|c| open.contains(&c.cve_id));
+    m.cves.retain(|c| open.contains(c.cve_id.as_str()));
     if euvd_explained {
         m.in_euvd_kev = m.cves.iter().any(|c| c.in_euvd_kev);
     }
@@ -130,6 +192,42 @@ fn keep_open_cves(m: &mut VulnMatch, open: &[String]) {
         if let Some(id) = euvd_id {
             set_euvd_id(m, &id);
         }
+    }
+}
+
+/// The CVEs of a finding that are separate vulnerabilities. Those in `upstream` are, unlike
+/// aliases. Empty when there is only one.
+pub(crate) fn separate_cves(m: &VulnMatch) -> Vec<String> {
+    if extract_cves(&m.upstream, None).is_empty() {
+        return Vec::new();
+    }
+    let cves = match_cves(m);
+    if cves.len() < 2 { Vec::new() } else { cves }
+}
+
+/// Record on an open finding what the statements `noted` say.
+fn note_status(m: &mut VulnMatch, verdict: &Verdict<'_>) {
+    let noted: HashMap<&str, &Assertion> = verdict
+        .noted
+        .iter()
+        .map(|(id, statement)| (id.as_str(), *statement))
+        .collect();
+    let said = |cve: &str| {
+        let a = noted.get(cve)?;
+        Some((a.state?.to_string(), a.triage.clone()))
+    };
+    if verdict.several {
+        for status in &mut m.cves {
+            (status.vex_status, status.triage) = said(&status.cve_id).unzip();
+        }
+    }
+    // Several CVEs give the finding a status only when it is the same for all that are open.
+    let mut all = verdict.open.iter().map(|id| said(id));
+    if let Some(Some(first)) = all.next()
+        && all.all(|other| other.as_ref() == Some(&first))
+    {
+        m.vex_status = Some(first.0);
+        m.triage = Some(first.1);
     }
 }
 
@@ -172,10 +270,12 @@ impl VexInput {
         // A statement without a timestamp has the one of its document.
         let doc_time = time_of(doc, "timestamp").flatten();
         for st in doc["statements"].as_array().into_iter().flatten() {
-            let status = match st.get("status").and_then(Value::as_str) {
-                Some("not_affected") => Status::NotAffected,
-                Some("fixed") => Status::Fixed,
-                _ => Status::Open,
+            let (status, state) = match st.get("status").and_then(Value::as_str) {
+                Some("not_affected") => (Status::NotAffected, Some("not_affected")),
+                Some("fixed") => (Status::Fixed, Some("fixed")),
+                Some("affected") => (Status::Open, Some("affected")),
+                Some("under_investigation") => (Status::Open, Some("under_investigation")),
+                _ => (Status::Open, None),
             };
             let vuln = &st["vulnerability"];
             let mut ids = Vec::new();
@@ -204,19 +304,19 @@ impl VexInput {
                     purls.push(norm_purl(s));
                 }
             }
-            let reason = st
-                .get("justification")
-                .or_else(|| st.get("impact_statement"))
-                .and_then(Value::as_str)
-                .unwrap_or("not_affected")
-                .to_string();
             if !ids.is_empty() && !purls.is_empty() {
                 assertions.push(Assertion {
                     ids,
                     purls,
                     status,
-                    time: time_of(st, "timestamp").unwrap_or(doc_time),
-                    reason,
+                    state,
+                    triage: Triage {
+                        justification: text_of(st, "justification"),
+                        impact_statement: text_of(st, "impact_statement"),
+                        action_statement: text_of(st, "action_statement"),
+                        notes: text_of(st, "status_notes"),
+                        decided_at: time_of(st, "timestamp").unwrap_or(doc_time),
+                    },
                 });
             }
         }
@@ -231,10 +331,14 @@ impl VexInput {
             let Some(state) = v["analysis"]["state"].as_str() else {
                 continue;
             };
-            let status = match state {
-                "not_affected" | "false_positive" => Status::NotAffected,
-                "resolved" | "resolved_with_pedigree" => Status::Fixed,
-                _ => Status::Open,
+            let (status, state) = match state {
+                "not_affected" => (Status::NotAffected, Some("not_affected")),
+                "false_positive" => (Status::NotAffected, Some("false_positive")),
+                "resolved" => (Status::Fixed, Some("resolved")),
+                "resolved_with_pedigree" => (Status::Fixed, Some("resolved_with_pedigree")),
+                "exploitable" => (Status::Open, Some("exploitable")),
+                "in_triage" => (Status::Open, Some("in_triage")),
+                _ => (Status::Open, None),
             };
             let mut ids = Vec::new();
             if let Some(s) = v.get("id").and_then(Value::as_str) {
@@ -253,20 +357,38 @@ impl VexInput {
                 .filter(|r| r.starts_with("pkg:"))
                 .map(norm_purl)
                 .collect();
-            let reason = v["analysis"]
-                .get("justification")
-                .and_then(Value::as_str)
-                .unwrap_or(state)
-                .to_string();
+            let analysis = &v["analysis"];
+            let responses: Vec<&str> = analysis["response"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            let response =
+                (!responses.is_empty()).then(|| format!("Response: {}.", responses.join(", ")));
+            let actions: Vec<String> = [
+                text_of(v, "recommendation"),
+                text_of(v, "workaround"),
+                response,
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
             if !ids.is_empty() && !purls.is_empty() {
                 assertions.push(Assertion {
                     ids,
                     purls,
                     status,
-                    time: time_of(&v["analysis"], "lastUpdated")
-                        .or_else(|| time_of(&v["analysis"], "firstIssued"))
-                        .unwrap_or(doc_time),
-                    reason,
+                    state,
+                    triage: Triage {
+                        justification: text_of(analysis, "justification"),
+                        impact_statement: text_of(analysis, "detail"),
+                        action_statement: (!actions.is_empty()).then(|| actions.join(" ")),
+                        notes: None,
+                        decided_at: time_of(analysis, "lastUpdated")
+                            .or_else(|| time_of(analysis, "firstIssued"))
+                            .unwrap_or(doc_time),
+                    },
                 });
             }
         }
@@ -291,28 +413,25 @@ impl VexInput {
         self.len() == 0
     }
 
-    fn verdict(&self, m: &VulnMatch) -> Verdict {
+    /// The statements by the PURLs they name.
+    fn by_purl(&self) -> ByPurl<'_> {
+        let mut index = ByPurl::new();
+        for statement in &self.assertions {
+            for purl in &statement.purls {
+                index.entry(purl).or_default().push(statement);
+            }
+        }
+        index
+    }
+
+    fn verdict<'v>(index: &ByPurl<'v>, m: &VulnMatch) -> Verdict<'v> {
         let purl = norm_purl(&m.purl);
-        let statements: Vec<&Assertion> = self
-            .assertions
-            .iter()
-            .filter(|a| {
-                // Without a version, a statement can reopen a finding but never suppress one.
-                a.purls.contains(&purl)
-                    || a.status != Status::NotAffected
-                        && a.purls.iter().any(|p| p == without_version(&purl))
-            })
-            .collect();
-        // CVEs in `upstream` are separate vulnerabilities, unlike aliases.
-        let mut cves = Vec::new();
-        if !extract_cves(&m.upstream, None).is_empty() {
-            cves = match_cves(m);
-        }
-        if cves.len() < 2 {
-            cves.clear();
-        }
-        let names_cve =
-            |a: &Assertion, cve: &String| a.ids.iter().any(|id| id.eq_ignore_ascii_case(cve));
+        let on = |purl: &str| index.get(purl).into_iter().flatten().copied();
+        // Without a version, a statement can reopen a finding but never suppress one.
+        let any_version = on(without_version(&purl))
+            .filter(|a| a.status != Status::NotAffected && !a.purls.contains(&purl));
+        let cves = separate_cves(m);
+        let lower_cves: HashSet<String> = cves.iter().map(|c| c.to_ascii_lowercase()).collect();
 
         // Identifiers of the whole advisory. With several CVEs, the EUVD ID stands for one of them.
         let own_ids: HashSet<String> = [&m.cve_id, &m.osv_id, &m.euvd_id]
@@ -320,55 +439,93 @@ impl VexInput {
             .flatten()
             .chain(&m.aliases)
             .map(|id| id.to_ascii_lowercase())
-            .filter(|id| {
-                cves.is_empty()
-                    || !(id.starts_with("euvd-") || cves.iter().any(|c| c.eq_ignore_ascii_case(id)))
-            })
+            .filter(|id| cves.is_empty() || !(id.starts_with("euvd-") || lower_cves.contains(id)))
             .collect();
         // A statement on one CVE may list the advisory as an alias: what counts is its name, which
         // comes first.
         let names_all = |a: &Assertion| {
             a.ids.first().is_some_and(|name| own_ids.contains(name))
                 || a.ids.iter().any(|id| own_ids.contains(id))
-                    && !cves.iter().any(|cve| names_cve(a, cve))
+                    && !a.ids.iter().any(|id| lower_cves.contains(id))
         };
-
-        let mut verdict = Verdict::default();
-        let mut add = |id: String, about: Vec<&Assertion>| match judge(&about) {
-            Outcome::NotAffected(reason) => {
-                if !verdict.reasons.iter().any(|r| r == reason) {
-                    verdict.reasons.push(reason.to_string());
+        // Statements on the whole advisory, and those on single CVEs of it.
+        let mut on_all: Vec<&'v Assertion> = Vec::new();
+        let mut on_cve: HashMap<&str, Vec<&'v Assertion>> = HashMap::new();
+        for statement in on(&purl).chain(any_version) {
+            if names_all(statement) {
+                on_all.push(statement);
+                continue;
+            }
+            for id in &statement.ids {
+                if let Some(cve) = lower_cves.get(id) {
+                    on_cve.entry(cve).or_default().push(statement);
                 }
             }
+        }
+
+        let mut verdict = Verdict {
+            several: !cves.is_empty(),
+            ..Verdict::default()
+        };
+        let mut add = |id: String, about: Vec<&'v Assertion>| match judge(&about) {
+            Outcome::NotAffected(statement) => verdict.covered.push((id, statement)),
             outcome => {
-                if matches!(outcome, Outcome::Contradicted) {
+                if matches!(outcome, Outcome::Contradicted(_)) {
                     verdict.contradicted.push(id.clone());
+                }
+                match outcome {
+                    // Without a version, `fixed` does not say that this version is.
+                    Outcome::Open(Some(statement)) | Outcome::Contradicted(Some(statement))
+                        if statement.status != Status::Fixed || statement.purls.contains(&purl) =>
+                    {
+                        verdict.noted.push((id.clone(), statement));
+                    }
+                    _ => {}
                 }
                 verdict.open.push(id);
             }
         };
-        let about = |applies: &dyn Fn(&Assertion) -> bool| -> Vec<&Assertion> {
-            statements.iter().copied().filter(|a| applies(a)).collect()
-        };
         if cves.is_empty() {
-            add(finding_id(m).to_string(), about(&names_all));
+            add(finding_id(m).to_string(), on_all.clone());
         }
         for cve in &cves {
-            add(cve.clone(), about(&|a| names_all(a) || names_cve(a, cve)));
+            let single = on_cve.get(cve.to_ascii_lowercase().as_str());
+            let about = on_all.iter().chain(single.into_iter().flatten());
+            add(cve.clone(), about.copied().collect());
         }
         verdict
     }
 
-    /// Remove findings the VEX marks `not_affected`; return how many were suppressed.
-    /// Each suppression is added to `result.warnings`.
+    /// Move findings the VEX marks `not_affected` to [`ScanResult::triaged`]; return how many were
+    /// suppressed. Each suppression is added to `result.warnings`.
     pub fn apply(&self, result: &mut ScanResult) -> usize {
+        let index = self.by_purl();
         let mut suppressed = 0usize;
         let mut notes = Vec::new();
         let matches = std::mem::take(&mut result.matches);
         for mut m in matches {
-            let verdict = self.verdict(&m);
+            let verdict = Self::verdict(&index, &m);
+            let ruled_out: Vec<VulnMatch> = if verdict.several {
+                let ids = verdict.covered.iter().map(|(id, _)| id.as_str());
+                let covered = verdict.covered.len() + verdict.open.len();
+                m.for_each_cve(ids, covered).collect()
+            } else {
+                verdict.covered.iter().map(|_| m.clone()).collect()
+            };
+            for (mut triaged, (_, statement)) in ruled_out.into_iter().zip(&verdict.covered) {
+                triaged.status = "triaged".to_string();
+                triaged.vex_status = statement.state.map(ToString::to_string);
+                triaged.triage = Some(statement.triage.clone());
+                result.triaged.push(triaged);
+            }
             if verdict.open.is_empty() {
-                let (id, reasons) = (finding_id(&m), verdict.reasons.join("; "));
+                let mut reasons: Vec<&str> = Vec::new();
+                for (_, statement) in &verdict.covered {
+                    if !reasons.contains(&statement.reason()) {
+                        reasons.push(statement.reason());
+                    }
+                }
+                let (id, reasons) = (finding_id(&m), reasons.join("; "));
                 notes.push(format!("VEX suppressed {id} on {} ({reasons})", m.purl));
                 suppressed += 1;
                 continue;
@@ -380,7 +537,7 @@ impl VexInput {
                     m.purl
                 ));
             }
-            if !verdict.reasons.is_empty() {
+            if !verdict.covered.is_empty() {
                 notes.push(format!(
                     "VEX covers only some CVEs of {} on {}, so the finding stays; not covered: {}",
                     m.osv_id.as_deref().unwrap_or(finding_id(&m)),
@@ -389,6 +546,20 @@ impl VexInput {
                 ));
                 keep_open_cves(&mut m, &verdict.open);
             }
+            let fixed: Vec<&str> = verdict
+                .noted
+                .iter()
+                .filter(|(_, statement)| statement.status == Status::Fixed)
+                .map(|(id, _)| id.as_str())
+                .collect();
+            if !fixed.is_empty() {
+                notes.push(format!(
+                    "VEX says that {} is fixed in {}, but the advisory still covers this version, so the finding stays open",
+                    fixed.join(", "),
+                    m.purl
+                ));
+            }
+            note_status(&mut m, &verdict);
             result.matches.push(m);
         }
         result.warnings.extend(notes);
@@ -423,6 +594,7 @@ mod tests {
             scanned_at: jiff::Timestamp::now(),
             sbom: Default::default(),
             matches,
+            triaged: vec![],
             skipped_components: vec![],
             unverified_components: vec![],
             warnings: vec![],
@@ -460,6 +632,10 @@ mod tests {
         ]);
         assert_eq!(vex.apply(&mut res), 1);
         assert_eq!(res.matches.len(), 2);
+        assert_eq!(res.matches[1].vex_status.as_deref(), Some("affected"));
+        assert_eq!(res.matches[0].vex_status, None);
+        assert_eq!(res.triaged.len(), 1);
+        assert_eq!(res.triaged[0].purl, "pkg:cargo/a@1.0.0");
         assert!(res.warnings[0].contains("vulnerable_code_not_in_execute_path"));
     }
 
@@ -480,6 +656,7 @@ mod tests {
         let mut res = result(vec![vuln("pkg:cargo/a@1.0.0", "CVE-2024-1")]);
         assert_eq!(vex.apply(&mut res), 1);
         assert!(res.matches.is_empty());
+        assert_eq!(res.triaged[0].vex_status.as_deref(), Some("false_positive"));
     }
 
     #[test]
@@ -628,7 +805,12 @@ mod tests {
         ] {
             let (count, warnings) = apply_all(&files);
             assert_eq!(count, suppressed, "{files:?}");
-            assert_eq!(warnings.len(), suppressed, "{warnings:?}");
+            // Only `fixed` gets a note, because the advisory says otherwise.
+            let notes: Vec<_> = warnings
+                .iter()
+                .filter(|w| !w.contains("is fixed in"))
+                .collect();
+            assert_eq!(notes.len(), suppressed, "{warnings:?}");
         }
     }
 
@@ -652,6 +834,208 @@ mod tests {
             assert_eq!(apply_all(&[old.clone(), statement]).0, suppressed);
         }
         assert_eq!(apply_all(&[all("pkg:npm/lodash", "not_affected")]).0, 0);
+    }
+
+    #[test]
+    fn a_status_is_carried_over_only_when_a_statement_gives_it() {
+        let (jan, june) = (json!("2026-01-01T00:00:00Z"), json!("2026-06-01T00:00:00Z"));
+        let id = "CVE-2024-1";
+        let on = |purl: &str, status: &str, time: &Value| {
+            let doc = json!({ "@context": "x", "statements": [{
+                "vulnerability": { "name": id }, "status": status, "timestamp": time,
+                "action_statement": "Update.", "products": [{ "@id": purl }] }] });
+            VexInput::parse(&doc.to_string()).expect("parse")
+        };
+        let one = |status: &str, time: &Value| on(PURL, status, time);
+        let none = Value::Null;
+        for (files, expected) in [
+            (vec![], None),
+            (vec![one("affected", &none)], Some("affected")),
+            (vec![one("fixed", &none)], Some("fixed")),
+            (vec![one("typo", &none)], None),
+            (
+                vec![cyclonedx("resolved", "2026-01-01T00:00:00Z")],
+                Some("resolved"),
+            ),
+            // The newer statement replaces the older one, whatever it says.
+            (
+                vec![one("affected", &jan), one("fixed", &june)],
+                Some("fixed"),
+            ),
+            (
+                vec![one("fixed", &jan), one("affected", &june)],
+                Some("affected"),
+            ),
+            (
+                vec![one("not_affected", &jan), one("fixed", &june)],
+                Some("fixed"),
+            ),
+            // Without an order the finding counts as affected.
+            (
+                vec![one("affected", &none), one("fixed", &june)],
+                Some("affected"),
+            ),
+            (
+                vec![one("affected", &jan), one("under_investigation", &jan)],
+                Some("affected"),
+            ),
+            // The finding stays open, with the status of the statement that keeps it open.
+            (
+                vec![one("not_affected", &jan), one("affected", &jan)],
+                Some("affected"),
+            ),
+            (
+                vec![
+                    one("not_affected", &june),
+                    one("under_investigation", &none),
+                    one("affected", &jan),
+                ],
+                Some("under_investigation"),
+            ),
+            (vec![one("not_affected", &jan), one("typo", &jan)], None),
+            // `fixed` without a version does not say that this one is.
+            (vec![on("pkg:npm/lodash", "fixed", &none)], None),
+            (
+                vec![on("pkg:npm/lodash", "affected", &none)],
+                Some("affected"),
+            ),
+        ] {
+            for reversed in [false, true] {
+                let mut files = files.clone();
+                if reversed {
+                    files.reverse();
+                }
+                let mut vex = VexInput::default();
+                files.iter().for_each(|file| vex.extend(file.clone()));
+                let mut res = result(vec![vuln(PURL, id)]);
+                assert_eq!(vex.apply(&mut res), 0);
+                assert!(res.triaged.is_empty());
+                let found = &res.matches[0];
+                assert_eq!(found.vex_status.as_deref(), expected, "{files:?}");
+                assert_eq!(found.triage.is_some(), expected.is_some());
+                if expected == Some("affected") {
+                    let action = found
+                        .triage
+                        .as_ref()
+                        .and_then(|t| t.action_statement.as_deref());
+                    assert_eq!(action, Some("Update."));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_cve_of_a_partly_covered_advisory_gets_its_own_statement() {
+        use crate::report::{render_csaf, render_openvex, render_vex};
+
+        let found: VulnMatch = serde_json::from_value(json!({
+            "purl": PURL, "osv_id": "DSA-1-1", "cve_id": "CVE-2024-0011", "in_kev": true,
+            "aliases": ["CVE-2024-0011"], "severity": "HIGH",
+            "upstream": ["CVE-2024-0011", "CVE-2024-0012", "CVE-2024-0013"],
+            "cves": [{ "cve_id": "CVE-2024-0011", "in_kev": true, "euvd_id": "EUVD-1" },
+                { "cve_id": "CVE-2024-0012" }, { "cve_id": "CVE-2024-0013" }],
+        }))
+        .expect("vuln");
+        let doc = json!({ "@context": "x", "timestamp": "2026-01-01T00:00:00Z", "statements": [
+            { "vulnerability": { "name": "CVE-2024-0011" }, "status": "not_affected",
+                "justification": "inline_mitigations_already_exist",
+                "impact_statement": "Blocked.", "products": [{ "@id": PURL }] },
+            { "vulnerability": { "name": "CVE-2024-0012" }, "status": "affected",
+                "action_statement": "Disable it.", "products": [{ "@id": PURL }] },
+        ] });
+        let mut res = result(vec![found]);
+        assert_eq!(
+            VexInput::parse(&doc.to_string())
+                .expect("parse")
+                .apply(&mut res),
+            0
+        );
+        assert_eq!((res.matches.len(), res.triaged.len()), (1, 1));
+        assert!(res.kev_hits().is_empty());
+        assert!(!res.fails(crate::models::FailOn::Kev));
+        // The CVEs left have different statuses, so the finding has none.
+        assert_eq!(res.matches[0].vex_status, None);
+        assert_eq!(res.triaged[0].cve_id.as_deref(), Some("CVE-2024-0011"));
+        assert!(res.triaged[0].in_kev);
+
+        // The same after a round trip through the stored report.
+        let text = serde_json::to_string(&res).expect("JSON");
+        let res: ScanResult = serde_json::from_str(&text).expect("report");
+
+        let openvex = render_openvex(&res);
+        let statements = openvex["statements"].as_array().expect("statements");
+        assert_eq!(statements.len(), 3);
+        assert_eq!(
+            statements[0]["vulnerability"],
+            json!({ "name": "CVE-2024-0011", "aliases": ["EUVD-1"] })
+        );
+        assert_eq!(statements[0]["status"], "not_affected");
+        assert_eq!(
+            statements[0]["justification"],
+            "inline_mitigations_already_exist"
+        );
+        assert_eq!(statements[0]["impact_statement"], "Blocked.");
+        assert_eq!(statements[0]["timestamp"], "2026-01-01T00:00:00Z");
+        assert_eq!(
+            statements[1]["vulnerability"],
+            json!({ "name": "CVE-2024-0012" })
+        );
+        assert_eq!(statements[1]["status"], "affected");
+        assert_eq!(statements[1]["action_statement"], "Disable it.");
+        assert_eq!(
+            statements[2]["vulnerability"],
+            json!({ "name": "CVE-2024-0013" })
+        );
+        assert_eq!(statements[2]["status"], "under_investigation");
+        assert_eq!(statements[2].get("timestamp"), None);
+
+        let csaf = &render_csaf(&res)["vulnerabilities"];
+        assert_eq!(
+            csaf[0]["product_status"],
+            json!({ "known_not_affected": ["CSAFPID-0001"] })
+        );
+        assert_eq!(
+            csaf[0]["flags"][0]["label"],
+            "inline_mitigations_already_exist"
+        );
+        assert_eq!(csaf[0]["threats"][0]["details"], "Blocked.");
+        assert_eq!(
+            csaf[1]["product_status"],
+            json!({ "known_affected": ["CSAFPID-0001"] })
+        );
+        assert_eq!(csaf[1]["remediations"][0]["details"], "Disable it.");
+        assert_eq!(
+            csaf[2]["product_status"],
+            json!({ "under_investigation": ["CSAFPID-0001"] })
+        );
+
+        let cdx = &render_vex(&res)["vulnerabilities"];
+        assert_eq!(cdx[0]["analysis"]["state"], "not_affected");
+        // CycloneDX has no code for this one.
+        assert_eq!(cdx[0]["analysis"].get("justification"), None);
+        assert_eq!(
+            cdx[0]["analysis"]["detail"],
+            "Blocked. Justification: inline_mitigations_already_exist."
+        );
+        assert_eq!(cdx[1]["analysis"]["state"], "exploitable");
+        assert_eq!(cdx[1]["recommendation"], "Disable it.");
+        assert_eq!(cdx[2]["analysis"], json!({ "state": "in_triage" }));
+
+        // What Ward writes gives the same decisions when it is read again.
+        for doc in [openvex, render_vex(&res)] {
+            let mut again = result(vec![
+                serde_json::from_value(json!({
+                    "purl": PURL, "osv_id": "DSA-1-1", "cve_id": "CVE-2024-0011",
+                    "upstream": ["CVE-2024-0011", "CVE-2024-0012", "CVE-2024-0013"],
+                }))
+                .expect("vuln"),
+            ]);
+            VexInput::parse(&doc.to_string())
+                .expect("parse")
+                .apply(&mut again);
+            assert_eq!(again.triaged.len(), 1);
+            assert!(again.warnings[0].ends_with("not covered: CVE-2024-0012, CVE-2024-0013"));
+        }
     }
 
     #[test]
@@ -683,6 +1067,30 @@ mod tests {
     }
 
     #[test]
+    fn the_vex_formats_publish_the_status_that_wins_a_contradiction() {
+        let jan = "2026-01-01T00:00:00Z";
+        let doc = json!({ "@context": "x", "timestamp": jan, "statements": [
+            { "vulnerability": { "name": "CVE-2024-1" }, "status": "affected",
+                "action_statement": "Upgrade.", "products": [{ "@id": PURL }] },
+            { "vulnerability": { "name": "CVE-2024-1" }, "status": "not_affected",
+                "justification": "component_not_present", "products": [{ "@id": PURL }] },
+        ] });
+        let mut res = result(vec![vuln(PURL, "CVE-2024-1")]);
+        let vex = VexInput::parse(&doc.to_string()).expect("parse");
+        assert_eq!(vex.apply(&mut res), 0);
+        assert!(res.warnings[0].contains("contradict each other"));
+        let openvex = &crate::report::render_openvex(&res)["statements"][0];
+        assert_eq!(openvex["status"], "affected");
+        assert_eq!(openvex["action_statement"], "Upgrade.");
+        assert_eq!(openvex["timestamp"], jan);
+        let cdx = &crate::report::render_vex(&res)["vulnerabilities"][0];
+        assert_eq!(cdx["analysis"]["state"], "exploitable");
+        assert_eq!(cdx["recommendation"], "Upgrade.");
+        let csaf = &crate::report::render_csaf(&res)["vulnerabilities"][0];
+        assert_eq!(csaf["remediations"][0]["details"], "Upgrade.");
+    }
+
+    #[test]
     fn a_partly_covered_advisory_is_judged_by_its_open_cves() {
         let advisory = || -> VulnMatch {
             serde_json::from_value(json!({
@@ -702,6 +1110,15 @@ mod tests {
         let apply = |id, found| {
             let mut res = result(vec![found]);
             assert_eq!(vex(id).apply(&mut res), 0);
+            let triaged = &res.triaged[0];
+            assert_eq!(triaged.cve_id.as_deref(), Some(id));
+            // Exploitation and EUVD ID are those of this CVE, not of the advisory.
+            if let Some(status) = triaged.cves.first() {
+                assert_eq!(triaged.in_kev, status.in_kev);
+                assert_eq!(triaged.kev_due_date, status.kev_due_date);
+                assert_eq!(triaged.euvd_id, status.euvd_id);
+                assert_eq!(triaged.aliases.first(), status.euvd_id.as_ref());
+            }
             res.matches.remove(0)
         };
         let left = apply("CVE-2024-0011", advisory());
@@ -740,6 +1157,35 @@ mod tests {
         let mut res = result(vec![found]);
         assert_eq!(vex.apply(&mut res), 0);
         assert!(res.warnings[0].ends_with("not covered: CVE-2024-0012"));
+    }
+
+    #[test]
+    fn the_entries_for_the_cves_of_an_advisory_do_not_repeat_all_of_them() {
+        let size = |count: usize| {
+            let ids: Vec<String> = (0..count)
+                .map(|i| format!("CVE-2024-{}", 10000 + i))
+                .collect();
+            let statuses: Vec<Value> = ids.iter().map(|id| json!({ "cve_id": id })).collect();
+            let found: VulnMatch = serde_json::from_value(json!({
+                "purl": PURL, "osv_id": "DSA-1-1", "cve_id": ids[0],
+                "upstream": ids, "cves": statuses,
+            }))
+            .expect("vuln");
+            let vex = openvex(Value::Null, &[("DSA-1-1", "not_affected", Value::Null)]);
+            let mut res = result(vec![found]);
+            assert_eq!(vex.apply(&mut res), 1);
+            assert_eq!(res.triaged.len(), count);
+            assert_eq!(res.triaged[1].advisory_cves, Some(count));
+            let exported = crate::report::triage::statements(res.triaged.iter());
+            assert_eq!(exported.len(), count);
+            [&res.triaged, &exported].map(|list| serde_json::to_string(list).expect("JSON").len())
+        };
+        for (small, large) in size(50).into_iter().zip(size(500)) {
+            assert!(
+                large < small * 11,
+                "{small} bytes for 50 CVEs, {large} for 500"
+            );
+        }
     }
 
     #[test]
