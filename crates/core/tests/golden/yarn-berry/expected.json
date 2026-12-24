@@ -1,0 +1,58 @@
+[
+  {
+    "bom_ref": "npm:from-git@1.2.3",
+    "dependencies": [],
+    "hashes": {},
+    "licenses": [],
+    "name": "from-git",
+    "properties": {
+      "yarn:checksum": "10/aaaa"
+    },
+    "purl": null,
+    "skipped_reason": "installed from Git or a URL, not the npm registry",
+    "type": "library",
+    "version": "1.2.3"
+  },
+  {
+    "bom_ref": "pkg:npm/lodash@4.17.20",
+    "dependencies": [],
+    "hashes": {},
+    "licenses": [],
+    "name": "lodash",
+    "properties": {
+      "yarn:checksum": "10/bbbb"
+    },
+    "purl": "pkg:npm/lodash@4.17.20",
+    "skipped_reason": null,
+    "type": "library",
+    "version": "4.17.20"
+  },
+  {
+    "bom_ref": "pkg:npm/typescript@5.4.5",
+    "dependencies": [],
+    "hashes": {},
+    "licenses": [],
+    "name": "typescript",
+    "properties": {
+      "yarn:checksum": "10/cccc"
+    },
+    "purl": "pkg:npm/typescript@5.4.5",
+    "skipped_reason": null,
+    "type": "library",
+    "version": "5.4.5"
+  },
+  {
+    "bom_ref": "pkg:npm/typescript@5.4.5",
+    "dependencies": [],
+    "hashes": {},
+    "licenses": [],
+    "name": "typescript",
+    "properties": {
+      "yarn:checksum": "10/dddd"
+    },
+    "purl": "pkg:npm/typescript@5.4.5",
+    "skipped_reason": null,
+    "type": "library",
+    "version": "5.4.5"
+  }
+]

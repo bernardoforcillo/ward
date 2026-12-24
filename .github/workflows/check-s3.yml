@@ -1,0 +1,49 @@
+name: Verify S3 check storage
+
+on:
+  workflow_dispatch:
+    inputs:
+      role:
+        description: AWS role ARN trusted by this repository's GitHub OIDC identity
+        required: true
+      region:
+        description: AWS region of the test bucket
+        required: true
+      storage:
+        description: Private test location in s3://bucket/prefix format
+        required: true
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: cargo build --locked --release -p ward
+      - uses: aws-actions/configure-aws-credentials@61815dcd50bd041e203e49132bacad1fd04d2708 # v5.1.1
+        with:
+          role-to-assume: ${{ inputs.role }}
+          aws-region: ${{ inputs.region }}
+      - name: Save and compare isolated S3 checks
+        env:
+          CHECKS_TEST_STORAGE: ${{ inputs.storage }}
+        run: |
+          set -euo pipefail
+          export WARD_CHECKS_S3="${CHECKS_TEST_STORAGE%/}/ward-ci/$GITHUB_RUN_ID/$GITHUB_RUN_ATTEMPT"
+          export WARD_CHECK_BASELINE=ci
+          ward="$PWD/target/release/ward"
+          scratch=$(mktemp -d)
+          "$ward" scan Cargo.lock --fail-on none --save-check --output "json=$scratch/base.json"
+          "$ward" set-baseline "$scratch/base.json"
+          "$ward" scan Cargo.lock --fail-on none --save-check --quiet
+          "$ward" review --json | jq -e '.compared and .unverified == 0'
+          "$ward" history --limit 2 > "$scratch/history.json"
+          base=$(jq -er '.items[0].check' "$scratch/history.json")
+          current=$(jq -er '.items[1].check' "$scratch/history.json")
+          "$ward" compare-checks "$base" "$current" |
+            jq -e '.scope_matches and .review.compared and .review.unverified == 0'

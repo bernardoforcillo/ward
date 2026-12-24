@@ -362,7 +362,7 @@ fn maven_properties_resolve_and_unresolvable_versions_stay_visible() {
 
 mod binaries {
     use ward_core::models::Component;
-    use ward_core::sbom::native::binaries::{go_buildinfo_blob_from_reader, inspect_binary_bytes};
+    use ward_core::sbom::native::binaries::{inspect_binary_bytes, inspect_binary_reader};
 
     const MAGIC: &[u8] = b"\xff Go buildinf:";
     const START: [u8; 16] = [
@@ -464,8 +464,10 @@ dep\texample.com/staging\t(devel)\t\nbuild\t-compiler=gc\n";
                 .contains("(devel)")
         );
 
-        // The main module is the product itself, not a dependency.
-        assert!(comps.iter().all(|c| c.name != "example.com/app"));
+        // The main module is the program itself. It has no published version here.
+        let main = find(&comps, "example.com/app");
+        assert!(main.purl.is_none() && main.version.is_none());
+        assert_eq!(main.dependencies.len(), 5);
 
         // OSV tracks the standard library as `pkg:golang/stdlib@<semver>` (no `go` prefix).
         let std = find(&comps, "stdlib");
@@ -495,10 +497,7 @@ dep\texample.com/staging\t(devel)\t\nbuild\t-compiler=gc\n";
         for padding in [4 * 1024 * 1024 - 7, 4 * 1024 * 1024 + 3, 9 * 1024 * 1024] {
             let bin = binary_with(padding, &info);
             let full = inspect_binary_bytes(&bin);
-            let blob = go_buildinfo_blob_from_reader(bin.as_slice())
-                .expect("io")
-                .expect("buildinfo found");
-            let streamed = inspect_binary_bytes(&blob);
+            let streamed = inspect_binary_reader(bin.as_slice()).expect("io");
             let key = |c: &Component| (c.name.clone(), c.version.clone(), c.purl.clone());
             let mut a: Vec<_> = full.iter().map(key).collect();
             let mut b: Vec<_> = streamed.iter().map(key).collect();
@@ -512,11 +511,77 @@ dep\texample.com/staging\t(devel)\t\nbuild\t-compiler=gc\n";
     #[test]
     fn streaming_ignores_non_go_binaries() {
         let plain = vec![0x7f; 6 * 1024 * 1024];
-        assert!(
-            go_buildinfo_blob_from_reader(plain.as_slice())
-                .expect("io")
-                .is_none()
-        );
+        let found = inspect_binary_reader(plain.as_slice()).expect("io");
+        assert!(found.is_empty());
+    }
+
+    #[test]
+    fn streaming_finds_old_go_and_cargo_auditable_data() {
+        let boundary = 4 * 1024 * 1024;
+        // Before Go 1.18 the header only pointed to the strings.
+        let mut old = MAGIC.to_vec();
+        old.extend([8, 0]);
+        old.resize(100, 0);
+        old.extend(START);
+        old.extend(MODINFO.as_bytes());
+        old.extend(END);
+        let auditable =
+            br#"{"packages":[{"name":"serde","version":"1.0.200","source":"crates.io"}]}"#;
+        for padding in [64, boundary - 120, boundary - 30, 9 * 1024 * 1024] {
+            for (data, name) in [(old.as_slice(), "example.com/plain"), (auditable, "serde")] {
+                let mut bin = binary_with(padding, data);
+                bin.resize(bin.len() + 5 * 1024 * 1024, 0);
+                let found = inspect_binary_reader(bin.as_slice()).expect("io");
+                find(&found, name);
+            }
+        }
+    }
+
+    #[test]
+    fn a_tool_that_holds_the_go_magic_as_a_constant_is_read() {
+        let mut bin = binary_with(64, MAGIC);
+        bin.resize(5 * 1024 * 1024, 0);
+        bin.extend(go_buildinfo("go1.23.1", MODINFO));
+        find(&inspect_binary_bytes(&bin), "example.com/plain");
+        let found = inspect_binary_reader(bin.as_slice()).expect("io");
+        find(&found, "example.com/plain");
+    }
+
+    #[test]
+    fn a_main_module_gets_a_purl_only_for_a_release() {
+        // Versions and paths from the images of Traefik, CoreDNS and gosu, and Go's own commands.
+        let dirty = "v1.4.0+dirty";
+        for (module, version, purl) in [
+            (
+                "github.com/traefik/traefik/v3",
+                "v3.8.3",
+                Some("pkg:golang/github.com/traefik/traefik/v3@v3.8.3"),
+            ),
+            (
+                "github.com/coredns/coredns",
+                "v0.0.0-20261021021732-a6fde3fe339c",
+                None,
+            ),
+            ("github.com/tianon/gosu", "(devel)", None),
+            ("github.com/tianon/gosu", dirty, None),
+            ("cmd", "v1.0.0", None),
+            ("example.com/empty", "", None),
+        ] {
+            let info = format!("path\tx\nmod\t{module}\t{version}\t\ndep\texample.com/a\tv1.0.0\n");
+            let bin = binary_with(64, &go_buildinfo("go1.23.1", &info));
+            let comps = inspect_binary_bytes(&bin);
+            let main = find(&comps, module);
+            assert_eq!(main.component_type, "application");
+            assert_eq!(main.purl.as_deref(), purl, "{module} {version}");
+            assert_eq!(main.skipped_reason.is_none(), purl.is_some());
+            assert_eq!(
+                main.dependencies,
+                [
+                    "pkg:golang/example.com/a@v1.0.0",
+                    "pkg:golang/stdlib@1.23.1"
+                ]
+            );
+        }
     }
 
     #[test]

@@ -1,20 +1,25 @@
-//! Pure-Rust parser for Go `go.mod` and sibling `go.sum` SHA-256 hashes.
+//! Pure-Rust parser for Go `go.mod` and the module hashes of a sibling `go.sum`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
-use crate::models::Component;
-use crate::sbom::native::LockfileParser;
-use crate::sbom::native::util::{decode_base64, encode_hex};
+use crate::models::{Completeness, Component};
+use crate::sbom::cyclonedx::component_ref;
+use crate::sbom::native::util::decode_base64;
+use crate::sbom::native::{LockfileParser, ParsedLockfile, Roots};
 use crate::sbom::purl::normalize_purl;
 
 /// Parses Go `go.mod` `require` directives into normalized Golang components.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct GoModParser;
 
-/// Parse a Go `go.sum` file into a `(module, version) -> SHA-256 hex` lookup map.
+/// Property with the `h1:` hash of a module in `go.sum`: a SHA-256 over the list of its files and
+/// their hashes. It is not the hash of the `.zip` file anyone downloads, so it is not in `hashes`.
+pub(crate) const MODULE_HASH_PROP: &str = "go:h1";
+
+/// Parse a Go `go.sum` file into a `(module, version) -> h1:<base64>` lookup map.
 ///
-/// Prefers the module zip hash (`<mod> <ver> h1:<b64>`) over `/go.mod` hashes when both exist.
+/// Lines for `<version>/go.mod` cover only that file, not the module, and are left out.
 pub fn parse_go_sum(content: &str) -> HashMap<(String, String), String> {
     let mut hashes: HashMap<(String, String), String> = HashMap::new();
     for raw_line in content.lines() {
@@ -27,19 +32,22 @@ pub fn parse_go_sum(content: &str) -> HashMap<(String, String), String> {
         let Some(b64) = hash_raw.strip_prefix("h1:") else {
             continue;
         };
-        let Some(bytes) = decode_base64(b64) else {
-            continue;
-        };
-        let hex_hash = encode_hex(&bytes);
-        if let Some(ver) = ver_raw.strip_suffix("/go.mod") {
-            hashes
-                .entry((module.to_string(), ver.to_string()))
-                .or_insert(hex_hash);
-        } else {
-            hashes.insert((module.to_string(), ver_raw.to_string()), hex_hash);
+        if decode_base64(b64).is_some_and(|bytes| !bytes.is_empty())
+            && !ver_raw.ends_with("/go.mod")
+        {
+            hashes.insert(
+                (module.to_string(), ver_raw.to_string()),
+                hash_raw.to_string(),
+            );
         }
     }
     hashes
+}
+
+/// Whether Go marked this `require` entry as needed only by other modules.
+fn is_indirect(line: &str) -> bool {
+    line.split_once("//")
+        .is_some_and(|(_, comment)| comment.trim().split(';').next() == Some("indirect"))
 }
 
 fn parse_require_entry(line: &str) -> Option<Component> {
@@ -138,6 +146,11 @@ impl LockfileParser for GoModParser {
     }
 
     fn parse(&self, content: &str) -> Vec<Component> {
+        self.parse_graph(content, None).components
+    }
+
+    fn parse_graph(&self, content: &str, _manifest: Option<&str>) -> ParsedLockfile {
+        let mut direct: Vec<bool> = Vec::new();
         let mut out = Vec::new();
         let mut replacements = Replacements::new();
         let mut in_require_block = false;
@@ -174,6 +187,7 @@ impl LockfileParser for GoModParser {
                     continue;
                 }
                 if let Some(comp) = parse_require_entry(line) {
+                    direct.push(!is_indirect(line));
                     out.push(comp);
                 }
                 continue;
@@ -181,12 +195,18 @@ impl LockfileParser for GoModParser {
             if let Some(rest) = line.strip_prefix("require ")
                 && let Some(comp) = parse_require_entry(rest)
             {
+                direct.push(!is_indirect(rest));
                 out.push(comp);
             }
         }
-        for comp in &mut out {
+        let mut roots = Roots::default();
+        for (comp, direct) in out.iter_mut().zip(direct) {
             apply_replacement(comp, &replacements);
+            if direct {
+                roots.add(Some(&component_ref(comp)));
+            }
         }
-        out
+        // Which module needs which is only in the module cache.
+        ParsedLockfile::new(out, Completeness::Unknown, BTreeSet::new(), Some(roots))
     }
 }

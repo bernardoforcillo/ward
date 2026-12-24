@@ -8,7 +8,7 @@ use ward_core::cache::Cache;
 use ward_core::kev::{extract_cves, index_kev_by_cve, parse_kev_catalog};
 use ward_core::matcher::merge_matches;
 use ward_core::models::{FailOn, OutputFormat, ScanResult};
-use ward_core::nvd::cvss_from_nvd;
+use ward_core::nvd::{CvssScores, scores_from_nvd};
 use ward_core::report::{export_report, format_payload};
 use ward_core::sbom::{
     cyclonedx_to_spdx, load_cyclonedx_file, normalize_purl, parse_cyclonedx, serialize_cyclonedx,
@@ -80,13 +80,10 @@ fn parse_cyclonedx_and_convert_to_spdx() {
     assert_eq!(spdx["spdxVersion"], "SPDX-2.3");
     // 1 root package (SPDXRef-Root) + 2 components
     assert_eq!(spdx["packages"].as_array().expect("packages").len(), 3);
-    assert!(
-        spdx["relationships"]
-            .as_array()
-            .expect("relationships")
-            .len()
-            >= 3
-    );
+    // The file states no dependencies, so none are made up.
+    let relationships = spdx["relationships"].as_array().expect("relationships");
+    assert_eq!(relationships.len(), 1);
+    assert_eq!(relationships[0]["relationshipType"], "DESCRIBES");
 }
 
 #[test]
@@ -145,9 +142,11 @@ fn kev_and_matcher_merge_and_thresholds() {
         scanned_at: Timestamp::now(),
         sbom: doc,
         matches,
+        triaged: Vec::new(),
         skipped_components: Vec::new(),
         unverified_components: Vec::new(),
         warnings: Vec::new(),
+        kev_catalog: None,
     };
 
     assert!(!result.fails(FailOn::None));
@@ -180,13 +179,15 @@ fn cache_round_trips_kev_osv_and_scans() {
         scanned_at: Timestamp::now(),
         sbom: Default::default(),
         matches: Vec::new(),
+        triaged: Vec::new(),
         skipped_components: Vec::new(),
         unverified_components: Vec::new(),
         warnings: Vec::new(),
+        kev_catalog: None,
     };
     cache.save_scan(&result).expect("save scan");
     let last = cache.last_scan().expect("last scan").expect("present");
-    assert_eq!(last.target, ".");
+    assert_eq!(last.target(), ".");
 }
 
 #[test]
@@ -202,7 +203,7 @@ fn nvd_cdx_loader_and_report_export_work() {
             }
         }]
     });
-    assert_eq!(cvss_from_nvd(&nvd), Some(9.8));
+    assert_eq!(scores_from_nvd(&nvd).and_then(|s| s.v3), Some(9.8));
 
     let dir = tempdir().expect("tempdir");
     let cdx_path = dir.path().join("sample.cdx.json");
@@ -214,9 +215,11 @@ fn nvd_cdx_loader_and_report_export_work() {
         scanned_at: Timestamp::now(),
         sbom: Default::default(),
         matches: Vec::new(),
+        triaged: Vec::new(),
         skipped_components: Vec::new(),
         unverified_components: Vec::new(),
         warnings: Vec::new(),
+        kev_catalog: None,
     };
     let json_text = format_payload(&result, OutputFormat::Json).expect("json");
     assert!(json_text.contains("sample.cdx.json"));
@@ -339,11 +342,14 @@ fn scan_pipeline_supports_custom_providers_and_enrichers() {
             let mut advisories = HashMap::new();
             advisories.insert(
                 "pkg:cargo/demo@1.0.0".to_string(),
-                vec![json!({
-                    "id": "RUSTSEC-2026-0001",
-                    "aliases": ["CVE-2026-9999"],
-                    "database_specific": { "severity": "HIGH" }
-                })],
+                vec![
+                    json!({
+                        "id": "RUSTSEC-2026-0001",
+                        "aliases": ["CVE-2026-9999"],
+                        "database_specific": { "severity": "HIGH" }
+                    })
+                    .into(),
+                ],
             );
             Ok(AdvisoryBatchResult {
                 advisories,
@@ -504,14 +510,16 @@ fn workspace_discovers_and_scans_multilanguage_monorepo_without_double_counting(
         sbom_supplier: None,
         hash_download: false,
         license_lookup: false,
+        sbom_only: false,
         scope: Default::default(),
+        notice: None,
     };
     let ws = run_workspace_scan(&opts, &cache).expect("workspace scan");
 
     // Total components = 4 (1 each in root, web, ml, gateway; 0 duplicated in crates/core)
     assert_eq!(ws.summary.total_components, 4);
-    assert_eq!(ws.summary.total_matches, 1);
-    assert_eq!(ws.summary.total_kev_hits, 1);
+    assert_eq!(ws.summary.total_matches, Some(1));
+    assert_eq!(ws.summary.total_kev_hits, Some(1));
     assert!(ws.fails(FailOn::Kev));
     assert!(!ws.fails(FailOn::None));
     assert_eq!(ws.merged_sbom().components.len(), 4);
@@ -576,7 +584,7 @@ fn native_scanner_supports_extended_ecosystems_os_dbs_and_binaries() {
     fs::write(
         dir.path().join("Package.resolved"),
         json!({
-            "pins": [{ "identity": "swift-nio", "state": { "version": "2.64.0" } }]
+            "pins": [{ "identity": "swift-nio", "location": "https://github.com/apple/swift-nio.git", "state": { "version": "2.64.0" } }]
         })
         .to_string(),
     )
@@ -603,7 +611,7 @@ fn native_scanner_supports_extended_ecosystems_os_dbs_and_binaries() {
     assert!(purls.contains(&"pkg:gem/rack@3.0.9"));
     assert!(purls.contains(&"pkg:nuget/Newtonsoft.Json@13.0.3"));
     assert!(purls.contains(&"pkg:pub/http@1.2.0"));
-    assert!(purls.contains(&"pkg:swift/swift-nio@2.64.0"));
+    assert!(purls.contains(&"pkg:swift/github.com/apple/swift-nio@2.64.0"));
     assert!(purls.contains(&"pkg:hex/jason@1.4.1"));
 
     // OS package DBs
@@ -709,7 +717,7 @@ fn native_container_scanner_handles_docker_tar_whiteouts_and_oci_layout() {
         ("app/.wh.requirements.txt", b""),
         (
             "app/Cargo.lock",
-            b"[[package]]\nname = \"ring\"\nversion = \"0.17.8\"\n",
+            b"[[package]]\nname = \"ring\"\nversion = \"0.17.8\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n",
         ),
     ]);
 
@@ -756,15 +764,23 @@ fn native_container_scanner_handles_docker_tar_whiteouts_and_oci_layout() {
         r#"{"imageLayoutVersion":"1.0.0"}"#,
     )
     .expect("oci-layout");
-    fs::write(blobs.join("layer1hex"), &layer1).expect("write blob layer1");
+    let write_blob = |data: &[u8]| {
+        use sha2::Digest;
+        let hex: String = sha2::Sha256::digest(data)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        fs::write(blobs.join(&hex), data).expect("write blob");
+        format!("sha256:{hex}")
+    };
     let oci_manifest = json!({
-        "layers": [{ "digest": "sha256:layer1hex" }]
+        "layers": [{ "digest": write_blob(&layer1) }]
     })
     .to_string();
-    fs::write(blobs.join("manifesthex"), oci_manifest).expect("write blob manifest");
+    let manifest_digest = write_blob(oci_manifest.as_bytes());
     fs::write(
         oci_dir.join("index.json"),
-        json!({ "manifests": [{ "digest": "sha256:manifesthex" }] }).to_string(),
+        json!({ "manifests": [{ "digest": manifest_digest }] }).to_string(),
     )
     .expect("write index.json");
 
@@ -773,7 +789,7 @@ fn native_container_scanner_handles_docker_tar_whiteouts_and_oci_layout() {
         .expect("scan oci layout");
     assert_eq!(
         oci_doc.metadata.version.as_deref(),
-        Some("sha256:manifesthex")
+        Some(manifest_digest.as_str())
     );
     let oci_purls: Vec<&str> = oci_doc
         .components
@@ -973,9 +989,11 @@ fn cvss_vector_scoring_moderate_mapping_and_real_osv_advisories() {
         scanned_at: Timestamp::now(),
         sbom: doc,
         matches,
+        triaged: Vec::new(),
         skipped_components: Vec::new(),
         unverified_components: Vec::new(),
         warnings: Vec::new(),
+        kev_catalog: None,
     };
     assert!(result.fails(FailOn::Critical));
     assert!(result.fails(FailOn::High));
@@ -1006,16 +1024,15 @@ checksum = \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"
     )
     .expect("Cargo.lock");
 
-    // Go go.mod + sibling go.sum (base64 h1: decoded to hex SHA-256)
+    // Go go.mod + sibling go.sum
     fs::write(
         dir.path().join("go.mod"),
         "module example.com/app\n\nrequire github.com/gin-gonic/gin v1.9.1\n",
     )
     .expect("go.mod");
-    // 4-byte base64 sample `AQIDBA==` -> hex `01020304`
     fs::write(
         dir.path().join("go.sum"),
-        "github.com/gin-gonic/gin v1.9.1 h1:AQIDBA==\n",
+        "github.com/gin-gonic/gin v1.9.1 h1:AQIDBA==\ngithub.com/gin-gonic/gin v1.9.1/go.mod h1:BQYHCA==\n",
     )
     .expect("go.sum");
 
@@ -1045,16 +1062,17 @@ checksum = \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"
         .scan_path(dir.path())
         .expect("scan");
 
-    // Verify Go hash from go.sum
+    // The go.sum hash covers the module's files, not the archive, so it is a property.
     let gin = doc
         .components
         .iter()
         .find(|c| c.name == "github.com/gin-gonic/gin")
         .expect("gin");
     assert_eq!(
-        gin.hashes.get("SHA-256").map(String::as_str),
-        Some("01020304")
+        gin.properties.get("go:h1").map(String::as_str),
+        Some("h1:AQIDBA==")
     );
+    assert!(gin.hashes.is_empty());
 
     // Verify npm hex hash + dependency link
     let pkg_a = doc
@@ -1072,7 +1090,8 @@ checksum = \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"
     let cdx = serialize_cyclonedx(&doc);
     let cdx_deps = cdx["dependencies"].as_array().expect("cdx dependencies");
     assert!(cdx_deps.iter().any(|d| {
-        d["ref"] == "pkg:cargo/app@0.1.0"
+        // `app` has no `source`, so it is a local package and gets no registry PURL.
+        d["ref"] == "cargo:app@0.1.0"
             && d["dependsOn"]
                 .as_array()
                 .map(|a| a.contains(&json!("pkg:cargo/serde@1.0.200")))
@@ -1138,7 +1157,9 @@ fn sarif_markdown_and_extension_inference_work() {
         target: "app".to_string(),
         scanned_at: Timestamp::now(),
         sbom: Default::default(),
+        triaged: Vec::new(),
         matches: vec![VulnMatch {
+            dependency_scope: None,
             purl: "pkg:pypi/urllib3@1.26.4".to_string(),
             component_name: Some("urllib3".to_string()),
             component_version: Some("1.26.4".to_string()),
@@ -1147,22 +1168,37 @@ fn sarif_markdown_and_extension_inference_work() {
             severity: Some("CRITICAL".to_string()),
             cvss_v3: Some(9.8),
             cvss_v4: None,
+            cvss_v2: None,
+            score_incomplete: false,
+            score_lookup_failed: false,
+            score_missing: false,
+            euvd_exploited_since: None,
             kev_due_date: None,
             epss: None,
             epss_percentile: None,
             euvd_id: None,
             in_euvd_kev: false,
+            fixed_versions: Vec::new(),
             in_kev: true,
             kev_added_at: None,
             kev_ransomware: None,
             aliases: vec!["CVE-2021-33503".to_string()],
+            upstream: Vec::new(),
+            advisory_cves: None,
+            distributor_rating: None,
+            severity_source: None,
+            merged_advisories: Vec::new(),
+            cves: Vec::new(),
+            malicious: false,
             status: "open".to_string(),
             vex_status: None,
+            triage: None,
             summary: Some("ReDoS in urllib3".to_string()),
         }],
         skipped_components: Vec::new(),
         unverified_components: Vec::new(),
         warnings: Vec::new(),
+        kev_catalog: None,
     };
 
     let sarif = render_sarif(&result);
@@ -1179,14 +1215,15 @@ fn sarif_markdown_and_extension_inference_work() {
     assert_eq!(sarif["runs"][0]["results"][0]["level"], "error");
 
     let md = render_markdown(&result);
-    assert!(md.contains("| Package | Version | ID | Severity | Exploited (KEV/EUVD) |"));
-    assert!(md.contains("| urllib3 | 1.26.4 | CVE-2021-33503 | CRITICAL | **KEV** |"));
+    assert!(md.contains("| Package | Version | ID | Severity | Exploited (KEV/EUVD) | Fix |"));
+    assert!(md.contains("| `urllib3` | `1.26.4` | `CVE-2021-33503` | `CRITICAL` | **KEV** |"));
 
     let unverified_only = ScanResult {
         target: "offline-app".to_string(),
         scanned_at: Timestamp::now(),
         sbom: Default::default(),
         matches: Vec::new(),
+        triaged: Vec::new(),
         skipped_components: Vec::new(),
         unverified_components: vec![ward_core::models::Component {
             component_type: "library".to_string(),
@@ -1202,6 +1239,7 @@ fn sarif_markdown_and_extension_inference_work() {
             skipped_reason: None,
         }],
         warnings: Vec::new(),
+        kev_catalog: None,
     };
     let unverified_md = render_markdown(&unverified_only);
     assert!(unverified_md.contains(
@@ -1518,21 +1556,23 @@ fn epss_and_euvd_parsers_and_report_rendering() {
         "items": [
             {
                 "id": "EUVD-2021-40438",
-                "cveId": "CVE-2021-40438",
+                "aliases": "CVE-2021-40438\n",
                 "baseScore": 9.0,
-                "epssScore": 0.97224,
-                "exploited": true
+                "baseScoreVersion": "3.1",
+                "epss": 97.22,
+                "exploitedSince": "Dec 1, 2021, 12:00:00 AM"
             }
         ]
     });
     let euvd = parse_euvd_response(&euvd_payload, "CVE-2021-40438").expect("euvd record");
     assert_eq!(euvd.euvd_id, "EUVD-2021-40438");
     assert!(euvd.exploited);
-    assert_eq!(euvd.base_score, Some(9.0));
+    assert_eq!(euvd.scores.v3, Some(9.0));
 
     // Start with empty severity and cvss_v3 (typical for advisories without OSV severity)
     // and apply the EUVD record via apply_euvd_record.
     let mut enriched_match = VulnMatch {
+        dependency_scope: None,
         purl: "pkg:cargo/demo@1.0.0".to_string(),
         component_name: Some("demo".to_string()),
         component_version: Some("1.0.0".to_string()),
@@ -1541,17 +1581,31 @@ fn epss_and_euvd_parsers_and_report_rendering() {
         severity: None,
         cvss_v3: None,
         cvss_v4: None,
+        cvss_v2: None,
+        score_incomplete: false,
+        score_lookup_failed: false,
+        score_missing: false,
+        euvd_exploited_since: None,
         kev_due_date: None,
         epss: Some(score.epss),
         epss_percentile: Some(score.percentile),
         euvd_id: None,
         in_euvd_kev: false,
+        fixed_versions: Vec::new(),
         in_kev: false,
         kev_added_at: None,
         kev_ransomware: None,
         aliases: vec!["CVE-2021-40438".to_string()],
+        upstream: Vec::new(),
+        advisory_cves: None,
+        distributor_rating: None,
+        severity_source: None,
+        merged_advisories: Vec::new(),
+        cves: Vec::new(),
+        malicious: false,
         status: "open".to_string(),
         vex_status: None,
+        triage: None,
         summary: Some("SSRF vulnerability".to_string()),
     };
     apply_euvd_record(&mut enriched_match, euvd);
@@ -1565,9 +1619,11 @@ fn epss_and_euvd_parsers_and_report_rendering() {
         scanned_at: Timestamp::now(),
         sbom: Default::default(),
         matches: vec![enriched_match],
+        triaged: Vec::new(),
         skipped_components: Vec::new(),
         unverified_components: Vec::new(),
         warnings: Vec::new(),
+        kev_catalog: None,
     };
 
     // ENISA EUVD exploited vulnerabilities must block --fail-on kev, and derived severity must block high/critical.
@@ -1578,17 +1634,18 @@ fn epss_and_euvd_parsers_and_report_rendering() {
 
     let md = render_markdown(&result);
     assert!(md.contains("Exploited (KEV/EUVD): 1"));
-    assert!(
-        md.contains("| Package | Version | ID | Severity | EPSS | EUVD | Exploited (KEV/EUVD) |")
-    );
     assert!(md.contains(
-        "| demo | 1.0.0 | CVE-2021-40438 | CRITICAL | 97.2% | EUVD-2021-40438 | **EUVD** |"
+        "| Package | Version | ID | Severity | EPSS | EUVD | Exploited (KEV/EUVD) | Fix |"
+    ));
+    assert!(md.contains(
+        "| `demo` | `1.0.0` | `CVE-2021-40438` | `CRITICAL` | 97.2% | `EUVD-2021-40438` | **EUVD** |"
     ));
 
     let sarif = render_sarif(&result);
     let props = &sarif["runs"][0]["results"][0]["properties"];
     assert_eq!(props["euvd_id"], "EUVD-2021-40438");
     assert_eq!(props["in_euvd_kev"], true);
+    assert_eq!(props["euvd_exploited_since"], "2021-12-01T00:00:00Z");
     assert!(props["epss"].as_f64().unwrap() > 0.97);
     let tags = sarif["runs"][0]["tool"]["driver"]["rules"][0]["properties"]["tags"]
         .as_array()
@@ -1621,7 +1678,7 @@ fn bsi_tr_03183_2_cyclonedx_creator_supplier_licenses_and_properties() {
     .expect("library.properties");
     fs::write(
         dir.path().join("Cargo.lock"),
-        "version = 3\n\n[[package]]\nname = \"acme-core\"\nversion = \"2.5.0\"\n\n[[package]]\nname = \"mystery-crate\"\nversion = \"0.0.1\"\n",
+        "version = 3\n\n[[package]]\nname = \"acme-core\"\nversion = \"2.5.0\"\n\n[[package]]\nname = \"mystery-crate\"\nversion = \"0.0.1\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n",
     )
     .expect("Cargo.lock");
 
@@ -1656,22 +1713,7 @@ fn bsi_tr_03183_2_cyclonedx_creator_supplier_licenses_and_properties() {
     let components = cdx["components"].as_array().expect("components");
     assert_eq!(components.len(), 3);
     for comp in components {
-        assert!(
-            comp["supplier"]["name"].as_str().is_some(),
-            "every component must have a supplier: {comp}"
-        );
-        let props = comp["properties"].as_array().expect("bsi properties");
-        for required in [
-            "bsi:component:filename",
-            "bsi:component:executable",
-            "bsi:component:archive",
-            "bsi:component:structured",
-        ] {
-            assert!(
-                props.iter().any(|p| p["name"] == required),
-                "missing {required} on {comp}"
-            );
-        }
+        let props = comp["properties"].as_array().expect("properties");
         assert!(
             !props.iter().any(|p| p["name"] == "ward:vcs_url"),
             "internal vcs property must not leak into serialized properties: {comp}"
@@ -1691,9 +1733,9 @@ fn bsi_tr_03183_2_cyclonedx_creator_supplier_licenses_and_properties() {
     let acme_ext = acme_comp["externalReferences"]
         .as_array()
         .expect("externalReferences");
-    assert!(acme_ext.iter().any(|r| {
-        r["type"] == "distribution" && r["url"] == "https://crates.io/crates/acme-core/2.5.0"
-    }));
+    // A workspace member is not distributed through crates.io, whatever its name.
+    assert!(acme_comp.get("purl").is_none());
+    assert!(!acme_ext.iter().any(|r| r["type"] == "distribution"));
     assert!(
         acme_ext
             .iter()
@@ -1711,31 +1753,52 @@ fn bsi_tr_03183_2_cyclonedx_creator_supplier_licenses_and_properties() {
             .as_array()
             .expect("props")
             .iter()
-            .any(|p| p["name"] == "ward:supplier:source")
+            // No PURL type tells what kind of file it is, so nothing is claimed.
+            .any(|p| p["name"]
+                .as_str()
+                .is_some_and(|n| n.starts_with("bsi:component:")))
     );
 
     let mystery_comp = components
         .iter()
         .find(|c| c["name"] == "mystery-crate")
         .expect("mystery-crate");
-    assert_eq!(mystery_comp["supplier"]["name"], "crates.io");
-    // Unknown licenses are omitted in CycloneDX rather than written as NOASSERTION
+    // Unknown fields are left out and listed, not filled with placeholders.
+    assert!(mystery_comp.get("supplier").is_none());
     assert!(mystery_comp.get("licenses").is_none());
-    assert!(
+    let property = |name: &str| {
         mystery_comp["properties"]
             .as_array()
             .expect("props")
             .iter()
-            .any(|p| p["name"] == "ward:supplier:source" && p["value"] == "registry-fallback")
+            .find(|p| p["name"] == name)
+            .and_then(|p| p["value"].as_str())
+    };
+    assert_eq!(property("ward:unknown"), Some("supplier,license,hash"));
+    assert_eq!(
+        property("bsi:component:filename"),
+        Some("mystery-crate-0.0.1.crate")
     );
-    assert!(
+    assert_eq!(property("bsi:component:archive"), Some("archive"));
+    assert_eq!(
+        property("ward:bsi:inferred"),
+        Some("archive,executable,structured,filename")
+    );
+    let has_reference = |kind: &str, url: &str| {
         mystery_comp["externalReferences"]
             .as_array()
             .expect("ext refs")
             .iter()
-            .any(|r| r["type"] == "distribution"
-                && r["url"] == "https://crates.io/crates/mystery-crate/0.0.1")
-    );
+            .any(|r| r["type"] == kind && r["url"] == url)
+    };
+    assert!(has_reference(
+        "distribution",
+        "https://static.crates.io/crates/mystery-crate/mystery-crate-0.0.1.crate"
+    ));
+    assert!(has_reference(
+        "website",
+        "https://crates.io/crates/mystery-crate/0.0.1"
+    ));
 
     let bsi_warnings = bsi_compliance_warnings(&doc);
     assert_eq!(bsi_warnings.len(), 2);
@@ -1778,8 +1841,12 @@ fn euvd_cache_persists_records_negative_hits_and_serves_offline() {
     let rec = EuvdRecord {
         euvd_id: "EUVD-2024-99999".to_string(),
         exploited: true,
+        exploited_since: "2026-10-10T00:00:00Z".parse().ok(),
         epss: Some(0.85),
-        base_score: Some(9.1),
+        scores: CvssScores {
+            v3: Some(9.1),
+            ..CvssScores::default()
+        },
     };
     cache
         .save_euvd("cve-2024-99999", Some(&rec))
@@ -1817,6 +1884,7 @@ fn euvd_cache_persists_records_negative_hits_and_serves_offline() {
 
     // Cached EuvdEnricher applies fresh cached records without network calls.
     let mut matches = vec![VulnMatch {
+        dependency_scope: None,
         purl: "pkg:cargo/demo@1.0.0".to_string(),
         component_name: Some("demo".to_string()),
         component_version: Some("1.0.0".to_string()),
@@ -1825,17 +1893,31 @@ fn euvd_cache_persists_records_negative_hits_and_serves_offline() {
         severity: None,
         cvss_v3: None,
         cvss_v4: None,
+        cvss_v2: None,
+        score_incomplete: false,
+        score_lookup_failed: false,
+        score_missing: false,
+        euvd_exploited_since: None,
         kev_due_date: None,
         epss: None,
         epss_percentile: None,
         euvd_id: None,
         in_euvd_kev: false,
+        fixed_versions: Vec::new(),
         in_kev: false,
         kev_added_at: None,
         kev_ransomware: None,
         aliases: Vec::new(),
+        upstream: Vec::new(),
+        advisory_cves: None,
+        distributor_rating: None,
+        severity_source: None,
+        merged_advisories: Vec::new(),
+        cves: Vec::new(),
+        malicious: false,
         status: "open".to_string(),
         vex_status: None,
+        triage: None,
         summary: None,
     }];
     let enricher = EuvdEnricher::new(&cache);
@@ -2061,6 +2143,10 @@ fn container_scan_reports_installed_python_and_npm_packages_and_large_go_binarie
     let layer = build_tar_bytes(&[
         ("etc/os-release", b"ID=debian\nVERSION_ID=12\n"),
         (
+            "var/lib/dpkg/status",
+            b"Package: libssl3\nStatus: install ok installed\nSource: openssl\nArchitecture: amd64\nVersion: 3.0.11-1\n",
+        ),
+        (
             "usr/local/lib/python3.12/site-packages/requests-2.31.0.dist-info/METADATA",
             b"Metadata-Version: 2.1\nName: requests\nVersion: 2.31.0\nLicense: Apache-2.0\n\nbody",
         ),
@@ -2093,6 +2179,13 @@ fn container_scan_reports_installed_python_and_npm_packages_and_large_go_binarie
         .filter_map(|c| c.purl.as_deref())
         .collect();
     assert!(purls.contains(&"pkg:pypi/requests@2.31.0"), "{purls:?}");
+    // The image's release and the source package travel with the binary package.
+    assert!(
+        purls.contains(
+            &"pkg:deb/debian/libssl3@3.0.11-1?arch=amd64&distro=debian-12&upstream=openssl"
+        ),
+        "{purls:?}"
+    );
     assert!(purls.contains(&"pkg:npm/@scope/pkg@1.2.3"), "{purls:?}");
     assert!(
         purls.contains(&"pkg:golang/example.com/dep@v1.4.0"),
@@ -2136,11 +2229,13 @@ fn workspace_sbom_takes_the_product_version_from_the_root_manifest() {
             project_count: 0,
             ecosystems: Vec::new(),
             total_components: 0,
-            total_matches: 0,
-            total_kev_hits: 0,
+            total_matches: Some(0),
+            total_kev_hits: Some(0),
             total_unverified: 0,
         },
         projects: Vec::new(),
+        warnings: Vec::new(),
+        unread_inputs: Vec::new(),
     };
     let sbom = result.merged_sbom();
     assert_eq!(sbom.metadata.name.as_deref(), Some("demo"));
@@ -2178,9 +2273,11 @@ fn sarif_points_each_finding_at_the_lockfile_that_declares_it() {
         scanned_at: Timestamp::now(),
         sbom,
         matches: vec![serde_json::from_value(found).unwrap()],
+        triaged: Vec::new(),
         skipped_components: Vec::new(),
         unverified_components: Vec::new(),
         warnings: Vec::new(),
+        kev_catalog: None,
     };
 
     let sarif = render_sarif(&result);
@@ -2188,4 +2285,91 @@ fn sarif_points_each_finding_at_the_lockfile_that_declares_it() {
         sarif["runs"][0]["results"][0]["locations"][0]["physicalLocation"]["artifactLocation"]["uri"],
         "web/package-lock.json"
     );
+}
+
+#[test]
+fn markdown_lists_triaged_findings_apart() {
+    let scan = serde_json::json!({
+        "target": ".", "scanned_at": "2026-01-01T00:00:00Z",
+        "sbom": {"components": [{"name": "a", "version": "1.0.0", "purl": "pkg:npm/a@1.0.0"}]},
+        "matches": [{"purl": "pkg:npm/a@1.0.0", "osv_id": "OSV-1", "vex_status": "affected"}],
+        "triaged": [{"purl": "pkg:npm/b@1.0.0", "osv_id": "OSV-2", "in_kev": true,
+            "vex_status": "not_affected", "triage": {"impact_statement": "Not used."}}],
+    });
+    let result: ScanResult = serde_json::from_value(scan.clone()).unwrap();
+    let text = ward_core::report::render_markdown(&result);
+    assert!(text.contains("Matches: 1 · Exploited (KEV/EUVD): 0"));
+    let (open, triaged) = text.split_once("## Triaged by VEX").expect("section");
+    assert!(open.contains("`OSV-1` (VEX: `affected`)") && !open.contains("OSV-2"));
+    assert!(
+        triaged.contains("| `OSV-2` | **KEV** | `not_affected: Not used.` |"),
+        "{triaged}"
+    );
+
+    let workspace = serde_json::from_value(serde_json::json!({
+        "root": ".", "scanned_at": "2026-01-01T00:00:00Z", "projects": [
+            {"name": "web", "relative_path": "web", "ecosystems": [], "result": scan}],
+        "summary": {"project_count": 1, "ecosystems": [], "total_components": 1,
+            "total_matches": 1, "total_kev_hits": 0, "total_unverified": 0},
+    }))
+    .unwrap();
+    let text = ward_core::report::render_workspace_markdown(&workspace);
+    let (_, triaged) = text.split_once("## Triaged by VEX").expect("section");
+    assert!(
+        triaged.contains("| `web` | `pkg:npm/b@1.0.0` |"),
+        "{triaged}"
+    );
+}
+
+#[test]
+fn workspace_markdown_names_unread_rpm_packages() {
+    use ward_core::workspace::{ProjectScanResult, WorkspaceScanResult, WorkspaceSummary};
+
+    let report = |rpm: &[&str]| {
+        let result = ScanResult {
+            target: "image".to_string(),
+            scanned_at: Timestamp::now(),
+            sbom: ward_core::models::SbomDocument {
+                components: vec![
+                    serde_json::from_value(serde_json::json!({
+                        "name": "a", "version": "1.0.0", "purl": "pkg:npm/a@1.0.0"
+                    }))
+                    .expect("component"),
+                ],
+                unread_rpm_databases: rpm.iter().map(ToString::to_string).collect(),
+                ..Default::default()
+            },
+            matches: Vec::new(),
+            triaged: Vec::new(),
+            skipped_components: Vec::new(),
+            unverified_components: Vec::new(),
+            warnings: Vec::new(),
+            kev_catalog: None,
+        };
+        ward_core::report::render_workspace_markdown(&WorkspaceScanResult {
+            root: ".".to_string(),
+            scanned_at: Timestamp::now(),
+            summary: WorkspaceSummary {
+                project_count: 1,
+                ecosystems: Vec::new(),
+                total_components: 1,
+                total_matches: Some(0),
+                total_kev_hits: Some(0),
+                total_unverified: 0,
+            },
+            projects: vec![ProjectScanResult {
+                name: "image".to_string(),
+                relative_path: "image".to_string(),
+                ecosystems: Vec::new(),
+                result,
+            }],
+            warnings: Vec::new(),
+            unread_inputs: Vec::new(),
+        })
+    };
+    let clean = "No vulnerability matches across workspace.";
+    assert!(report(&[]).contains(clean));
+    let text = report(&["var/lib/rpm/rpmdb.sqlite"]);
+    assert!(!text.contains(clean), "{text}");
+    assert!(text.contains("the RPM packages of the image were not checked"));
 }

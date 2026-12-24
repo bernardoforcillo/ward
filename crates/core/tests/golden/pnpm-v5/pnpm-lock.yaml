@@ -1,0 +1,41 @@
+lockfileVersion: 5.4
+
+specifiers:
+  '@mui/x': ^5.0.0
+  next: 12.0.0
+
+dependencies:
+  '@mui/x': 5.0.0_@babel+core@7.0.0
+  next: 12.0.0_react@17.0.2
+
+packages:
+
+  /@babel/core/7.0.0:
+    resolution: {integrity: sha512-AAAA}
+    dev: false
+
+  /@mui/x/5.0.0_@babel+core@7.0.0:
+    resolution: {integrity: sha512-BBBB}
+    peerDependencies:
+      '@babel/core': ^7.0.0
+    dependencies:
+      '@babel/core': 7.0.0
+    dev: false
+
+  /foo/1.0.0_sfoxds7t5ydpegc3knd667wn6m:
+    resolution: {integrity: sha512-CCCC}
+    dev: false
+
+  /next/12.0.0_react@17.0.2:
+    resolution: {integrity: sha512-DDDD}
+    dev: false
+
+  /react/17.0.2:
+    resolution: {integrity: sha512-EEEE}
+    dev: false
+
+  github.com/owner/repo/0123456789abcdef0123456789abcdef01234567:
+    resolution: {tarball: https://codeload.github.com/owner/repo/tar.gz/0123456789abcdef0123456789abcdef01234567}
+    name: repo
+    version: 1.2.3
+    dev: false

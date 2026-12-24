@@ -4,13 +4,21 @@
 //! `pnpm-workspace.yaml`, `go.work`, and any nested directories containing supported lockfiles
 //! or ecosystem manifests.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
 use crate::error::{Result, WardError};
+use crate::sbom::NativeSbomScanner;
+use crate::sbom::native::dotnet::NugetConfigParser;
+use crate::sbom::native::github_actions::is_actions_file;
+use crate::sbom::native::jar::{is_java_archive, is_left_out};
+use crate::sbom::native::java::{GradleBuildLockParser, GradleLockParser};
+use crate::sbom::native::python::UvScriptLockParser;
+use crate::sbom::native::python_locks::PylockParser;
+use crate::sbom::native::{LockfileParser, inputs, msbuild};
 use crate::scope::Scope;
 use crate::workspace::WorkspaceProject;
 
@@ -27,6 +35,16 @@ const IGNORED_DIRS: [&str; 10] = [
     "build",
 ];
 
+/// Whether a file directly inside `dir` has a name that `wanted` accepts.
+fn has_file(dir: &Path, wanted: impl Fn(&Path) -> bool) -> bool {
+    fs::read_dir(dir).is_ok_and(|entries| {
+        entries
+            .flatten()
+            .map(|e| e.path())
+            .any(|p| wanted(&p) && p.is_file())
+    })
+}
+
 /// Detect ecosystems present directly inside `dir` (non-recursive).
 pub fn detect_ecosystems(dir: &Path) -> Vec<String> {
     let mut set = BTreeSet::new();
@@ -34,8 +52,11 @@ pub fn detect_ecosystems(dir: &Path) -> Vec<String> {
         set.insert("cargo".to_string());
     }
     if dir.join("package-lock.json").is_file()
+        || dir.join("npm-shrinkwrap.json").is_file()
         || dir.join("yarn.lock").is_file()
         || dir.join("pnpm-lock.yaml").is_file()
+        || dir.join("bun.lock").is_file()
+        || dir.join("deno.lock").is_file()
         || dir.join("package.json").is_file()
     {
         set.insert("npm".to_string());
@@ -43,6 +64,11 @@ pub fn detect_ecosystems(dir: &Path) -> Vec<String> {
     if dir.join("requirements.txt").is_file()
         || dir.join("poetry.lock").is_file()
         || dir.join("uv.lock").is_file()
+        || dir.join("pdm.lock").is_file()
+        || dir.join("Pipfile.lock").is_file()
+        || has_file(dir, |path| {
+            PylockParser.matches(path) || UvScriptLockParser.matches(path)
+        })
         || dir.join("pyproject.toml").is_file()
     {
         set.insert("pypi".to_string());
@@ -53,13 +79,20 @@ pub fn detect_ecosystems(dir: &Path) -> Vec<String> {
     if dir.join("composer.lock").is_file() || dir.join("composer.json").is_file() {
         set.insert("composer".to_string());
     }
-    if dir.join("pom.xml").is_file() || dir.join("gradle.lockfile").is_file() {
+    if dir.join("pom.xml").is_file()
+        || has_file(dir, |path| {
+            GradleLockParser.matches(path) || GradleBuildLockParser.matches(path)
+        })
+    {
         set.insert("maven".to_string());
     }
-    if dir.join("Gemfile.lock").is_file() {
+    if dir.join("Gemfile.lock").is_file() || dir.join("gems.locked").is_file() {
         set.insert("gem".to_string());
     }
-    if dir.join("packages.lock.json").is_file() {
+    if dir.join("packages.lock.json").is_file()
+        || has_file(dir, |path| NugetConfigParser.matches(path))
+        || has_file(dir, msbuild::is_project_file)
+    {
         set.insert("nuget".to_string());
     }
     if dir.join("pubspec.lock").is_file() {
@@ -116,63 +149,52 @@ pub fn detect_ecosystems(dir: &Path) -> Vec<String> {
     set.into_iter().collect()
 }
 
-/// Return `true` if `dir` directly contains at least one supported lockfile.
-fn has_direct_lockfile(dir: &Path) -> bool {
-    let entries = match fs::read_dir(dir) {
-        Ok(rd) => rd,
-        Err(_) => return false,
-    };
-    for entry in entries.flatten() {
-        let Ok(ft) = entry.file_type() else {
-            continue;
-        };
-        if !ft.is_file() {
-            continue;
-        }
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else {
-            continue;
-        };
-        if matches!(
-            name,
-            "Cargo.lock"
-                | "package-lock.json"
-                | "yarn.lock"
-                | "pnpm-lock.yaml"
-                | "requirements.txt"
-                | "poetry.lock"
-                | "uv.lock"
-                | "go.mod"
-                | "composer.lock"
-                | "pom.xml"
-                | "gradle.lockfile"
-                | "Gemfile.lock"
-                | "packages.lock.json"
-                | "pubspec.lock"
-                | "Package.resolved"
-                | "mix.lock"
-                | "conan.lock"
-                | "vcpkg.json"
-                | "sketch.yaml"
-                | "library.properties"
-                | "platformio.ini"
-                | "dependencies.lock"
-                | "west.yml"
-                | "Podfile.lock"
-                | "renv.lock"
-                | "Manifest.toml"
-                | "build.zig.zon"
-                | "rebar.lock"
-                | "shard.lock"
-                | "cabal.project.freeze"
-                | "cpanfile.snapshot"
-                | ".terraform.lock.hcl"
-        ) || (name.starts_with("requirements") && name.ends_with(".txt"))
-        {
-            return true;
-        }
-    }
-    false
+/// Whether a file of this name makes its directory a project.
+fn is_lockfile_name(name: &str) -> bool {
+    matches!(
+        name,
+        "Cargo.lock"
+            | "package-lock.json"
+            | "npm-shrinkwrap.json"
+            | "yarn.lock"
+            | "pnpm-lock.yaml"
+            | "bun.lock"
+            | "deno.lock"
+            | "requirements.txt"
+            | "poetry.lock"
+            | "uv.lock"
+            | "pdm.lock"
+            | "Pipfile.lock"
+            | "go.mod"
+            | "composer.lock"
+            | "pom.xml"
+            | "gradle.lockfile"
+            | "Gemfile.lock"
+            | "gems.locked"
+            | "packages.lock.json"
+            | "pubspec.lock"
+            | "Package.resolved"
+            | "mix.lock"
+            | "conan.lock"
+            | "vcpkg.json"
+            | "sketch.yaml"
+            | "library.properties"
+            | "platformio.ini"
+            | "dependencies.lock"
+            | "west.yml"
+            | "Podfile.lock"
+            | "renv.lock"
+            | "Manifest.toml"
+            | "build.zig.zon"
+            | "rebar.lock"
+            | "shard.lock"
+            | "cabal.project.freeze"
+            | "cpanfile.snapshot"
+            | ".terraform.lock.hcl"
+    ) || (name.starts_with("requirements") && name.ends_with(".txt"))
+        || PylockParser.matches(Path::new(name))
+        || NugetConfigParser.matches(Path::new(name))
+        || msbuild::is_project_file(Path::new(name))
 }
 
 /// Expand a simple workspace glob pattern (such as `crates/*` or `services/api`) relative to `root`.
@@ -214,7 +236,7 @@ fn expand_member_pattern(root: &Path, pattern: &str) -> Vec<PathBuf> {
 }
 
 fn parse_cargo_workspace_members(root: &Path) -> Vec<PathBuf> {
-    let Ok(content) = fs::read_to_string(root.join("Cargo.toml")) else {
+    let Ok(content) = inputs::read_text(&root.join("Cargo.toml")) else {
         return Vec::new();
     };
     let mut in_workspace = false;
@@ -254,39 +276,40 @@ fn parse_cargo_workspace_members(root: &Path) -> Vec<PathBuf> {
     let Some(start) = raw_list.find('[') else {
         return Vec::new();
     };
-    let end = raw_list.rfind(']').unwrap_or(raw_list.len());
+    let list = &raw_list[start + 1..];
+    let list = &list[..list.rfind(']').unwrap_or(list.len())];
     let mut out = Vec::new();
-    for item in raw_list[start + 1..end].split(',') {
+    for item in list.split(',') {
         out.extend(expand_member_pattern(root, item));
     }
     out
 }
 
-fn parse_package_json_workspaces(root: &Path) -> Vec<PathBuf> {
-    let Ok(content) = fs::read_to_string(root.join("package.json")) else {
+/// Workspace member patterns declared by `package.json` and `pnpm-workspace.yaml` in `root`.
+pub(crate) fn npm_workspace_patterns(root: &Path) -> Vec<String> {
+    let mut patterns = package_json_workspaces(root);
+    patterns.extend(pnpm_workspace_packages(root));
+    patterns
+}
+
+fn package_json_workspaces(root: &Path) -> Vec<String> {
+    let Ok(content) = inputs::read_text(&root.join("package.json")) else {
         return Vec::new();
     };
     let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(&content) else {
         return Vec::new();
     };
-    let Some(ws) = obj.get("workspaces") else {
-        return Vec::new();
-    };
-    let patterns: Vec<&str> = if let Some(arr) = ws.as_array() {
-        arr.iter().filter_map(Value::as_str).collect()
-    } else if let Some(arr) = ws.get("packages").and_then(Value::as_array) {
-        arr.iter().filter_map(Value::as_str).collect()
-    } else {
-        Vec::new()
-    };
-    patterns
+    obj.get("workspaces")
+        .and_then(|ws| ws.as_array().or_else(|| ws.get("packages")?.as_array()))
         .into_iter()
-        .flat_map(|p| expand_member_pattern(root, p))
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(ToString::to_string)
         .collect()
 }
 
-fn parse_pnpm_workspace(root: &Path) -> Vec<PathBuf> {
-    let Ok(content) = fs::read_to_string(root.join("pnpm-workspace.yaml")) else {
+fn pnpm_workspace_packages(root: &Path) -> Vec<String> {
+    let Ok(content) = inputs::read_text(&root.join("pnpm-workspace.yaml")) else {
         return Vec::new();
     };
     let mut in_packages = false;
@@ -302,8 +325,8 @@ fn parse_pnpm_workspace(root: &Path) -> Vec<PathBuf> {
         }
         if in_packages {
             if let Some(item) = line.strip_prefix('-') {
-                out.extend(expand_member_pattern(root, item));
-            } else if !line.starts_with(' ') && line.ends_with(':') {
+                out.push(item.trim().trim_matches(['"', '\'']).to_string());
+            } else if line.ends_with(':') {
                 break;
             }
         }
@@ -312,7 +335,7 @@ fn parse_pnpm_workspace(root: &Path) -> Vec<PathBuf> {
 }
 
 fn parse_go_work(root: &Path) -> Vec<PathBuf> {
-    let Ok(content) = fs::read_to_string(root.join("go.work")) else {
+    let Ok(content) = inputs::read_text(&root.join("go.work")) else {
         return Vec::new();
     };
     let mut in_use_block = false;
@@ -341,30 +364,69 @@ fn parse_go_work(root: &Path) -> Vec<PathBuf> {
     out
 }
 
-fn walk_for_lockfile_projects(root: &Path, dir: &Path, found: &mut Vec<PathBuf>) {
+/// Add the directories below `dir` that directly contain a supported lockfile to `found`.
+/// Returns whether `dir` itself does.
+fn walk_for_lockfile_projects(dir: &Path, found: &mut Vec<PathBuf>) -> bool {
     let Ok(entries) = fs::read_dir(dir) else {
-        return;
+        return false;
     };
+    let mut has_lockfile = false;
     for entry in entries.flatten() {
-        let path = entry.path();
         let Ok(ft) = entry.file_type() else {
             continue;
         };
-        if ft.is_symlink() || !ft.is_dir() {
+        let name = entry.file_name();
+        let name = name.to_str();
+        if ft.is_file() {
+            has_lockfile |= name.is_some_and(is_lockfile_name);
+        } else if ft.is_dir() && !name.is_some_and(|name| IGNORED_DIRS.contains(&name)) {
+            let path = entry.path();
+            if walk_for_lockfile_projects(&path, found) {
+                found.push(path);
+            }
+        }
+    }
+    has_lockfile
+}
+
+/// Whether a scan does not read the Java archive at `path`.
+fn is_archive_left_out(root: &Path, path: &Path) -> bool {
+    let label = relative_label(root, path);
+    is_java_archive(&label) && is_left_out(&label)
+}
+
+/// Topmost directories outside every project in `owned` that hold a file some parser reads.
+fn walk_for_stray_inputs(
+    root: &Path,
+    dir: &Path,
+    scanner: &NativeSbomScanner,
+    owned: &HashSet<PathBuf>,
+    excluded: &HashSet<PathBuf>,
+    found: &mut Vec<PathBuf>,
+) {
+    if owned.contains(dir) || excluded.contains(dir) {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut children = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
             continue;
+        };
+        let path = entry.path();
+        if ft.is_file() && scanner.recognizes(&path) && !is_archive_left_out(root, &path) {
+            found.push(dir.to_path_buf());
+            return;
         }
-        let skip = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .map(|name| IGNORED_DIRS.contains(&name))
-            .unwrap_or(false);
-        if skip {
-            continue;
+        let ignored = |name: &str| IGNORED_DIRS.contains(&name);
+        if ft.is_dir() && !entry.file_name().to_str().is_some_and(ignored) {
+            children.push(path);
         }
-        if path != root && has_direct_lockfile(&path) {
-            found.push(path.clone());
-        }
-        walk_for_lockfile_projects(root, &path, found);
+    }
+    for child in children {
+        walk_for_stray_inputs(root, &child, scanner, owned, excluded, found);
     }
 }
 
@@ -415,13 +477,14 @@ pub fn discover_workspace_scoped(root: &Path, scope: &Scope) -> Result<Vec<Works
 
     let mut candidates: Vec<PathBuf> = Vec::new();
     candidates.extend(parse_cargo_workspace_members(root));
-    candidates.extend(parse_package_json_workspaces(root));
-    candidates.extend(parse_pnpm_workspace(root));
+    for pattern in npm_workspace_patterns(root) {
+        candidates.extend(expand_member_pattern(root, &pattern));
+    }
     candidates.extend(parse_go_work(root));
-    walk_for_lockfile_projects(root, root, &mut candidates);
+    let root_has_lockfile = walk_for_lockfile_projects(root, &mut candidates);
 
     // Include root when it directly contains lockfiles or when no sub-projects were found.
-    if has_direct_lockfile(root) || candidates.is_empty() {
+    if root_has_lockfile || candidates.is_empty() {
         candidates.push(root.to_path_buf());
     }
 
@@ -448,6 +511,32 @@ pub fn discover_workspace_scoped(root: &Path, scope: &Scope) -> Result<Vec<Works
         );
     }
 
+    // In a workspace without a root project, files that only a parser recognizes (such as an
+    // `app/lib/x/library.json`) would belong to nobody and be lost: give them a project.
+    if by_rel.len() > 1 && !by_rel.contains_key(".") {
+        let owned: HashSet<PathBuf> = by_rel.values().map(|p| p.path.clone()).collect();
+        let mut stray = Vec::new();
+        let scanner =
+            NativeSbomScanner::with_default_parsers().with_github_actions(scope.github_actions);
+        walk_for_stray_inputs(root, root, &scanner, &owned, &excluded, &mut stray);
+        for dir in stray {
+            let rel = relative_label(root, &dir);
+            let mut ecosystems = detect_ecosystems(&dir);
+            if ecosystems.is_empty() && has_file(&dir, is_actions_file) {
+                ecosystems.push("github-actions".to_string());
+            }
+            by_rel.insert(
+                rel.clone(),
+                WorkspaceProject {
+                    name: project_name(root, &dir, &rel),
+                    ecosystems,
+                    path: dir,
+                    relative_path: rel,
+                },
+            );
+        }
+    }
+
     // Ensure `.` (root) appears first when present, followed by sorted relative paths.
     let mut projects: Vec<WorkspaceProject> = by_rel.into_values().collect();
     projects.sort_by(|a, b| {
@@ -471,4 +560,71 @@ pub fn discover_workspace_scoped(root: &Path, scope: &Scope) -> Result<Vec<Works
     }
 
     Ok(projects)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write(root: &Path, files: &[(&str, &str)]) {
+        for (path, content) in files {
+            let path = root.join(path);
+            fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+            fs::write(path, content).expect("write");
+        }
+    }
+
+    #[test]
+    fn malformed_cargo_members_do_not_panic() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for members in ["] [", "[", "]", "[ ] [", "[\"a\""] {
+            let toml = format!("[workspace]\nmembers = {members}\n");
+            write(dir.path(), &[("Cargo.toml", &toml)]);
+            assert_eq!(discover_workspace(dir.path()).expect("discover").len(), 1);
+        }
+    }
+
+    #[test]
+    fn files_only_a_parser_knows_get_a_project_in_a_rootless_workspace() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write(
+            dir.path(),
+            &[
+                ("a/Cargo.lock", ""),
+                ("b/npm-shrinkwrap.json", "{}"),
+                ("lib/x/library.json", "{}"),
+                ("skip/library.json", "{}"),
+            ],
+        );
+        let scope = Scope {
+            exclude: vec!["skip".to_string()],
+            ..Scope::default()
+        };
+        let found = discover_workspace_scoped(dir.path(), &scope).expect("discover");
+        let paths: Vec<&str> = found.iter().map(|p| p.relative_path.as_str()).collect();
+        assert_eq!(paths, ["a", "b", "lib/x"]);
+    }
+
+    #[test]
+    fn a_project_file_owns_what_its_build_wrote() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write(
+            dir.path(),
+            &[
+                ("app/App.csproj", "<Project/>"),
+                ("app/bin/Release/App.deps.json", "{}"),
+                ("deployed/Tool.deps.json", "{}"),
+                ("deployed/lib/x.jar", ""),
+                ("js/deno.lock", "{}"),
+                ("py/a/pdm.lock", ""),
+                ("py/b/Pipfile.lock", "{}"),
+                ("py/c/pylock.dev.toml", ""),
+            ],
+        );
+        let found = discover_workspace(dir.path()).expect("discover");
+        let paths: Vec<&str> = found.iter().map(|p| p.relative_path.as_str()).collect();
+        let expected = ["app", "deployed", "js", "py/a", "py/b", "py/c"];
+        assert_eq!(paths, expected);
+        assert_eq!(found[0].ecosystems, ["nuget"]);
+    }
 }

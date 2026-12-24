@@ -29,6 +29,11 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 ```
 
+CI also runs the tests on macOS and Windows and checks the code with the Rust version that
+`Cargo.toml` declares. Actions in `.github/workflows` are pinned to a full commit SHA with the
+version as a comment. A weekly job, which can also be started by hand, runs `scripts/test-live.sh`
+against the live OSV and CISA KEV services. It needs `ward` on `PATH`, `jq` and network access.
+
 ## Adding a CLI flag or command
 
 `ward scan` flags live in small groups in `crates/cli/src/cli.rs` (`ScopeArgs`, `OutputArgs`,
@@ -40,7 +45,8 @@ as a value, not a new flag. Document the change in `readme.md` (CLI reference) a
 ## Validating generated documents
 
 The CI `schemas` job exports the SBOM and VEX formats from a fixed scan result and validates them
-against the official CycloneDX, SPDX 3 (JSON schema and SHACL) and CSAF schemas. To run it locally:
+against the official CycloneDX, SPDX 2.3, SPDX 3 (JSON schema and SHACL), CSAF and OpenVEX schemas.
+It does the same for a scan without components or findings. To run it locally:
 
 ```sh
 WARD_SCHEMA_EXPORT_DIR=/tmp/ward-export cargo test -p ward-core --test schema_export

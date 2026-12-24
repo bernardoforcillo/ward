@@ -1,5 +1,5 @@
 #!/bin/sh
-set -eu
+set -efu
 
 # GitHub Actions Docker entrypoint for Ward.
 # Builds argv safely without shell evaluation or word-splitting of user inputs.
@@ -8,6 +8,14 @@ set -- scan "${INPUT_TARGET:-.}"
 # Monorepos are detected automatically; "false" forces a single-project scan.
 if [ "${INPUT_WORKSPACE:-auto}" = "false" ]; then
   set -- "$@" --no-workspace
+fi
+
+if [ "${INPUT_GITHUB_ACTIONS:-false}" = "true" ]; then
+  set -- "$@" --github-actions
+fi
+
+if [ "${INPUT_NO_VEX:-false}" = "true" ]; then
+  set -- "$@" --no-vex
 fi
 
 # Scope: comma-separated lists become repeated flags (items may contain spaces, never commas).
@@ -35,6 +43,12 @@ else
   fi
 fi
 
+# An inventory has no findings to fail on. `kev` is the default of the input, so it is no request.
+if [ "${INPUT_SBOM_ONLY:-false}" = "true" ]; then
+  set -- "$@" --sbom-only
+  [ "${INPUT_FAIL_ON:-}" != "kev" ] || INPUT_FAIL_ON=""
+fi
+
 if [ -n "${INPUT_FAIL_ON:-}" ]; then
   set -- "$@" --fail-on "$INPUT_FAIL_ON"
 fi
@@ -49,6 +63,10 @@ fi
 
 if [ -n "${INPUT_LICENSE_DENY:-}" ]; then
   set -- "$@" --license-deny "$INPUT_LICENSE_DENY"
+fi
+
+if [ "${INPUT_FAIL_ON_IGNORE_DEV:-false}" = "true" ]; then
+  set -- "$@" --fail-on-ignore-dev
 fi
 
 if [ "${INPUT_ALLOW_PARTIAL:-false}" = "true" ]; then
@@ -76,4 +94,36 @@ if [ "${INPUT_VERBOSE:-false}" = "true" ]; then
   set -- "$@" --verbose
 fi
 
-exec ward "$@"
+if [ -n "${INPUT_SBOM_OUTPUT:-}" ]; then
+  set -- "$@" --output "cyclonedx=$INPUT_SBOM_OUTPUT"
+fi
+
+# Keep the intermediate inventory outside the checkout, including on policy failure.
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+status=0
+ward "$@" --output "json=$tmp/current.json" || status=$?
+if [ -n "${GITHUB_OUTPUT:-}" ]; then
+  printf 'scan-exit-code=%s\n' "$status" >> "$GITHUB_OUTPUT"
+fi
+if [ ! -s "$tmp/current.json" ]; then
+  [ "$status" -ne 0 ] || status=2
+  exit "$status"
+fi
+
+set -- review "$tmp/current.json"
+if [ -n "${INPUT_BASELINE:-}" ]; then
+  set -- "$@" --baseline "$INPUT_BASELINE"
+fi
+if [ -n "${GITHUB_OUTPUT:-}" ]; then
+  set -- "$@" --github-output "$GITHUB_OUTPUT"
+fi
+ward "$@" > "$tmp/review.md" || exit 2
+printf '\nScan exit code **%s** (0 passed, 1 policy failed, 2 error or incomplete).\n' "$status" >> "$tmp/review.md"
+if [ "${INPUT_SUMMARY:-true}" = true ] && [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+  cat "$tmp/review.md" >> "$GITHUB_STEP_SUMMARY"
+fi
+if [ -n "${INPUT_REVIEW_OUTPUT:-}" ]; then
+  cp "$tmp/review.md" -- "$INPUT_REVIEW_OUTPUT"
+fi
+exit "$status"

@@ -8,10 +8,13 @@
 //! Verifying against the embedded public key proves integrity only. For authenticity, pass the
 //! signer's trusted public key.
 
+use std::fmt;
+
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use ed25519_dalek::pkcs8::{DecodePrivateKey, DecodePublicKey};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use serde::de::{Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value, json};
 
 use crate::error::{Result, WardError};
@@ -69,8 +72,84 @@ fn canonical_bytes(value: &Value) -> Vec<u8> {
     out.into_bytes()
 }
 
+/// A JSON value with no object that repeats a key, at any depth.
+///
+/// `serde_json::Value` keeps the last of several duplicates, other parsers the first or a mix, so
+/// a signature check over such a document would vouch for text that readers see differently.
+/// RFC 8785 rules duplicates out of the input.
+struct UniqueKeys(Value);
+
+impl<'de> Deserialize<'de> for UniqueKeys {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct UniqueVisitor;
+
+        impl<'de> Visitor<'de> for UniqueVisitor {
+            type Value = Value;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a JSON value")
+            }
+
+            fn visit_unit<E>(self) -> std::result::Result<Value, E> {
+                Ok(Value::Null)
+            }
+
+            fn visit_bool<E>(self, v: bool) -> std::result::Result<Value, E> {
+                Ok(v.into())
+            }
+
+            fn visit_i64<E>(self, v: i64) -> std::result::Result<Value, E> {
+                Ok(v.into())
+            }
+
+            fn visit_u64<E>(self, v: u64) -> std::result::Result<Value, E> {
+                Ok(v.into())
+            }
+
+            fn visit_f64<E>(self, v: f64) -> std::result::Result<Value, E> {
+                Ok(v.into())
+            }
+
+            fn visit_str<E>(self, v: &str) -> std::result::Result<Value, E> {
+                Ok(v.into())
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> std::result::Result<Value, A::Error> {
+                let mut items = Vec::new();
+                while let Some(UniqueKeys(item)) = seq.next_element()? {
+                    items.push(item);
+                }
+                Ok(Value::Array(items))
+            }
+
+            fn visit_map<A: MapAccess<'de>>(
+                self,
+                mut entries: A,
+            ) -> std::result::Result<Value, A::Error> {
+                let mut map = Map::new();
+                while let Some(key) = entries.next_key::<String>()? {
+                    let UniqueKeys(value) = entries.next_value()?;
+                    if map.contains_key(&key) {
+                        return Err(serde::de::Error::custom(format!(
+                            "duplicate key {key:?}: the document is ambiguous"
+                        )));
+                    }
+                    map.insert(key, value);
+                }
+                Ok(Value::Object(map))
+            }
+        }
+
+        deserializer.deserialize_any(UniqueVisitor).map(Self)
+    }
+}
+
 fn parse_document(payload: &str) -> Result<Map<String, Value>> {
-    match serde_json::from_str::<Value>(payload)? {
+    let UniqueKeys(document) = serde_json::from_str(payload)?;
+    match document {
         Value::Object(map) if map.get("bomFormat").and_then(Value::as_str) == Some("CycloneDX") => {
             Ok(map)
         }
@@ -166,7 +245,7 @@ pub fn verify_detached(
     signature_file: &str,
     trusted_public_key_pem: Option<&str>,
 ) -> Result<Verification> {
-    let Value::Object(sig) = serde_json::from_str::<Value>(signature_file)? else {
+    let UniqueKeys(Value::Object(sig)) = serde_json::from_str(signature_file)? else {
         return Err(config("signature file is not a JSON object"));
     };
     check_signature(content, &sig, trusted_public_key_pem)
@@ -268,6 +347,23 @@ mod tests {
         let signed = sign_cyclonedx_payload(&sample(), &private_pem()).expect("sign");
         let tampered = signed.replace("\"1.0\"", "\"9.9\"");
         assert!(verify_cyclonedx_payload(&tampered, None).is_err());
+    }
+
+    #[test]
+    fn duplicate_keys_are_rejected_at_every_level() {
+        let signed = sign_cyclonedx_payload(&sample(), &private_pem()).expect("sign");
+        let top = signed.replacen('{', r#"{"components":[{"name":"evil"}],"#, 1);
+        // Even an identical nested duplicate, which leaves the canonical form unchanged.
+        let nested = signed.replacen(
+            r#""algorithm": "Ed25519","#,
+            r#""algorithm": "Ed25519","algorithm": "Ed25519","#,
+            1,
+        );
+        for forged in [top, nested] {
+            assert_ne!(forged, signed);
+            let err = verify_cyclonedx_payload(&forged, Some(&public_pem())).unwrap_err();
+            assert!(err.to_string().contains("duplicate key"), "{err}");
+        }
     }
 
     #[test]

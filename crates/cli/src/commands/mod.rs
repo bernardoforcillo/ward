@@ -1,18 +1,44 @@
 //! Subcommand handlers and shared CLI helpers.
 
+pub mod bundle;
+pub mod checks;
+pub mod diff;
 pub mod doctor;
 pub mod lint;
+pub mod mcp;
 pub mod report;
+pub mod review;
 pub mod scan;
 pub mod update;
 pub mod verify;
+pub mod vex;
 
+use std::io::{self, ErrorKind, Write};
 use std::process::ExitCode;
 
+/// `result` of writing to stdout, without the error that its reader is gone, as after
+/// `ward scan . | head`. What the command found, and its exit code, do not depend on the reader.
+pub fn unless_reader_left(result: io::Result<()>) -> io::Result<()> {
+    match result {
+        Err(e) if e.kind() == ErrorKind::BrokenPipe => Ok(()),
+        result => result,
+    }
+}
+
+/// Print one line to stdout. Exits with code 2 when that fails, for example on a full disk.
+pub fn print_line(line: std::fmt::Arguments<'_>) {
+    if let Err(e) = unless_reader_left(writeln!(io::stdout(), "{line}")) {
+        eprintln!("cannot write to stdout: {e}");
+        std::process::exit(2);
+    }
+}
+
 /// Print an optional error message to stderr and return the given exit code.
+///
+/// Errors can quote names and paths of the scanned project, so control characters are replaced.
 pub fn exit_with(code: u8, message: Option<&str>) -> ExitCode {
     if let Some(msg) = message {
-        eprintln!("{msg}");
+        eprintln!("{}", ward_core::sanitize::terminal(msg));
     }
     ExitCode::from(code)
 }
@@ -72,8 +98,48 @@ pub fn apply_cdx_version(
     }
     let mut doc: serde_json::Value =
         serde_json::from_str(&payload).map_err(|e| format!("cannot retarget version: {e}"))?;
-    doc["specVersion"] = serde_json::json!(version.as_str());
+    let target = serde_json::json!(version.as_str());
+    if doc["specVersion"] == target {
+        return Ok(payload);
+    }
+    doc["specVersion"] = target;
+    // The author of a scanned SBOM signed the other version.
+    if let Some(doc) = doc.as_object_mut() {
+        doc.remove("signature");
+    }
     serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())
+}
+
+/// Whether the CycloneDX output of `sbom` loses the signature that the scanned file has, because
+/// another one takes its place or the version changes. Then Ward can also correct what the file says
+/// about the lookup; otherwise it warns when that is wrong.
+pub fn drops_signature(
+    sbom: &ward_core::models::SbomDocument,
+    version: crate::cli::CdxVersionArg,
+    key: Option<&str>,
+) -> bool {
+    if !sbom.raw.contains_key("signature") {
+        return false;
+    }
+    let is_retargeted = version != crate::cli::CdxVersionArg::V16
+        && sbom
+            .raw
+            .get("specVersion")
+            .and_then(serde_json::Value::as_str)
+            != Some(version.as_str());
+    if key.is_some() || is_retargeted {
+        return true;
+    }
+    if ward_core::sbom::cyclonedx::states_no_lookup(&sbom.raw) != sbom.not_looked_up {
+        eprintln!(
+            "warn: the scanned SBOM is signed, so its CycloneDX output is left unchanged and {}.",
+            match sbom.not_looked_up {
+                true => "does not say that nothing was looked up",
+                false => "still says that nothing was looked up, although this scan did",
+            }
+        );
+    }
+    false
 }
 
 /// Sign `payload` when a key is configured and the format supports it; otherwise pass it through.

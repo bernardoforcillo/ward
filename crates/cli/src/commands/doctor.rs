@@ -57,6 +57,9 @@ pub fn run() -> ExitCode {
 
     match Cache::open_default() {
         Ok(cache) => match cache.get_kev_fetched_at() {
+            Ok(Some(ts)) if ward_core::kev::is_catalog_outdated(Some(ts)) => {
+                println!("  {warn} KEV cache     {ts} (outdated, run `ward update`)");
+            }
             Ok(Some(ts)) => println!("  {ok} KEV cache     {}", ts),
             Ok(None) => println!("  {warn} KEV cache     empty (run `ward update`)"),
             Err(err) => println!("  {err_icon} KEV cache     error ({err})"),

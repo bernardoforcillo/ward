@@ -2,6 +2,7 @@
 
 use jiff::{SignedDuration, Timestamp};
 use rusqlite::{OptionalExtension, params};
+use serde::Serialize;
 use serde_json::Value;
 
 use crate::cache::{Cache, OSV_TTL_HOURS};
@@ -36,12 +37,12 @@ impl Cache {
     ) -> Result<Option<CachedEntry<Vec<Value>>>> {
         let row: Option<(String, String)> = self
             .conn
-            .query_row(
-                "SELECT fetched_at, vulns_json FROM osv_cache WHERE purl = ?1",
-                params![purl],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()
+            .prepare_cached("SELECT fetched_at, vulns_json FROM osv_cache WHERE purl = ?1")
+            .and_then(|mut query| {
+                query
+                    .query_row(params![purl], |row| Ok((row.get(0)?, row.get(1)?)))
+                    .optional()
+            })
             .map_err(|e| WardError::Cache(e.to_string()))?;
 
         let Some((fetched_raw, vulns_raw)) = row else {
@@ -73,16 +74,25 @@ impl Cache {
 
     /// Persist OSV advisories for `purl` with an explicit UTC timestamp.
     pub fn save_osv_at(&self, purl: &str, vulns: &[Value], fetched_at: Timestamp) -> Result<()> {
+        self.save_osv_list(purl, vulns, fetched_at)
+    }
+
+    pub(crate) fn save_osv_list(
+        &self,
+        purl: &str,
+        vulns: &[impl Serialize],
+        fetched_at: Timestamp,
+    ) -> Result<()> {
         let ts = fetched_at.to_string();
         let serialized = serde_json::to_string(vulns)?;
         self.conn
-            .execute(
+            .prepare_cached(
                 "INSERT INTO osv_cache (purl, fetched_at, vulns_json)
                  VALUES (?1, ?2, ?3)
                  ON CONFLICT(purl) DO UPDATE SET fetched_at = excluded.fetched_at,
                                                  vulns_json = excluded.vulns_json",
-                params![purl, ts, serialized],
             )
+            .and_then(|mut query| query.execute(params![purl, ts, serialized]))
             .map_err(|e| WardError::Cache(e.to_string()))?;
         Ok(())
     }
@@ -95,12 +105,12 @@ impl Cache {
     ) -> Result<Option<CachedEntry<Value>>> {
         let row: Option<(String, String)> = self
             .conn
-            .query_row(
-                "SELECT fetched_at, vuln_json FROM osv_vulns WHERE vuln_id = ?1",
-                params![vuln_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()
+            .prepare_cached("SELECT fetched_at, vuln_json FROM osv_vulns WHERE vuln_id = ?1")
+            .and_then(|mut query| {
+                query
+                    .query_row(params![vuln_id], |row| Ok((row.get(0)?, row.get(1)?)))
+                    .optional()
+            })
             .map_err(|e| WardError::Cache(e.to_string()))?;
 
         let Some((fetched_raw, vuln_raw)) = row else {
@@ -136,13 +146,13 @@ impl Cache {
         let now = Timestamp::now().to_string();
         let serialized = serde_json::to_string(vuln)?;
         self.conn
-            .execute(
+            .prepare_cached(
                 "INSERT INTO osv_vulns (vuln_id, fetched_at, vuln_json)
                  VALUES (?1, ?2, ?3)
                  ON CONFLICT(vuln_id) DO UPDATE SET fetched_at = excluded.fetched_at,
                                                     vuln_json = excluded.vuln_json",
-                params![vuln_id, now, serialized],
             )
+            .and_then(|mut query| query.execute(params![vuln_id, now, serialized]))
             .map_err(|e| WardError::Cache(e.to_string()))?;
         Ok(())
     }

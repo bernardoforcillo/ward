@@ -1,11 +1,24 @@
-name: "Ward SBOM & Vulnerability Scan"
-description: "SBOM generator and vulnerability scanner: CycloneDX, SPDX, VEX, SARIF, OSV, CISA KEV for EU CRA and BSI"
+name: "Ward Security Scan, CVE & SBOM"
+description: "Scan dependencies and containers, review new vulnerabilities, and generate CycloneDX, SPDX, VEX and SARIF reports."
 author: "bernardoforcillo"
 branding:
   icon: "shield"
   color: "blue"
 
 inputs:
+  baseline:
+    description: "Path to a previous Ward JSON scan for comparison. Policy checks still cover the entire current scan."
+    required: false
+  summary:
+    description: "Append a security review to the GitHub job summary."
+    required: false
+    default: "true"
+  review-output:
+    description: "Optional path for the Markdown review."
+    required: false
+  sbom-output:
+    description: "Optional extra CycloneDX file from the same scan."
+    required: false
   target:
     description: "Directory, lockfile, binary, CycloneDX JSON, Docker tarball, OCI layout, or OCI image reference."
     required: false
@@ -22,6 +35,18 @@ inputs:
     description: "Comma-separated monorepo projects to scan, by name or path (default: all)."
     required: false
     default: ""
+  github-actions:
+    description: "Also list the GitHub Actions that the workflows in the target use, and look up those with a full version tag. Off by default: they build the product and are not part of it."
+    required: false
+    default: "false"
+  no-vex:
+    description: "Do not apply the ward.openvex.json at the root of the scanned directory, which a pull request can change."
+    required: false
+    default: "false"
+  sbom-only:
+    description: "Only take the inventory: write the SBOM without looking for vulnerabilities. Formats and inputs about findings (vex, sarif, markdown, bundle, enrich, license-deny, fail-on-ignore-dev, a fail-on other than kev) are refused."
+    required: false
+    default: "false"
   format:
     description: "Output format: table, json, cyclonedx, spdx, spdx3, vex, openvex, csaf-vex, sarif, or markdown."
     required: false
@@ -43,7 +68,7 @@ inputs:
     required: false
     default: "false"
   bundle:
-    description: "Optional directory for an evidence bundle (SBOM, VEX, manifest)."
+    description: "Optional directory for an evidence bundle (SBOM, VEX, scan result, manifest)."
     required: false
     default: ""
   cdx-version:
@@ -54,6 +79,10 @@ inputs:
     description: "Fail the workflow when threshold is met: none, kev, kev-overdue, critical, or high."
     required: false
     default: "kev"
+  fail-on-ignore-dev:
+    description: "Leave out findings in packages that the lockfiles list only for development or tests when fail-on decides. Never known malicious packages. The number left out is printed."
+    required: false
+    default: "false"
   allow-partial:
     description: "Allow exit 0/1 even when some components could not be verified."
     required: false
@@ -75,18 +104,48 @@ inputs:
     required: false
     default: "false"
 
+outputs:
+  components:
+    description: "Unique project components"
+  looked-up:
+    description: "false when the scan only took the inventory (sbom-only) or no component could be looked up or verified, so that nothing is known about findings; else true"
+  findings:
+    description: "Current findings. Empty when none is known but the scan was incomplete"
+  exploited:
+    description: "Known exploited findings. Empty when none is known but the scan was incomplete or had no current CISA KEV catalog"
+  skipped:
+    description: "Skipped components"
+  unverified:
+    description: "Unverified components"
+  newly-exploited:
+    description: "Findings exploited now that were absent or not exploited in the baseline. Empty when that is not known"
+  new-findings:
+    description: "New findings when a baseline is provided. Empty when none is known but the scan was incomplete"
+  removed-findings:
+    description: "Findings no longer observed when comparing. Empty when there is none, but not everything was checked in both scans"
+  scan-exit-code:
+    description: "Original scan exit status"
+
 runs:
   using: "docker"
-  image: "docker://ghcr.io/bernardoforcillo/ward:v0.3.3-action"
+  image: "docker://ghcr.io/bernardoforcillo/ward:v0.4.0-action"
   entrypoint: "/usr/local/bin/ward-action-entrypoint.sh"
   env:
+    INPUT_BASELINE: ${{ inputs.baseline }}
+    INPUT_SUMMARY: ${{ inputs.summary }}
+    INPUT_REVIEW_OUTPUT: ${{ inputs.review-output }}
+    INPUT_SBOM_OUTPUT: ${{ inputs.sbom-output }}
     INPUT_TARGET: ${{ inputs.target }}
     INPUT_WORKSPACE: ${{ inputs.workspace }}
     INPUT_EXCLUDE: ${{ inputs.exclude }}
     INPUT_PROJECT: ${{ inputs.project }}
+    INPUT_GITHUB_ACTIONS: ${{ inputs.github-actions }}
+    INPUT_NO_VEX: ${{ inputs.no-vex }}
+    INPUT_SBOM_ONLY: ${{ inputs.sbom-only }}
     INPUT_FORMAT: ${{ inputs.format }}
     INPUT_OUTPUT: ${{ inputs.output }}
     INPUT_FAIL_ON: ${{ inputs.fail-on }}
+    INPUT_FAIL_ON_IGNORE_DEV: ${{ inputs.fail-on-ignore-dev }}
     INPUT_CDX_VERSION: ${{ inputs.cdx-version }}
     INPUT_BUNDLE: ${{ inputs.bundle }}
     INPUT_LICENSE_LOOKUP: ${{ inputs.license-lookup }}

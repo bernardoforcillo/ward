@@ -1,0 +1,95 @@
+# Check the SBOMs of shipped releases every day for vulnerabilities that became exploited.
+# See "Watch shipped releases" in examples/README.md for the files it needs.
+# Needs Ward 0.4.0 or later: set WARD_IMAGE to a version you reviewed.
+name: Ward release watch
+on:
+  schedule:
+    - cron: '23 5 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  WARD_IMAGE: ghcr.io/bernardoforcillo/ward:v0.4.0
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Get Ward
+        run: |
+          mkdir -p "$RUNNER_TEMP/bin"
+          container="$(docker create "$WARD_IMAGE")"
+          docker cp "$container:/usr/local/bin/ward" "$RUNNER_TEMP/bin/ward"
+          docker rm "$container"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      # Exit 1: something is newly exploited. Exit 2: a release could not be checked completely, or
+      # has components that were not looked up and that nobody has accepted.
+      - name: Check every release
+        run: |
+          mkdir -p watch
+          releases=0 exploited='' incomplete=''
+          for sbom in releases/*.cdx.json; do
+            [ -f "$sbom" ] || continue
+            releases=$((releases + 1))
+            name="$(basename "$sbom" .cdx.json)"
+            report="watch/$name.json" counts="watch/$name.counts" complete=yes
+            rm -f "$report" "$counts"
+            set -- scan "$sbom" --enrich euvd --fail-on none --output "json=$report"
+            if [ -f "releases/$name.openvex.json" ]; then
+              set -- "$@" --vex "releases/$name.openvex.json"
+            fi
+            # The findings of an incomplete scan are still reviewed.
+            ward "$@" || complete=no
+            printf '# %s\n\n' "$name" >> "$GITHUB_STEP_SUMMARY"
+            if ward review "$report" --baseline "releases/$name.baseline.json" \
+              --github-output "$counts" >> "$GITHUB_STEP_SUMMARY"; then
+              # Empty: not known, for example without the CISA KEV catalog.
+              if grep -qx 'newly-exploited=' "$counts"; then
+                complete=no
+              elif ! grep -qx 'newly-exploited=0' "$counts"; then
+                exploited="$exploited $name"
+              fi
+              # A comparison with itself counts the entries of the SBOM that Ward cannot read.
+              coverage="$(grep -E '^(components|skipped)=' "$counts" | paste -sd ' ' -)"
+              coverage="$coverage unread=$(ward sbom diff "$sbom" "$sbom" --format json |
+                sed -n 's/^ *"unread_components": \([0-9]*\).*/\1/p' | tail -n 1)"
+              accepted="$(cat "releases/$name.accepted" 2> /dev/null || true)"
+              if grep -qx 'looked-up=false' "$counts"; then
+                echo "$name: no component could be looked up ($coverage)." |
+                  tee -a "$GITHUB_STEP_SUMMARY" >&2
+                complete=no
+              else
+                case "$coverage" in
+                  'components='[1-9]*' skipped=0 unread=0' | "$accepted") ;;
+                  *)
+                    {
+                      echo "$name: not everything was looked up ($coverage). Once a person has"
+                      echo "assessed that, write the text in brackets to releases/$name.accepted."
+                    } | tee -a "$GITHUB_STEP_SUMMARY" >&2
+                    complete=no
+                    ;;
+                esac
+              fi
+            else
+              echo 'Not reviewed: see the log.' >> "$GITHUB_STEP_SUMMARY"
+              complete=no
+            fi
+            [ "$complete" = yes ] || incomplete="$incomplete $name"
+          done
+          [ "$releases" -gt 0 ] || { echo 'No releases/*.cdx.json found.' >&2; exit 2; }
+          [ -z "$incomplete" ] || echo "Not checked completely:$incomplete" >&2
+          [ -z "$exploited" ] || { echo "Newly exploited:$exploited" >&2; exit 1; }
+          [ -z "$incomplete" ] || exit 2
+      - name: Keep the scan results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ward-watch-${{ github.run_id }}-${{ github.run_attempt }}
+          path: watch/*.json
+          if-no-files-found: warn

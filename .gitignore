@@ -3,3 +3,9 @@
 **/*.rs.bk
 .env
 .DS_Store
+
+/benchmarks/reports/
+
+/benchmarks/target/
+
+/.ward/

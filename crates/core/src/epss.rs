@@ -53,6 +53,13 @@ pub fn parse_epss_response(payload: &Value) -> HashMap<String, EpssScore> {
 /// Query FIRST.org EPSS scores in batches for a list of CVE identifiers.
 /// Network or parse failures degrade gracefully (returning any scores fetched).
 pub fn fetch_epss_batch(cves: &[String]) -> HashMap<String, EpssScore> {
+    fetch_epss_batch_reporting(cves).0
+}
+
+/// Like [`fetch_epss_batch`], also returning the (uppercase) CVEs that could not be looked up.
+pub fn fetch_epss_batch_reporting(
+    cves: &[String],
+) -> (HashMap<String, EpssScore>, HashSet<String>) {
     let mut unique: Vec<String> = Vec::new();
     let mut seen = HashSet::new();
     for cve in cves {
@@ -62,23 +69,26 @@ pub fn fetch_epss_batch(cves: &[String]) -> HashMap<String, EpssScore> {
         }
     }
     if unique.is_empty() {
-        return HashMap::new();
+        return (HashMap::new(), HashSet::new());
     }
 
     let agent = http::build_agent(HTTP_TIMEOUT);
     let mut results = HashMap::new();
+    let mut failed = HashSet::new();
 
     for chunk in unique.chunks(EPSS_BATCH_SIZE) {
         let joined = chunk.join(",");
         let url = format!("{EPSS_API_URL}?cve={joined}");
         let Ok(mut response) = http::with_retry(|| agent.get(&url).call()) else {
+            failed.extend(chunk.iter().cloned());
             continue;
         };
         let Ok(payload) = response.body_mut().read_json::<Value>() else {
+            failed.extend(chunk.iter().cloned());
             continue;
         };
         results.extend(parse_epss_response(&payload));
     }
 
-    results
+    (results, failed)
 }

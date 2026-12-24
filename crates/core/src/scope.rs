@@ -27,6 +27,9 @@ pub struct Scope {
     pub exclude: Vec<String>,
     /// Selected projects of a monorepo, by name or root-relative path (empty = all).
     pub projects: Vec<String>,
+    /// List the GitHub Actions that workflows use. They build the product and are not part of it, so
+    /// they are left out by default, with a warning.
+    pub github_actions: bool,
 }
 
 impl Scope {
@@ -50,7 +53,7 @@ impl Scope {
 
     /// Whether the scope changes nothing.
     pub fn is_empty(&self) -> bool {
-        self.exclude.is_empty() && self.projects.is_empty()
+        self.exclude.is_empty() && self.projects.is_empty() && !self.github_actions
     }
 
     /// Whether the root-relative directory `rel` is excluded.
@@ -182,7 +185,7 @@ mod tests {
     fn scope(patterns: &[&str]) -> Scope {
         Scope {
             exclude: patterns.iter().map(ToString::to_string).collect(),
-            projects: Vec::new(),
+            ..Scope::default()
         }
     }
 
@@ -205,6 +208,7 @@ mod tests {
         let s = Scope {
             exclude: Vec::new(),
             projects: vec!["web".into(), "./services/api/".into()],
+            ..Scope::default()
         };
         assert!(s.selects("web", "apps/web"));
         assert!(s.selects("api", "services/api"));

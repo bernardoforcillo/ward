@@ -39,7 +39,12 @@ impl Cache {
 
     /// Store the CISA KEV catalog JSON with the current UTC timestamp.
     pub fn save_kev_catalog(&self, payload: &Value) -> Result<()> {
-        let now = Timestamp::now().to_string();
+        self.save_kev_catalog_at(payload, Timestamp::now())
+    }
+
+    /// Store the CISA KEV catalog JSON with an explicit UTC timestamp.
+    pub fn save_kev_catalog_at(&self, payload: &Value, fetched_at: Timestamp) -> Result<()> {
+        let now = fetched_at.to_string();
         let serialized = serde_json::to_string(payload)?;
         self.conn
             .execute(

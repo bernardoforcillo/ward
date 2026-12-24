@@ -7,7 +7,6 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 repository.workspace = true
-homepage.workspace = true
 keywords = ["sbom", "cyclonedx", "vulnerability", "eu-cra", "security"]
 categories = ["command-line-utilities", "development-tools"]
 
@@ -19,8 +18,7 @@ path = "src/main.rs"
 jiff.workspace = true
 clap.workspace = true
 comfy-table.workspace = true
-ward-core = { version = "0.3.3", path = "../core" }
+ward-core = { version = "0.4.0", path = "../core" }
 serde_json.workspace = true
 
-[dev-dependencies]
 tempfile.workspace = true

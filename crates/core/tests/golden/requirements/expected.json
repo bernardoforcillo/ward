@@ -1,5 +1,30 @@
 [
   {
+    "bom_ref": "pypi:flask",
+    "dependencies": [],
+    "hashes": {},
+    "licenses": [],
+    "name": "flask",
+    "purl": null,
+    "skipped_reason": "version not pinned (`>=2.0`)",
+    "type": "library",
+    "version": null
+  },
+  {
+    "bom_ref": "pypi:pkg",
+    "dependencies": [],
+    "hashes": {},
+    "licenses": [],
+    "name": "pkg",
+    "properties": {
+      "ward:vcs_url": "https://github.com/example/pkg"
+    },
+    "purl": null,
+    "skipped_reason": "installed from a path or URL, not from PyPI",
+    "type": "library",
+    "version": null
+  },
+  {
     "bom_ref": "pkg:pypi/django@4.2.7",
     "dependencies": [],
     "hashes": {},

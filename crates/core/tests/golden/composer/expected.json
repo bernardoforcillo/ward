@@ -9,6 +9,9 @@
       "MIT"
     ],
     "name": "monolog/monolog",
+    "properties": {
+      "ward:dependency:scope": "runtime"
+    },
     "purl": "pkg:composer/monolog/monolog@3.5.0",
     "skipped_reason": null,
     "type": "library",
@@ -22,6 +25,9 @@
       "BSD-3-Clause"
     ],
     "name": "phpunit/phpunit",
+    "properties": {
+      "ward:dependency:scope": "development"
+    },
     "purl": "pkg:composer/phpunit/phpunit@10.5.3",
     "skipped_reason": null,
     "type": "library",
@@ -35,6 +41,9 @@
       "MIT"
     ],
     "name": "psr/log",
+    "properties": {
+      "ward:dependency:scope": "runtime"
+    },
     "purl": "pkg:composer/psr/log@3.0.0",
     "skipped_reason": null,
     "type": "library",

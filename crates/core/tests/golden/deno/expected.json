@@ -1,0 +1,101 @@
+[
+  {
+    "bom_ref": "jsr:@std/fmt@1.0.9",
+    "dependencies": [],
+    "hashes": {},
+    "licenses": [],
+    "name": "@std/fmt",
+    "properties": {
+      "deno:integrity": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "purl": null,
+    "skipped_reason": "JSR package, which no advisory source of Ward covers",
+    "type": "library",
+    "version": "1.0.9"
+  },
+  {
+    "bom_ref": "jsr:@std/fs@1.0.23",
+    "dependencies": [
+      "jsr:@std/fmt@1.0.9"
+    ],
+    "hashes": {},
+    "licenses": [],
+    "name": "@std/fs",
+    "properties": {
+      "deno:integrity": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    },
+    "purl": null,
+    "skipped_reason": "JSR package, which no advisory source of Ward covers",
+    "type": "library",
+    "version": "1.0.23"
+  },
+  {
+    "bom_ref": "deno:https://deno.land/std@0.224.0",
+    "dependencies": [],
+    "hashes": {},
+    "licenses": [],
+    "name": "https://deno.land/std",
+    "purl": null,
+    "skipped_reason": "loaded from a URL, not from a package registry",
+    "type": "library",
+    "version": "0.224.0"
+  },
+  {
+    "bom_ref": "pkg:npm/ansi-styles@4.3.0",
+    "dependencies": [
+      "pkg:npm/color-convert@2.0.1"
+    ],
+    "hashes": {
+      "SHA-512": "000000"
+    },
+    "licenses": [],
+    "name": "ansi-styles",
+    "purl": "pkg:npm/ansi-styles@4.3.0",
+    "skipped_reason": null,
+    "type": "library",
+    "version": "4.3.0"
+  },
+  {
+    "bom_ref": "pkg:npm/chalk@4.1.2",
+    "dependencies": [
+      "pkg:npm/ansi-styles@4.3.0"
+    ],
+    "hashes": {
+      "SHA-512": "000000"
+    },
+    "licenses": [],
+    "name": "chalk",
+    "purl": "pkg:npm/chalk@4.1.2",
+    "skipped_reason": null,
+    "type": "library",
+    "version": "4.1.2"
+  },
+  {
+    "bom_ref": "pkg:npm/color-convert@2.0.1",
+    "dependencies": [],
+    "hashes": {
+      "SHA-512": "000000"
+    },
+    "licenses": [],
+    "name": "color-convert",
+    "purl": "pkg:npm/color-convert@2.0.1",
+    "skipped_reason": null,
+    "type": "library",
+    "version": "2.0.1"
+  },
+  {
+    "bom_ref": "pkg:npm/demo-plugin@1.0.0",
+    "dependencies": [
+      "pkg:npm/chalk@4.1.2"
+    ],
+    "hashes": {
+      "SHA-512": "000000"
+    },
+    "licenses": [],
+    "name": "demo-plugin",
+    "purl": "pkg:npm/demo-plugin@1.0.0",
+    "skipped_reason": null,
+    "type": "library",
+    "version": "1.0.0"
+  }
+]

@@ -1,0 +1,79 @@
+{
+  "bomFormat": "CycloneDX",
+  "specVersion": "1.3",
+  "version": 1,
+  "metadata": {
+    "timestamp": "2026-01-01T00:00:00Z",
+    "authors": [
+      {
+        "name": "Acme"
+      }
+    ],
+    "component": {
+      "type": "application",
+      "bom-ref": "demo",
+      "name": "demo",
+      "version": "1.0.0"
+    }
+  },
+  "components": [
+    {
+      "type": "library",
+      "bom-ref": "a",
+      "name": "a",
+      "version": "1.0.0",
+      "purl": "pkg:npm/a@1.0.0",
+      "supplier": {
+        "name": "npm"
+      },
+      "licenses": [
+        {
+          "license": {
+            "name": "see website"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "zz"
+        }
+      ],
+      "properties": [
+        {
+          "name": "bsi:component:archive",
+          "value": "archive"
+        },
+        {
+          "name": "bsi:component:archive",
+          "value": "no archive"
+        },
+        {
+          "name": "bsi:component:executable",
+          "value": "maybe"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "b",
+      "name": "b",
+      "version": "2.0.0",
+      "purl": "pkg:npm/b@2.0.0"
+    }
+  ],
+  "dependencies": [
+    {
+      "ref": "demo",
+      "dependsOn": [
+        "a"
+      ]
+    },
+    {
+      "ref": "a",
+      "dependsOn": [
+        "b"
+      ]
+    }
+  ]
+}

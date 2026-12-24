@@ -1,0 +1,51 @@
+[
+  {
+    "bom_ref": "nuget:Vendor.Sdk@2.0.0.0",
+    "dependencies": [],
+    "hashes": {},
+    "licenses": [],
+    "name": "Vendor.Sdk",
+    "purl": null,
+    "skipped_reason": "library in a .deps.json that is not a NuGet package",
+    "type": "library",
+    "version": "2.0.0.0"
+  },
+  {
+    "bom_ref": "pkg:nuget/Microsoft.NETCore.App.Runtime.linux-x64@8.0.14",
+    "dependencies": [],
+    "hashes": {},
+    "licenses": [],
+    "name": "Microsoft.NETCore.App.Runtime.linux-x64",
+    "purl": "pkg:nuget/Microsoft.NETCore.App.Runtime.linux-x64@8.0.14",
+    "skipped_reason": null,
+    "type": "library",
+    "version": "8.0.14"
+  },
+  {
+    "bom_ref": "pkg:nuget/Serilog.Sinks.File@5.0.0",
+    "dependencies": [
+      "pkg:nuget/Serilog@2.10.0"
+    ],
+    "hashes": {},
+    "licenses": [],
+    "name": "Serilog.Sinks.File",
+    "purl": "pkg:nuget/Serilog.Sinks.File@5.0.0",
+    "skipped_reason": null,
+    "type": "library",
+    "version": "5.0.0"
+  },
+  {
+    "bom_ref": "pkg:nuget/Serilog@2.10.0",
+    "dependencies": [],
+    "hashes": {},
+    "licenses": [],
+    "name": "Serilog",
+    "properties": {
+      "nuget:contentHash": "HrC5BXdl00IP9zeV+0Z848QWPAoCr9P3bDEZguI+gkLcBKAOxix/tLEAAHC+UvDNPv4a2d18lOReHMOagPa+zQ=="
+    },
+    "purl": "pkg:nuget/Serilog@2.10.0",
+    "skipped_reason": null,
+    "type": "library",
+    "version": "2.10.0"
+  }
+]

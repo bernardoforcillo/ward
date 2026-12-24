@@ -16,6 +16,9 @@
     "hashes": {},
     "licenses": [],
     "name": "junit:junit",
+    "properties": {
+      "ward:dependency:scope": "test"
+    },
     "purl": "pkg:maven/junit/junit@4.13.2",
     "skipped_reason": null,
     "type": "library",
@@ -27,6 +30,9 @@
     "hashes": {},
     "licenses": [],
     "name": "org.apache.logging.log4j:log4j-core",
+    "properties": {
+      "ward:dependency:scope": "runtime"
+    },
     "purl": "pkg:maven/org.apache.logging.log4j/log4j-core@2.17.1",
     "skipped_reason": null,
     "type": "library",
