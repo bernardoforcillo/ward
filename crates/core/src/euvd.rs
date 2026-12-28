@@ -53,7 +53,7 @@ fn exploitation(item: &Value) -> (bool, Option<Timestamp>) {
         )
         .ok()?
         .date()
-        .to_zoned(TimeZone::UTC)
+        .to_zoned_datetime(TimeZone::UTC)
         .ok()
     });
     (

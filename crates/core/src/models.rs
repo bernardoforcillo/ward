@@ -652,7 +652,7 @@ impl VulnMatch {
     /// Whether the CISA due date has passed at `now`. It is a day (in UTC), and still allows for a
     /// remediation on that day.
     pub fn is_kev_overdue(&self, now: Timestamp) -> bool {
-        let day = |time: Timestamp| time.to_zoned(jiff::tz::TimeZone::UTC).date();
+        let day = |time: Timestamp| time.to_zoned_datetime(jiff::tz::TimeZone::UTC).date();
         self.in_kev && self.kev_due_date.is_some_and(|due| day(due) < day(now))
     }
 

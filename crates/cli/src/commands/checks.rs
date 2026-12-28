@@ -386,7 +386,7 @@ fn check_time(name: &str) -> Option<jiff::Timestamp> {
     }
     let parsed = jiff::civil::DateTime::strptime("%Y-%m-%dT%H%M%S%.fZ", time)
         .ok()?
-        .to_zoned(jiff::tz::TimeZone::UTC)
+        .to_zoned_datetime(jiff::tz::TimeZone::UTC)
         .ok()?
         .timestamp();
     // Names are sorted as text, so only the exact generated spelling counts.

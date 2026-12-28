@@ -73,7 +73,10 @@ fn parse_kev_date(value: Option<&Value>) -> Option<Timestamp> {
     }
     // Without an offset (with or without a time of day) the date is read as UTC.
     let civil = text.parse::<civil::DateTime>().ok()?;
-    civil.to_zoned(TimeZone::UTC).ok().map(|z| z.timestamp())
+    civil
+        .to_zoned_datetime(TimeZone::UTC)
+        .ok()
+        .map(|z| z.timestamp())
 }
 
 /// Parse a raw CISA KEV JSON payload into a list of [`KevEntry`] records.
