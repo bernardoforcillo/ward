@@ -22,3 +22,6 @@ ward-core = { version = "0.4.0", path = "../core" }
 serde_json.workspace = true
 
 tempfile.workspace = true
+object_store = { version = "0.12.5", default-features = false, features = ["gcp"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+tokio = { version = "1", features = ["rt", "net", "time"] }

@@ -27,19 +27,54 @@ pub(super) fn in_file(name: &dyn Display, error: &io::Error) -> io::Error {
 }
 
 enum Store {
+    Gcs(Box<super::gcs_checks::GcsChecks>),
     Directory(PathBuf),
     S3 { bucket: String, prefix: String },
 }
 
 impl Store {
     fn open() -> io::Result<Self> {
-        if let Some(uri) = env::var_os("WARD_CHECKS_S3") {
-            if env::var_os("WARD_CHECKS_DIR").is_some() {
+        let directory = env::var_os("WARD_CHECKS_DIR");
+        let s3 = env::var_os("WARD_CHECKS_S3");
+        let gcs = env::var_os("WARD_CHECKS_GCS");
+        if [&directory, &s3, &gcs]
+            .into_iter()
+            .filter(|v| v.is_some())
+            .count()
+            > 1
+        {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "Set only one check backend",
+            ));
+        }
+        if let Some(uri) = gcs {
+            let uri = uri
+                .to_str()
+                .and_then(|s| s.strip_prefix("gs://"))
+                .ok_or_else(|| {
+                    io::Error::new(
+                        ErrorKind::InvalidInput,
+                        "Expected WARD_CHECKS_GCS=gs://bucket/prefix",
+                    )
+                })?;
+            let (bucket, prefix) = uri.split_once('/').unwrap_or((uri, ""));
+            if bucket.is_empty()
+                || !bucket.bytes().all(|c| {
+                    c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'.' | b'-' | b'_')
+                })
+            {
                 return Err(io::Error::new(
                     ErrorKind::InvalidInput,
-                    "Set only one check backend",
+                    "Invalid GCS bucket",
                 ));
             }
+            return Ok(Self::Gcs(Box::new(super::gcs_checks::GcsChecks::open(
+                bucket,
+                prefix.trim_matches('/'),
+            )?)));
+        }
+        if let Some(uri) = s3 {
             let uri = uri
                 .to_str()
                 .and_then(|s| s.strip_prefix("s3://"))
@@ -59,7 +94,7 @@ impl Store {
             });
         }
         Ok(Self::Directory(
-            env::var_os("WARD_CHECKS_DIR")
+            directory
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from(".ward/checks")),
         ))
@@ -89,6 +124,7 @@ impl Store {
 
     fn entries(&self, prefix: &str) -> io::Result<Vec<String>> {
         match self {
+            Self::Gcs(store) => store.entries(prefix),
             Self::Directory(root) => {
                 let paths = match fs::read_dir(root.join(prefix)) {
                     Ok(paths) => paths,
@@ -135,6 +171,7 @@ impl Store {
 
     fn read_bytes(&self, name: &str) -> io::Result<Vec<u8>> {
         match self {
+            Self::Gcs(store) => store.read(name),
             Self::Directory(root) => fs::read(root.join(name)),
             Self::S3 { bucket, prefix } => {
                 let uri = format!("s3://{bucket}/{}", Self::key(prefix, name));
@@ -165,6 +202,7 @@ impl Store {
 
     fn write(&self, name: &str, content: &[u8]) -> io::Result<()> {
         match self {
+            Self::Gcs(store) => store.write(name, content)?,
             Self::Directory(root) => {
                 let path = root.join(name);
                 let directory = path

@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented here.
 
+## Unreleased
+
+- Store Ward checks directly in Google Cloud Storage with `WARD_CHECKS_GCS` and Application Default Credentials.
+
 ## 0.4.0 - 2026-12-23
 
 ### Upgrading from 0.3.3
