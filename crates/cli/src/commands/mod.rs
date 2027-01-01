@@ -4,6 +4,7 @@ pub mod bundle;
 pub mod checks;
 pub mod diff;
 pub mod doctor;
+mod gcs_checks;
 pub mod lint;
 pub mod mcp;
 pub mod report;

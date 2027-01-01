@@ -1,0 +1,9 @@
+# Supply a prebuilt gcs-smoke image that contains the native GCS backend.
+steps:
+  - name: '${_WARD_IMAGE}'
+    id: Verify native GCS storage
+    env:
+      - WARD_CHECKS_GCS=${_STORAGE}
+options:
+  logging: CLOUD_LOGGING_ONLY
+timeout: 1200s

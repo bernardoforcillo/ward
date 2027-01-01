@@ -36,6 +36,19 @@ CMD ["--help"]
 # run as root: the workspace is owned by the runner's user, so any other user cannot write to it.
 FROM base AS action
 
+# Cloud Build runs this image as a build step with its service account identity.
+FROM base AS gcs-smoke
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends jq \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY examples/gcb/check-storage.sh /usr/local/share/ward/check-storage.sh
+WORKDIR /workspace
+USER ward
+ENTRYPOINT ["/bin/bash", "/usr/local/share/ward/check-storage.sh"]
+CMD []
+
 # Default target: the image for direct `docker run`, without root.
 FROM base AS runtime
 

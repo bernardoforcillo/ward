@@ -355,6 +355,11 @@ when a release could not be checked completely. That includes components that we
 person has accepted that gap in a file. The [setup](examples/README.md#watch-shipped-releases) uses only
 `ward scan`, `ward review` and `ward sbom diff`.
 
+For native Google Cloud Storage, set `WARD_CHECKS_GCS=gs://bucket/project/ward-checks`.
+Ward uses Application Default Credentials, including the service account
+attached to Cloud Build. This backend uses neither AWS CLI nor HMAC keys.
+See the [Cloud Build GCS test](examples/gcb/README.md#native-google-cloud-storage-with-a-service-account).
+
 ### Local MCP server
 
 Use the same Ward JSON report with your terminal or an MCP client.

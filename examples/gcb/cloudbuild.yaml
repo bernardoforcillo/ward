@@ -1,0 +1,40 @@
+# Submit from the Ward repository root at v0.4.0 or a compatible revision.
+steps:
+  - name: rust:1-slim-bookworm
+    id: Build Ward
+    args: [cargo, build, --locked, --release, -p, ward]
+  - name: debian:bookworm-slim
+    id: Verify remote storage
+    entrypoint: bash
+    env:
+      - WARD_CHECKS_S3=${_STORAGE}
+      - AWS_ENDPOINT_URL_S3=${_ENDPOINT}
+      - AWS_DEFAULT_REGION=${_REGION}
+      - AWS_PAGER=
+      - AWS_REQUEST_CHECKSUM_CALCULATION=when_required
+      - AWS_RESPONSE_CHECKSUM_VALIDATION=when_required
+      - WARD_BIN=/workspace/target/release/ward
+    secretEnv: [AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY]
+    args:
+      - -ceu
+      - |
+        apt-get update -qq
+        apt-get install -y --no-install-recommends ca-certificates curl unzip jq
+        curl -fsSL https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip -o /tmp/awscliv2.zip
+        unzip -q /tmp/awscliv2.zip -d /tmp/awscli
+        /tmp/awscli/aws/install
+        if [ -z "$$AWS_ENDPOINT_URL_S3" ]; then unset AWS_ENDPOINT_URL_S3; fi
+        bash examples/gcb/check-storage.sh
+availableSecrets:
+  secretManager:
+    - versionName: projects/$PROJECT_ID/secrets/${_ACCESS_KEY_SECRET}/versions/latest
+      env: AWS_ACCESS_KEY_ID
+    - versionName: projects/$PROJECT_ID/secrets/${_SECRET_KEY_SECRET}/versions/latest
+      env: AWS_SECRET_ACCESS_KEY
+substitutions:
+  _STORAGE: s3://replace-me/ward-tests
+  _ENDPOINT: ''
+  _REGION: us-east-1
+  _ACCESS_KEY_SECRET: ward-s3-access-key
+  _SECRET_KEY_SECRET: ward-s3-secret-key
+timeout: 1200s
